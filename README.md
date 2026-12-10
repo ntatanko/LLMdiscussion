@@ -62,14 +62,23 @@ Each chat is a folder in `chats/<slug>/`:
 | `work/` | Drafts the models write in *Full agent* mode |
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
-| `summary.md`, `decision.md`, `action-items.md` | Synthesis outputs |
+| `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
 | `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
 
-**Turns are stateless.** Every turn is a fresh CLI call whose prompt is rebuilt from the transcript. Editing or dropping a turn, swapping a model, or changing a role all take effect in the next round.
+**Chat instructions** are standing rules that go into every turn and into the synthesis, for example "answer in Russian, max 200 words". You edit them in Setup, or in the panel at the top of the Discussion tab between rounds.
 
-**Turn order** is chosen per batch:
-- *Sequential:* each participant sees the earlier turns of the same round.
-- *Parallel:* everyone answers independently, and the next round starts with cross-review.
+**Round plan.** Before each run you give every participant a step number:
+- Participants on the same step answer **in parallel**, independently of each other.
+- Steps run **in order**, and later steps see the earlier steps' answers.
+- **skip** leaves a participant out of that round.
+
+For example, Claude ‖ Gemini → Judge means two independent answers, then a judgement. There are shortcuts for *all in turn* and *all parallel*. The last plan is remembered for the chat. Up to 6 participants.
+
+**Adding files mid-discussion.** Use 📎 *Add files* in the decision bar (pinned by default). The next round's prompt tells the models which files are new.
+
+**PDF.** In the Outputs tab, *save as PDF* renders the summary, decision or action items to `<name>.pdf` in the chat folder and downloads it.
+
+**Turns are stateless.** Every turn is a fresh CLI call whose prompt is rebuilt from the transcript. Editing or dropping a turn, swapping a model, or changing a role all take effect in the next round.
 
 **File access** is set per chat:
 - *Hybrid read-only (default):* pinned files are pasted into the prompt, and the models can open the rest of the folder with read-only tools.
@@ -77,7 +86,8 @@ Each chat is a folder in `chats/<slug>/`:
 - *Full agent:* the models may also write to `work/`.
 
 The **decision bar** offers:
-- Run N more rounds, with a moderator note and a turn order.
+- Run N more rounds, with a round plan and a moderator note.
+- Add files.
 - Edit participants.
 - Edit or drop any turn (edit/drop links on each card).
 - Delete the last round to re-run it.

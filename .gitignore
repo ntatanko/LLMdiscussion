@@ -6,3 +6,4 @@ __pycache__/
 chats/
 themes/
 .env
+.DS_Store

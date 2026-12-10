@@ -11,7 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISABLE_AUTOUPDATER=1
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git bash ripgrep \
+ && apt-get install -y --no-install-recommends ca-certificates curl git bash ripgrep tzdata \
+      libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir uv==0.9.29 \
  && git config --system safe.directory '*' \

@@ -50,11 +50,34 @@ def test_prompt_sequential_vs_parallel():
     p0, p1 = t["participants"]
     prev = [{"n": 1, "order": "parallel", "note": "", "turns": [turn("Claude", "R1")]}]
     cur = [turn("Claude", "CURRENT-TURN")]
-    seq = build_turn_prompt(t, d, p1, prev, 2, "sequential", "be brief", cur, None)
+    seq = build_turn_prompt(t, d, p1, prev, 2, "be brief", cur, None)
     assert "PINNED-CONTENT" in seq and "`context/other.txt`" in seq and "CURRENT-TURN" in seq
-    assert "cross-reviewing" in seq and "be brief" in seq and "Is X better than Y?" in seq
-    par = build_turn_prompt(t, d, p1, prev, 2, "parallel", "", cur, None)
-    assert "CURRENT-TURN" not in par and "independently" in par
+    assert "cross-review" in seq and "be brief" in seq and "Is X better than Y?" in seq
+    par = build_turn_prompt(t, d, p1, prev, 2, "", [], None, peers=["Claude"])
+    assert "CURRENT-TURN" not in par and "at the same time as Claude" in par
+
+
+def test_instructions_and_new_files_in_prompt():
+    t = T.create_theme("instr", "q")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "late.md").write_text("LATE")
+    t["instructions"] = "Answer in Russian."
+    t["file_added"] = {"context/late.md": 3}
+    p = t["participants"][0]
+    pr3 = build_turn_prompt(t, d, p, [], 3, "", [], None)
+    assert "Answer in Russian." in pr3 and "Standing instructions" in pr3
+    assert "added new files for this round: `context/late.md`" in pr3
+    pr4 = build_turn_prompt(t, d, p, [], 4, "", [], None)
+    assert "added new files" not in pr4
+
+
+def test_normalize_plan():
+    t = T.create_theme("plan")
+    a, b = (p["id"] for p in t["participants"])
+    assert runner.normalize_plan(t, [], "parallel") == [[a, b]]
+    assert runner.normalize_plan(t, [], "sequential") == [[a], [b]]
+    assert runner.normalize_plan(t, [[b], [a, "ghost", b], []], "") == [[b], [a]]
+    assert runner.plan_order([[a, b], [a]]) == "mixed"
 
 
 def test_enforce_access_reverts_and_commits():
@@ -96,6 +119,18 @@ def test_api_edit_drop_and_files(monkeypatch):
         r = cl.post(f"/api/themes/{slug}/files", files=[("files", ("a.md", b"hello"))])
         assert r.json()["saved"] == ["context/a.md"]
         T.save_round(slug, {"n": 1, "order": "sequential", "note": "", "turns": [turn("Claude", "orig")]})
+        cl.post(f"/api/themes/{slug}/files", files=[("files", ("late.md", b"x"))], data={"pin": "true"})
+        th = T.load_theme(slug)
+        assert th["file_added"] == {"context/late.md": 2} and "context/late.md" in th["pinned"]
+        assert cl.put(f"/api/themes/{slug}", json={"instructions": "Be terse."}).json()["instructions"] == "Be terse."
+        (T.theme_dir(slug) / "summary.md").write_text("<!-- x -->\n# Sum\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nПривет")
+        r = cl.get(f"/api/themes/{slug}/pdf", params={"name": "summary.md"})
+        if r.status_code == 501:  # no pango on this machine (works in the Docker image)
+            assert "pango" in r.json()["detail"]
+        else:
+            assert r.status_code == 200 and r.content[:4] == b"%PDF"
+            assert (T.theme_dir(slug) / "summary.pdf").exists()
+        assert cl.get(f"/api/themes/{slug}/pdf", params={"name": "../chat.json"}).status_code == 400
         r = cl.put(f"/api/themes/{slug}/rounds/1/turns/claude", json={"text": "new"}).json()
         assert r["edited"] and r["original_text"] == "orig"
         r = cl.put(f"/api/themes/{slug}/rounds/1/turns/claude", json={"dropped": True}).json()

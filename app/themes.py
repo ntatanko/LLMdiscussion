@@ -44,6 +44,7 @@ GITIGNORE = """# app-owned files: never snapshotted or reverted
 /summary.md
 /decision.md
 /action-items.md
+/*.pdf
 .DS_Store
 """
 
@@ -62,6 +63,12 @@ def migrate_legacy() -> None:
             old.rmdir()
     if THEMES_DIR.is_dir():
         for p in THEMES_DIR.iterdir():
+            gi = p / ".gitignore"
+            if gi.exists() and "/*.pdf" not in gi.read_text():
+                gi.write_text(gi.read_text().replace("/action-items.md\n", "/action-items.md\n/*.pdf\n"))
+                git(p, "add", ".gitignore")  # commit it, or a read-only revert would undo it
+                git(p, "-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost",
+                    "commit", "-qm", "Ignore exported PDFs", "--", ".gitignore")
             if (p / "theme.json").exists() and not (p / META).exists():
                 (p / "theme.json").rename(p / META)
                 gi = p / ".gitignore"
@@ -112,6 +119,8 @@ def create_theme(title: str, brief: str = "") -> dict:
         "slug": slug,
         "title": title,
         "brief": brief,
+        "instructions": "",
+        "file_added": {},
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "access": "readonly",
         "pinned": [],
@@ -237,8 +246,11 @@ def read_text_for_prompt(path: Path, limit: int = 400_000) -> str:
     return text
 
 
+OUTPUT_NAMES = ("summary.md", "decision.md", "action-items.md", "rounds/digest.md")
+
+
 def read_output(slug: str, name: str) -> str | None:
-    if name not in ("summary.md", "decision.md", "action-items.md", "rounds/digest.md"):
+    if name not in OUTPUT_NAMES:
         raise ValueError(name)
     p = theme_dir(slug) / name
     return p.read_text() if p.exists() else None

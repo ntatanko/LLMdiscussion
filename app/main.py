@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -97,8 +97,9 @@ class ThemeUpdate(BaseModel):
     brief: str | None = None
     access: Literal["readonly", "paste", "full"] | None = None
     pinned: list[str] | None = None
-    participants: list[Participant] | None = Field(default=None, min_length=2, max_length=4)
+    participants: list[Participant] | None = Field(default=None, min_length=2, max_length=6)
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
+    instructions: str | None = Field(default=None, max_length=50_000)
 
 
 @app.get("/api/themes")
@@ -141,8 +142,9 @@ def put_theme(slug: str, body: ThemeUpdate):
 # ---------- files ----------
 
 @app.post("/api/themes/{slug}/files")
-async def upload(slug: str, files: list[UploadFile]):
-    _theme_or_404(slug)
+async def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
+    """Add files to context/. Files added after round 1 are flagged as new for the next round."""
+    theme = _theme_or_404(slug)
     _not_busy(slug)
     saved = []
     for f in files:
@@ -151,6 +153,13 @@ async def upload(slug: str, files: list[UploadFile]):
         with dest.open("wb") as out:
             shutil.copyfileobj(f.file, out)
         saved.append(f"context/{name}")
+    rounds = T.load_rounds(slug)
+    if rounds:
+        next_round = rounds[-1]["n"] + 1
+        theme.setdefault("file_added", {}).update({p: next_round for p in saved})
+    if pin:
+        theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), *saved]))
+    T.save_theme(theme)
     runner.snapshot(slug, f"Add {', '.join(saved)}")
     return {"saved": saved}
 
@@ -194,7 +203,8 @@ def output(slug: str, name: str):
 
 class RunBody(BaseModel):
     rounds: int = Field(1, ge=1, le=20)
-    order: Literal["sequential", "parallel"] = "sequential"
+    order: Literal["sequential", "parallel"] = "sequential"  # used only when plan is empty
+    plan: list[list[str]] = Field(default_factory=list)  # steps in order; ids in a step run in parallel
     note: str = ""
 
 
@@ -203,8 +213,13 @@ async def run(slug: str, body: RunBody):
     theme = _theme_or_404(slug)
     if len(theme["participants"]) < 2:
         raise HTTPException(400, "need at least two participants")
+    plan = runner.normalize_plan(theme, body.plan, body.order)
+    if not plan:
+        raise HTTPException(400, "the round plan has no participants")
+    theme["round_plan"] = plan  # remembered as the default for the next run
+    T.save_theme(theme)
     try:
-        runner.start_rounds(slug, body.rounds, body.order, body.note.strip())
+        runner.start_rounds(slug, body.rounds, plan, body.note.strip())
     except runner.Busy:
         raise HTTPException(409, "already running")
     return {"ok": True}
@@ -247,6 +262,25 @@ async def digest(slug: str, body: DigestBody):
     except runner.Busy:
         raise HTTPException(409, "already running")
     return {"ok": True}
+
+
+@app.get("/api/themes/{slug}/pdf")
+def pdf(slug: str, name: str = "summary.md"):
+    """Render an output document to <name>.pdf in the chat folder and download it."""
+    theme = _theme_or_404(slug)
+    if name not in T.OUTPUT_NAMES:
+        raise HTTPException(400, "unknown document")
+    text = T.read_output(slug, name)
+    if text is None:
+        raise HTTPException(404, "document not written yet")
+    from .pdf import PdfUnavailable, render_pdf
+
+    out = T.theme_dir(slug) / (Path(name).stem + ".pdf")
+    try:
+        render_pdf(text, theme, out)
+    except PdfUnavailable as e:
+        raise HTTPException(501, str(e))
+    return FileResponse(out, media_type="application/pdf", filename=f"{slug}-{out.name}")
 
 
 @app.delete("/api/themes/{slug}/digest")

@@ -44,7 +44,7 @@ def transcript(rounds: list[dict], digest: str | None, digest_upto: int, upto_ro
     for r in rounds:
         if r["n"] >= upto_round or r["n"] <= (digest_upto if digest else 0):
             continue
-        parts.append(f"### Round {r['n']} ({r['order']})")
+        parts.append(f"### Round {r['n']} ({plan_label(r)})")
         if r.get("note"):
             parts.append(f"**Moderator:** {r['note']}\n")
         for t in r["turns"]:
@@ -58,50 +58,77 @@ def transcript(rounds: list[dict], digest: str | None, digest_upto: int, upto_ro
     return "\n".join(parts).strip()
 
 
-def context_section(theme: dict, theme_path: Path) -> str:
+def plan_label(r: dict) -> str:
+    """Human label for how a round ran, e.g. 'Claude ‖ Gemini → Judge'."""
+    plan = r.get("plan")
+    if not plan:
+        return r.get("order", "sequential")
+    names = {t["participant"]["id"]: t["participant"]["name"] for t in r.get("turns", [])}
+    return " → ".join(" ‖ ".join(names.get(pid, "?") for pid in step) for step in plan) or r.get("order", "")
+
+
+def was_parallel(r: dict | None) -> bool:
+    if not r:
+        return False
+    if r.get("plan"):
+        return any(len(step) > 1 for step in r["plan"])
+    return r.get("order") == "parallel"
+
+
+def new_files(theme: dict, round_n: int) -> list[str]:
+    """Files the moderator added since the previous round started."""
+    return [p for p, n in (theme.get("file_added") or {}).items() if n == round_n]
+
+
+def context_section(theme: dict, theme_path: Path, round_n: int = 0) -> str:
+    fresh = set(new_files(theme, round_n)) if round_n else set()
+    tag = lambda p: " **(new — added by the moderator for this round)**" if p in fresh else ""  # noqa: E731
     files = list_files(theme["slug"])
     pinned = [f for f in theme.get("pinned", []) if (theme_path / f).is_file()]
     out = []
     others = [f for f in files if f["path"] not in pinned]
     if others and theme["access"] != "paste":
         out.append("Files available in the chat folder:")
-        out += [f"- `{f['path']}` ({f['size']:,} bytes)" for f in others]
+        out += [f"- `{f['path']}` ({f['size']:,} bytes){tag(f['path'])}" for f in others]
         out.append("")
     for rel in pinned:
         text = read_text_for_prompt(theme_path / rel)
-        out.append(f"### Pinned file: `{rel}`\n\n<file path=\"{rel}\">\n{text}\n</file>\n")
+        out.append(f"### Pinned file: `{rel}`{tag(rel)}\n\n<file path=\"{rel}\">\n{text}\n</file>\n")
     if not out:
         out.append("(no context files)")
     return "\n".join(out)
 
 
 def build_turn_prompt(theme: dict, theme_path: Path, participant: dict, rounds: list[dict],
-                      round_n: int, order: str, note: str, current_turns: list[dict],
-                      digest: str | None) -> str:
+                      round_n: int, note: str, current_turns: list[dict], digest: str | None,
+                      peers: list[str] | tuple = ()) -> str:
+    """current_turns: answers from earlier steps of this round (visible to this participant).
+    peers: names answering in the same step, at the same time (not visible)."""
     others = [p for p in theme["participants"] if p["id"] != participant["id"]]
     others_txt = "\n".join(f"- **{p['name']}** — {role_label(p)}" for p in others) or "- (none)"
     prev = next((r for r in rounds if r["n"] == round_n - 1), None)
 
-    if order == "parallel":
-        task = (
-            f"This is round {round_n}. All participants answer this round independently and at the same "
-            "time; you will see the others' answers only in the next round."
-        )
-    else:
-        task = (
-            f"This is round {round_n}. Respond to the discussion so far, including any earlier turns of "
-            "this round shown above."
-        )
-    if prev and prev["order"] == "parallel":
+    task = f"This is round {round_n}. Respond to the discussion so far"
+    task += ", including the earlier answers of this round shown above." if current_turns else "."
+    if peers:
         task += (
-            " In the previous round everyone answered independently: start by cross-reviewing the other "
-            "participants' answers (where they are right, where they are wrong, what they missed)."
+            f" In this step you answer at the same time as {', '.join(peers)}, independently: you can't see "
+            "their answers yet."
+        )
+    if was_parallel(prev):
+        task += (
+            " In the previous round some participants answered independently: where relevant, cross-review "
+            "their answers (where they are right, where they are wrong, what they missed)."
         )
     if round_n == 1 and not current_turns:
         task += " You are opening the discussion."
+    fresh = new_files(theme, round_n)
+    if fresh:
+        task += " The moderator added new files for this round: " + ", ".join(f"`{p}`" for p in fresh) + \
+            ". Take them into account."
 
-    hist = transcript(rounds, digest, theme.get("digest_upto", 0), round_n,
-                      current_turns if order == "sequential" else None)
+    hist = transcript(rounds, digest, theme.get("digest_upto", 0), round_n, current_turns or None)
+    instr = (theme.get("instructions") or "").strip()
 
     return f"""# Moderated discussion: {theme['title']}
 
@@ -109,7 +136,7 @@ You are **{participant['name']}**, one participant in a structured, multi-model 
 
 ## Your role
 {participant.get('role_prompt') or ROLES.get(participant.get('role', ''), {}).get('prompt', '')}
-
+{('## Standing instructions from the moderator (apply to every turn)' + chr(10) + instr + chr(10)) if instr else ''}
 ## Other participants
 {others_txt}
 
@@ -119,7 +146,7 @@ You are **{participant['name']}**, one participant in a structured, multi-model 
 ## Context
 {ACCESS_TEXT[theme['access']]}
 
-{context_section(theme, theme_path)}
+{context_section(theme, theme_path, round_n)}
 
 ## Discussion so far
 {hist or '(nothing yet)'}
@@ -141,7 +168,7 @@ You are acting as a neutral rapporteur for the human moderator.
 
 ## Original topic / question
 {theme.get('brief') or '(see context)'}
-
+{('## Standing instructions the moderator gave the participants' + chr(10) + theme['instructions'].strip() + chr(10)) if (theme.get('instructions') or '').strip() else ''}
 ## Context
 {ACCESS_TEXT['paste'] if theme['access'] == 'paste' else ACCESS_TEXT['readonly']}
 

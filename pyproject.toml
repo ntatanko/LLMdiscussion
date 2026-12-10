@@ -8,6 +8,8 @@ dependencies = [
   "uvicorn[standard]>=0.30",
   "python-multipart>=0.0.9",
   "pypdf>=4.3",
+  "markdown>=3.6",
+  "weasyprint>=62",
 ]
 
 [dependency-groups]

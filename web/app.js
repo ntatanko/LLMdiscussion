@@ -1,6 +1,8 @@
 "use strict";
 
-const S = { catalog: null, themes: [], slug: null, d: null, tab: "setup", es: null, live: {}, saveT: null };
+const S = { catalog: null, themes: [], slug: null, d: null, tab: "setup", es: null, live: {}, saveT: null,
+  plan: null, dec: { note: "", rounds: 1, pin: true }, finished: {} };
+const MAXP = 6;
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || "")) : `<pre>${esc(s)}</pre>`;
@@ -72,7 +74,7 @@ $("#new-dialog").addEventListener("close", async () => {
 
 async function openTheme(slug) {
   if (S.es) { S.es.close(); S.es = null; }
-  S.slug = slug; S.live = {};
+  S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
   history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
   await refresh();
   if (!S.d.rounds.length && S.tab === "discussion") S.tab = "setup";
@@ -114,6 +116,8 @@ function connect() {
       }
       case "turn_end":
         delete S.live[ev.turn.id];
+        // in a parallel step the round is saved only when the whole step ends: keep the answer visible
+        if (ev.round > 0) S.finished[ev.turn.id] = { ...ev.turn, _round: ev.round };
         await refresh(); renderDiscussion(); renderDecision();
         break;
       case "round_start": case "round_end":
@@ -186,6 +190,11 @@ function renderSetup() {
       <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span></p>
     </div>
     <div class="card">
+      <h2>Chat instructions</h2>
+      <textarea id="instructions" class="instr-input" rows="8" placeholder="Standing rules for every model, every turn. E.g. 'Answer in Russian. Max 200 words. Cite file names when you use them. Prefer numbers over adjectives.'">${esc(t.instructions || "")}</textarea>
+      <p class="muted">Sent with every turn and to the synthesis. You can also edit them on the Discussion tab between rounds.</p>
+    </div>
+    <div class="card">
       <h2>Context files</h2>
       <div class="drop" id="drop">Drop files here or click to add<input type="file" id="file-in" multiple hidden></div>
       <div class="files">${ctx.map(fileRow).join("") || `<div class="muted">No files yet.</div>`}</div>
@@ -205,10 +214,10 @@ function renderSetup() {
     </div>
     <div class="card span2">
       <div class="row" style="margin-bottom:10px">
-        <h2 class="grow" style="margin:0">Participants (${t.participants.length}/4, in speaking order)</h2>
+        <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
         <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400">Role preset
           <select id="preset" ${busy ? "disabled" : ""}><option value="">Apply…</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: v.label })))}</select></label>
-        <button id="add-p" ${t.participants.length >= 4 || busy ? "disabled" : ""}>+ Add participant</button>
+        <button id="add-p" ${t.participants.length >= MAXP || busy ? "disabled" : ""}>+ Add participant</button>
       </div>
       <div class="participants">${t.participants.map(pCard).join("")}</div>
     </div>
@@ -239,6 +248,7 @@ function pCard(p, i) {
 function wireSetup() {
   const t = S.d.theme;
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
+  $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
   const drop = $("#drop"), fin = $("#file-in");
@@ -302,34 +312,74 @@ function debounceSave(patch, local) {
   clearTimeout(S.saveT); S.pending = { ...(S.pending || {}), ...patch };
   S.saveT = setTimeout(() => { const p = S.pending; S.pending = null; save(p); }, 500);
 }
-async function upload(fileList) {
+async function upload(fileList, pin = false) {
   if (!fileList?.length) return;
   const fd = new FormData(); for (const f of fileList) fd.append("files", f);
+  if (pin) fd.append("pin", "true");
   await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/files`, fd);
-  await refresh(); renderSetup();
+  await refresh(); renderSetup(); renderDecision();
 }
 const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 
 // ----- discussion -----
+function renderInstrPanel() {
+  const el = $("#instr-panel"); if (!el) return;
+  if (document.activeElement?.id === "instr-live") return;  // don't clobber while typing
+  const v = S.d.theme.instructions || "";
+  const open = el.querySelector("details")?.open ?? !S.d.rounds.length;
+  el.innerHTML = `<details class="instr" ${open ? "open" : ""}>
+    <summary><b>Chat instructions</b> <span class="muted">${v.trim() ? esc(v.trim().split("\n")[0].slice(0, 90)) + (v.length > 90 ? "…" : "") : "none: rules that apply to every turn"}</span></summary>
+    <textarea id="instr-live" class="instr-input" rows="4" placeholder="Standing rules for every model, every turn.">${esc(v)}</textarea>
+    <div class="muted">Saved automatically; used from the next turn on.</div></details>`;
+  $("#instr-live").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
+}
+
+const pname = (r, pid) => r.turns.find((t) => t.participant.id === pid)?.participant.name
+  || S.d.theme.participants.find((p) => p.id === pid)?.name || "?";
+function roundLabel(r) {
+  if (!r.plan) return r.order;
+  return r.plan.map((step) => step.map((pid) => pname(r, pid)).join(" ‖ ")).join(" → ");
+}
+function stagesOf(r, liveHere) {
+  // [{k, items:[{turn}|{live}]}] in step order; old rounds have no stage numbers
+  const m = new Map();
+  r.turns.forEach((t, i) => {
+    const k = t.stage || (r.order === "parallel" ? 1 : i + 1);
+    if (!m.has(k)) m.set(k, []); m.get(k).push({ turn: t });
+  });
+  liveHere.forEach((l) => { const k = l.stage || 99; if (!m.has(k)) m.set(k, []); m.get(k).push({ live: l }); });
+  return [...m.entries()].sort((a, b) => a[0] - b[0]).map(([k, items]) => ({ k, items }));
+}
+
 function renderDiscussion() {
-  const el = $("#tab-discussion"), keepBottom = isNearBottom();
+  const tab = $("#tab-discussion");
+  if (!$("#rounds-wrap")) tab.innerHTML = `<div id="instr-panel"></div><div id="rounds-wrap"></div>`;
+  const el = $("#rounds-wrap"), keepBottom = isNearBottom();
+  renderInstrPanel();
   const rounds = S.d.rounds, liveList = Object.values(S.live);
   if (!rounds.length && !liveList.length) {
-    el.innerHTML = `<div class="empty"><h1>No rounds yet</h1><p>Check the setup, then press <b>Run</b> in the bar below.</p></div>`;
+    el.innerHTML = `<div class="empty"><h1>No rounds yet</h1><p>Check the setup, plan the round in the bar below, then press <b>Run</b>.</p></div>`;
     return;
   }
   const digestUpto = S.d.theme.digest_upto || 0;
   el.innerHTML = `<div class="rounds">${rounds.map((r) => {
     const liveHere = liveList.filter((l) => l.round === r.n);
+    const saved = new Set(r.turns.map((t) => t.id));
+    for (const [id, t] of Object.entries(S.finished)) if (saved.has(id)) delete S.finished[id];
+    const pending = Object.values(S.finished).filter((t) => t._round === r.n);
+    const stages = stagesOf({ ...r, turns: [...r.turns, ...pending] }, liveHere);
+    const showSteps = stages.length > 1 && stages.some((s) => s.items.length > 1);
     return `
     <section>
-      <div class="round-head"><h3>Round ${r.n}</h3><span class="badge">${r.order}</span>
+      <div class="round-head"><h3>Round ${r.n}</h3><span class="badge" title="Steps run in order; ‖ = in parallel">${esc(roundLabel(r))}</span>
         ${r.n <= digestUpto ? `<span class="badge" title="Later prompts use the digest instead of this round">in digest</span>` : ""}
         <span class="sp"></span>
         ${r.n === rounds[rounds.length - 1].n && !S.d.busy ? `<button class="link" data-delround="${r.n}" title="Delete this round so you can re-run it">delete round</button>` : ""}
       </div>
       ${r.note ? `<div class="modnote"><b>Moderator:</b> ${esc(r.note)}</div>` : ""}
-      <div class="turns ${r.order}">${r.turns.map((t) => turnCard(r, t)).join("")}${liveHere.map(liveCard).join("")}</div>
+      ${stages.map((s, i) => `
+        ${showSteps ? `<div class="step-label">Step ${i + 1}${s.items.length > 1 ? " · in parallel" : ""}</div>` : ""}
+        <div class="turns ${s.items.length > 1 ? "parallel" : ""}">${s.items.map((it) => it.turn ? turnCard(r, it.turn) : liveCard(it.live)).join("")}</div>`).join("")}
     </section>`;
   }).join("")}
   ${liveList.filter((l) => l.round === 0).map((l) => `<section><div class="round-head"><h3>${esc(l.participant.name)}</h3></div><div class="turns">${liveCard(l)}</div></section>`).join("")}
@@ -357,7 +407,8 @@ function head(p) {
 function turnCard(r, t) {
   const p = t.participant, u = t.usage || {}, long = (t.text || "").length > 2500;
   const toks = u.input_tokens != null ? `${(u.input_tokens / 1000).toFixed(1)}k in · ${((u.output_tokens || 0) / 1000).toFixed(1)}k out` : "";
-  const fcLabel = (t.file_changes_reverted === false || S.d.theme.access === "full") ? (r.order === "parallel" ? "Files changed this round" : "Changed files") : "Reverted file changes";
+  const shared = t.file_changes_shared ?? r.order === "parallel";
+  const fcLabel = (t.file_changes_reverted === false || S.d.theme.access === "full") ? (shared ? "Files changed in this step" : "Changed files") : "Reverted file changes";
   const fc = t.file_changes?.length ? `<div class="warnline">${fcLabel}: ${esc(t.file_changes.join(", "))}</div>` : "";
   return `
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
@@ -412,7 +463,10 @@ function renderDecision() {
     return;
   }
   const nR = S.d.rounds.length;
-  const lastOrder = S.d.rounds[nR - 1]?.order || "sequential";
+  ensurePlan();
+  const ps = t.participants, nStepsMax = ps.length;
+  const steps = planSteps();
+  const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
   const synthOpts = [
     ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),
     ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high` })),
@@ -423,14 +477,25 @@ function renderDecision() {
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
-      <div class="row">
-        <button class="primary" id="run">▶ Run</button>
-        <input type="number" class="num" id="nrounds" min="1" max="20" value="1" title="Rounds to run before pausing again">
-        <span class="muted">round(s),</span>
-        <select id="order">${opts([{ id: "sequential", label: "sequential (reply in turn)" }, { id: "parallel", label: "parallel (independent)" }], lastOrder)}</select>
+      <div class="plan">
+        <span class="muted">Round plan:</span>
+        ${ps.map((p) => `<label class="pchip ${p.backend}" title="Same step number = answer in parallel. Steps run in order; later steps see earlier answers.">
+          ${esc(p.name)} <select data-stage="${p.id}">${opts([{ id: "0", label: "skip" }, ...Array.from({ length: nStepsMax }, (_, i) => ({ id: String(i + 1), label: `step ${i + 1}` }))], String(S.plan[p.id] ?? 0))}</select></label>`).join("")}
+        <button class="link" id="plan-seq" title="Everyone in turn, in participant order">all in turn</button>
+        <button class="link" id="plan-par" title="Everyone at the same time">all parallel</button>
+      </div>
+      <div class="plan-preview">${steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`}</div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
+        <input type="number" class="num" id="nrounds" min="1" max="20" value="${S.dec.rounds}" title="Rounds to run before pausing again">
+        <span class="muted">round(s)</span>
+        <button id="attach" title="Add files to context/ for the next round">📎 Add files</button>
+        <label class="inline" title="Pinned files are pasted into every prompt"><input type="checkbox" id="attach-pin" ${S.dec.pin ? "checked" : ""}> pin</label>
+        <input type="file" id="attach-in" multiple hidden>
         <button id="to-setup" title="Change models, roles or effort">Edit participants</button>
       </div>
-      <textarea id="note" rows="2" style="margin-top:8px" placeholder="Moderator note for the next round (optional), e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'"></textarea>
+      ${newFiles.length ? `<div class="muted" style="margin-top:4px">New for round ${nR + 1}: ${newFiles.map((p) => `<span class="mono">${esc(p)}</span>${t.pinned.includes(p) ? " (pinned)" : ""}`).join(", ")}</div>` : ""}
+      <textarea id="note" rows="2" style="margin-top:8px" placeholder="Moderator note for the next round (optional), e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
     </div>
     <div>
       <h4>Finish or compress</h4>
@@ -448,9 +513,18 @@ function renderDecision() {
       </div>
     </div>
   </div>`;
+  $("#note").oninput = (e) => { S.dec.note = e.target.value; };
+  $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); };
+  $("#attach-pin").onchange = (e) => { S.dec.pin = e.target.checked; };
+  $("#attach").onclick = () => $("#attach-in").click();
+  $("#attach-in").onchange = (e) => upload(e.target.files, S.dec.pin);
+  el.querySelectorAll("[data-stage]").forEach((s) => s.onchange = () => { S.plan[s.dataset.stage] = +s.value; renderDecision(); });
+  $("#plan-seq").onclick = () => { ps.forEach((p, i) => S.plan[p.id] = i + 1); renderDecision(); };
+  $("#plan-par").onclick = () => { ps.forEach((p) => S.plan[p.id] = 1); renderDecision(); };
   $("#run").onclick = async () => {
     await flushSave();
-    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: +$("#nrounds").value || 1, order: $("#order").value, note: $("#note").value });
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
+    S.dec.note = "";
     S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
   };
   $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
@@ -475,6 +549,26 @@ function renderDecision() {
   if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
 }
 
+// Round plan: S.plan maps participant id -> step number (0 = skip this round).
+function ensurePlan() {
+  const ps = S.d.theme.participants;
+  if (S.plan && ps.every((p) => p.id in S.plan)) {
+    for (const id of Object.keys(S.plan)) if (!ps.some((p) => p.id === id)) delete S.plan[id];
+    return;
+  }
+  const saved = S.d.theme.round_plan || [];
+  S.plan = {};
+  ps.forEach((p, i) => {
+    const k = saved.findIndex((step) => step.includes(p.id));
+    S.plan[p.id] = saved.length ? (k >= 0 ? k + 1 : 0) : i + 1;
+  });
+}
+function planSteps() {
+  const ps = S.d.theme.participants, by = new Map();
+  ps.forEach((p) => { const k = S.plan[p.id]; if (k > 0) { if (!by.has(k)) by.set(k, []); by.get(k).push(p.id); } });
+  return [...by.entries()].sort((a, b) => a[0] - b[0]).map(([, ids]) => ids);
+}
+
 async function flushSave() {
   if (S.pending) { clearTimeout(S.saveT); const p = S.pending; S.pending = null; await save(p); }
 }
@@ -492,8 +586,20 @@ async function renderOutputs() {
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${docs.filter(Boolean).map((d) => `<div class="card"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
+      ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button></div><div class="body">${md(d.text)}</div></div>`).join("")}
   </div>`;
+  el.querySelectorAll("[data-pdf]").forEach((b) => b.onclick = async () => {
+    b.disabled = true; b.textContent = "rendering…";
+    try {
+      const r = await fetch(`/api/themes/${encodeURIComponent(S.slug)}/pdf?name=${encodeURIComponent(b.dataset.pdf)}`);
+      if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.detail || r.statusText); return; }
+      const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+      a.href = url; a.download = `${S.slug}-${b.dataset.pdf.replace(/\.md$/, "")}.pdf`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      b.textContent = `✓ saved (${b.dataset.pdf.replace(/\.md$/, ".pdf")} in chat folder)`;
+    } finally { b.disabled = false; }
+  });
   el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => {
     const d = docs.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";
   });

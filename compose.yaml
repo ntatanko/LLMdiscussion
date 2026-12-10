@@ -11,6 +11,7 @@ services:
       - claude-auth:/home/agent/.claude        # claude state; auth comes from the token in .env
     environment:
       LLMD_HOST_CHATS_DIR: ${PWD}/chats         # shown in the UI instead of /data/chats
+      TZ: ${TZ:-UTC}                            # set TZ=Area/City in .env for local timestamps
     env_file:
       - path: .env
         required: false

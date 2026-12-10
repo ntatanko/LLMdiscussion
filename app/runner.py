@@ -88,14 +88,15 @@ def participant_snapshot(p: dict) -> dict:
         "role_label": role_label(p)}
 
 
-async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str) -> dict:
+async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str,
+                   stage: int = 0) -> dict:
     h = hub(slug)
     tid = uuid.uuid4().hex[:10]
     snap = participant_snapshot(p)
-    h.live[tid] = {"turn_id": tid, "round": round_n, "participant": snap, "text": "", "tools": []}
+    h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": []}
     h.publish({"type": "turn_start", **h.live[tid]})
     started = time.time()
-    turn = {"id": tid, "participant": snap, "text": "", "error": None, "usage": {},
+    turn = {"id": tid, "stage": stage, "participant": snap, "text": "", "error": None, "usage": {},
             "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
     streamed = []
     chat_dir = T.theme_dir(slug)
@@ -138,13 +139,37 @@ def _digest(slug: str, theme: dict) -> str | None:
     return T.read_output(slug, "rounds/digest.md") if theme.get("digest_upto") else None
 
 
-async def _run_batch(slug: str, n_rounds: int, order: str, note: str) -> None:
+def normalize_plan(theme: dict, plan: list[list[str]] | None, order: str = "sequential") -> list[list[str]]:
+    """Steps of participant ids. Steps run in order; ids inside a step run in parallel."""
+    ids = [p["id"] for p in theme["participants"]]
+    if not plan:
+        return [ids] if order == "parallel" else [[i] for i in ids]
+    seen: set[str] = set()
+    out = []
+    for step in plan:
+        step = [i for i in step if i in ids and i not in seen]
+        seen.update(step)
+        if step:
+            out.append(step)
+    return out
+
+
+def plan_order(plan: list[list[str]]) -> str:
+    if len(plan) == 1 and len(plan[0]) > 1:
+        return "parallel"
+    return "sequential" if all(len(s) == 1 for s in plan) else "mixed"
+
+
+async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
     h = hub(slug)
     for i in range(n_rounds):
         theme = T.load_theme(slug)
         rounds = T.load_rounds(slug)
         n = (rounds[-1]["n"] + 1) if rounds else 1
-        rnd = {"n": n, "order": order, "note": note if i == 0 else "",
+        steps = normalize_plan(theme, plan)
+        if not steps:
+            raise RuntimeError("the round plan has no participants")
+        rnd = {"n": n, "order": plan_order(steps), "plan": steps, "note": note if i == 0 else "",
                "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
         T.save_round(slug, rnd)
         h.publish({"type": "round_start", "round": rnd})
@@ -152,31 +177,30 @@ async def _run_batch(slug: str, n_rounds: int, order: str, note: str) -> None:
         access = theme["access"]
         d = T.theme_dir(slug)
         digest = _digest(slug, theme)
-        h.activity = f"Round {n} of this batch ({i + 1}/{n_rounds})"
+        by_id = {p["id"]: p for p in theme["participants"]}
 
-        if order == "parallel":
-            prompts = [build_turn_prompt(theme, d, p, rounds, n, order, rnd["note"], [], digest)
-                       for p in theme["participants"]]
+        for k, step in enumerate(steps, start=1):
+            if h.cancelled:
+                break
+            h.activity = f"Round {n}, step {k}/{len(steps)}" + (f" (batch {i + 1}/{n_rounds})" if n_rounds > 1 else "")
+            members = [by_id[pid] for pid in step]
+            visible = [t for t in rnd["turns"] if not t.get("dropped")]
+            prompts = [
+                build_turn_prompt(theme, d, p, rounds, n, rnd["note"], visible, digest,
+                                  peers=[m["name"] for m in members if m["id"] != p["id"]])
+                for p in members
+            ]
             results = await asyncio.gather(*[
-                run_turn(slug, theme, p, n, pr, access) for p, pr in zip(theme["participants"], prompts)])
-            rnd["turns"] = list(results)
-            reverted = enforce_access(slug, access, f"round {n} (parallel)")
-            if reverted:
-                for t in rnd["turns"]:
-                    t["file_changes"] = reverted
-            T.save_round(slug, rnd)
-        else:
-            for p in theme["participants"]:
-                if h.cancelled:
-                    break
-                prompt = build_turn_prompt(theme, d, p, rounds, n, order, rnd["note"], rnd["turns"], digest)
-                t = await run_turn(slug, theme, p, n, prompt, access)
-                changed = enforce_access(slug, access, f"{p['name']} in round {n}")
+                run_turn(slug, theme, p, n, pr, access, stage=k) for p, pr in zip(members, prompts)])
+            label = members[0]["name"] if len(members) == 1 else f"step {k}"
+            changed = enforce_access(slug, access, f"{label} in round {n}")
+            for t in results:
                 if changed:
                     t["file_changes"] = changed
                     t["file_changes_reverted"] = access != "full"
+                    t["file_changes_shared"] = len(members) > 1
                 rnd["turns"].append(t)
-                T.save_round(slug, rnd)
+            T.save_round(slug, rnd)
         rnd["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         T.save_round(slug, rnd)
         h.publish({"type": "round_end", "round": rnd})
@@ -207,13 +231,13 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         h.publish({"type": "status", "status": theme["status"]})
 
 
-def start_rounds(slug: str, n_rounds: int, order: str, note: str) -> None:
+def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
     h = hub(slug)
     if h.busy:
         raise Busy()
     h.cancelled = False
     h.task = asyncio.create_task(
-        _job(slug, lambda: _run_batch(slug, n_rounds, order, note), "awaiting_decision"))
+        _job(slug, lambda: _run_batch(slug, n_rounds, plan, note), "awaiting_decision"))
 
 
 def _pick(theme: dict, spec: dict) -> dict:
