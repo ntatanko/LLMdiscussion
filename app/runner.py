@@ -12,6 +12,7 @@ from .backends.base import Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import build_digest_prompt, build_synthesis_prompt, build_turn_prompt, role_label
 from .roles import SYNTH_TEMPLATES
+from .sandbox import SANDBOX, finish_stage, prepare_stage
 
 BACKENDS: dict[str, Backend] = {"claude": ClaudeBackend(), "agy": AgyBackend()}
 GIT_ID = ["-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost"]
@@ -97,7 +98,9 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     turn = {"id": tid, "participant": snap, "text": "", "error": None, "usage": {},
             "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
     streamed = []
-    req = TurnRequest(prompt=prompt, cwd=T.theme_dir(slug), model=p["model"], effort=p["effort"],
+    chat_dir = T.theme_dir(slug)
+    stage = prepare_stage(chat_dir, access, tid) if SANDBOX else None
+    req = TurnRequest(prompt=prompt, cwd=stage or chat_dir, model=p["model"], effort=p["effort"],
                       access=access, timeout_s=float(theme.get("turn_timeout_s", 1200)))
     try:
         async for ev in BACKENDS[p["backend"]].stream(req, h.procs):
@@ -119,6 +122,9 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     except Exception as e:  # noqa: BLE001
         turn["error"] = f"{type(e).__name__}: {e}"
         turn["text"] = "".join(streamed).strip()
+    finally:
+        if stage:
+            finish_stage(stage, chat_dir, access)
     if h.cancelled and not turn["error"] and not turn["text"]:
         turn["error"] = "Cancelled"
     turn["usage"].setdefault("duration_s", round(time.time() - started, 1))

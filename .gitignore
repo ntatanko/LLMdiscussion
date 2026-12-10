@@ -5,3 +5,4 @@ __pycache__/
 # chat folders hold private context; keep them out of the app repo
 chats/
 themes/
+.env

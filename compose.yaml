@@ -1,0 +1,24 @@
+services:
+  app:
+    build: .
+    image: llm-discussion:latest
+    container_name: llm-discussion
+    ports:
+      - "127.0.0.1:${LLMD_PORT:-8765}:8765"   # reachable from this Mac only
+    volumes:
+      - ./chats:/data/chats                    # the only host folder the container sees
+      - agy-auth:/home/agent/.gemini           # agy login (agy login --no-browser)
+      - claude-auth:/home/agent/.claude        # claude state; auth comes from the token in .env
+    env_file:
+      - path: .env
+        required: false
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, KILL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+
+volumes:
+  agy-auth:
+  claude-auth:

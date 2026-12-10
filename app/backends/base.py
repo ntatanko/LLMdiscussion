@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Literal
 
+from ..sandbox import cli_kwargs
+
 Access = Literal["readonly", "paste", "full"]
 
 # macOS ARG_MAX is ~1 MiB; keep a safe margin for env + other args.
@@ -61,6 +63,7 @@ class Backend:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,  # own process group so cancel kills children too
             limit=16 * 1024 * 1024,
+            **cli_kwargs(),  # container mode: run as the unprivileged agent user
         )
         procs.add(proc)
         stderr_chunks: list[bytes] = []

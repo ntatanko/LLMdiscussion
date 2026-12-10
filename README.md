@@ -14,6 +14,43 @@ uv run uvicorn app.main:app --port 8765
 
 Then open http://localhost:8765.
 
+## Run isolated (Docker)
+
+The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as an unprivileged `agent` user on a per-turn copy of the chat:
+- **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
+- **Full agent:** only `work/` is writable, and new or changed files there are copied back to the chat after the turn.
+
+The UI is published on `127.0.0.1` only.
+
+One-time setup:
+
+1. On your Mac, create a long-lived Claude token and put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN=...` (see `.env.example`):
+   ```bash
+   claude setup-token
+   ```
+2. Build and start the container:
+   ```bash
+   docker compose up -d --build
+   ```
+3. Sign in to agy inside the container. It prints a URL; open it, then paste the code back. The login is kept in the `agy-auth` volume.
+   ```bash
+   docker compose exec -u agent app agy login --no-browser
+   ```
+
+Then open http://localhost:8765. To stop the container:
+
+```bash
+docker compose down
+```
+
+To check agy's login:
+
+```bash
+docker compose exec -u agent app agy login --status
+```
+
+Don't run the local server (`uv run uvicorn …`) and the container at the same time: they share `chats/` and port 8765.
+
 ## How it works
 
 Each chat is a folder in `chats/<slug>/`:

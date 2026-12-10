@@ -16,6 +16,7 @@ reverted (read-only modes) or reviewed (full-agent mode).
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -23,7 +24,7 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-THEMES_DIR = ROOT / "chats"
+THEMES_DIR = Path(os.environ.get("LLMD_CHATS_DIR") or ROOT / "chats")
 META = "chat.json"
 
 GITIGNORE = """# app-owned files: never snapshotted or reverted
