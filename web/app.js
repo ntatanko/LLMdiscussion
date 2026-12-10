@@ -128,6 +128,7 @@ function connect() {
         break;
       case "status":
         await refresh(); renderAll(); loadThemes();
+        if (ev.status !== "running") loadQuota(true);  // a round just used quota
         break;
       case "error":
         alert(ev.message);
@@ -606,3 +607,42 @@ async function renderOutputs() {
 }
 
 boot();
+
+// ----- agy quota (sidebar) -----
+const QUOTA_SHORT = { "Gemini Models": "Gemini", "Claude and GPT models": "Claude / GPT via agy" };
+function untilText(iso) {
+  if (!iso) return "full";
+  const ms = new Date(iso) - Date.now();
+  if (ms <= 0) return "refreshing";
+  const h = Math.floor(ms / 3600000), m = Math.round((ms % 3600000) / 60000);
+  return h >= 24 ? `resets in ${Math.floor(h / 24)}d ${h % 24}h` : h ? `resets in ${h}h ${m}m` : `resets in ${m}m`;
+}
+async function loadQuota(refresh = false) {
+  const el = $("#quota"); if (!el) return;
+  let q;
+  try { q = await (await fetch(`/api/quota${refresh ? "?refresh=true" : ""}`)).json(); }
+  catch { q = { ok: false, error: "server unreachable", groups: [] }; }
+  const head = `<div class="quota-head"><span>Antigravity quota</span>
+    <button class="link" id="quota-refresh" title="Read quota now">↻</button></div>`;
+  if (!q.ok) {
+    el.innerHTML = head + `<div class="muted quota-err">${esc(q.error || "unavailable")}</div>`;
+  } else {
+    el.innerHTML = head + q.groups.map((g) => `
+      <div class="quota-group" title="${esc(g.models.join(", "))}">
+        <div class="quota-name">${esc(QUOTA_SHORT[g.name] || g.name)}</div>
+        ${g.buckets.map((b) => {
+          const pct = Math.round((b.remaining ?? 0) * 100);
+          const lvl = pct < 15 ? "low" : pct < 40 ? "mid" : "ok";
+          const reset = b.reset_time ? new Date(b.reset_time).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
+          return `<div class="quota-row" title="${esc(b.description || "")}${reset ? ` · resets ${esc(reset)}` : ""}">
+            <span class="quota-win">${b.window === "5h" ? "5 h" : "week"}</span>
+            <span class="quota-bar"><span class="${lvl}" style="width:${pct}%"></span></span>
+            <span class="quota-pct">${pct}%</span>
+            <span class="quota-reset">${esc(untilText(b.reset_time))}</span></div>`;
+        }).join("")}
+      </div>`).join("");
+  }
+  $("#quota-refresh").onclick = () => loadQuota(true);
+}
+loadQuota();
+setInterval(() => loadQuota(), 5 * 60 * 1000);

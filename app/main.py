@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from . import runner
 from . import themes as T
-from .backends.agy_cli import list_agy_families
+from .backends.agy_cli import agy_usage, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 
@@ -73,6 +74,18 @@ async def catalog(refresh: bool = False):
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
         "themes_dir": T.display_path(T.THEMES_DIR),
     }
+
+
+_quota: dict = {"at": 0.0, "data": None}
+
+
+@app.get("/api/quota")
+async def quota(refresh: bool = False):
+    """agy quota per model group, cached for 60 s (refresh=true forces a new read)."""
+    if refresh or _quota["data"] is None or time.time() - _quota["at"] > 60:
+        _quota["data"] = await asyncio.to_thread(agy_usage)
+        _quota["at"] = time.time()
+    return {**_quota["data"], "fetched": _quota["at"]}
 
 
 # ---------- themes ----------

@@ -92,3 +92,29 @@ class AgyBackend(Backend):
                 return [Event("error", r.get("error") or r.get("status", "error"), data)]
             return [Event("done", r.get("response", ""), data)]
         return []
+
+
+def agy_usage() -> dict:
+    """Quota per model group from `agy usage --json` (fractions remaining + reset times)."""
+    import json
+
+    try:
+        out = subprocess.run(wrap_cmd(["agy", "usage", "--json"]), capture_output=True, text=True,
+                             timeout=60, **cli_kwargs()).stdout
+        data = json.loads(out)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        return {"ok": False, "error": f"agy usage failed: {e}", "groups": []}
+    if data.get("status") != "SUCCESS":
+        return {"ok": False, "error": data.get("error") or data.get("response") or "agy usage failed", "groups": []}
+    cmd = (data.get("command") or {}).get("data") or {}
+    groups = []
+    for g in cmd.get("groups", []):
+        models = (g.get("description") or "").split(":", 1)[-1].strip()
+        groups.append({
+            "name": g.get("name", ""),
+            "models": [m.strip() for m in models.split(",") if m.strip()],
+            "buckets": [{"window": b.get("window"), "remaining": b.get("remaining_fraction"),
+                         "reset_time": b.get("reset_time"), "description": b.get("description", "")}
+                        for b in g.get("buckets", [])],
+        })
+    return {"ok": True, "groups": groups, "note": cmd.get("description", "")}
