@@ -235,6 +235,7 @@ function renderSetup() {
       <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer.</p>
       <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
     </div>
+    ${saversCard(t)}
     <div class="card span2">
       <div class="row" style="margin-bottom:10px">
         <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
@@ -274,6 +275,12 @@ function wireSetup() {
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
+  document.querySelectorAll("[data-saver]").forEach((el) => el.addEventListener("change", () => {
+    const k = el.dataset.saver;
+    let v = el.type === "checkbox" ? el.checked : el.tagName === "SELECT" ? el.value : Math.max(0, +el.value || 0);
+    if (k === "digest_model") { const [backend, model] = v.split(":"); v = { backend, model, effort: "low" }; }
+    save({ token_savers: { [k]: v } });
+  }));
   $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
   const drop = $("#drop"), fin = $("#file-in");
@@ -346,6 +353,41 @@ async function upload(fileList, pin = false) {
 }
 const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 
+// ----- token accounting -----
+const kt = (n) => `${((n || 0) / 1000).toFixed(1)}k`;
+function tokText(u) {
+  if (u.input_tokens == null) return "";
+  const cached = u.cache_read_tokens || 0;
+  const title = `Read ${u.input_tokens} tokens: ${u.fresh_input_tokens ?? "?"} new, ${cached} from cache (much cheaper), ${u.cache_write_tokens || 0} written to cache. Wrote ${u.output_tokens || 0} (incl. ${u.thinking_tokens || 0} thinking).`;
+  return `<span title="${esc(title)}">${kt(u.input_tokens)} in${cached ? ` (${kt(cached)} cached)` : ""} · ${kt(u.output_tokens)} out</span>`;
+}
+function roundTotals(r) {
+  const sum = (k) => r.turns.reduce((a, t) => a + ((t.usage || {})[k] || 0), 0);
+  const tin = sum("input_tokens"); if (!tin) return "";
+  return `<span class="badge" title="All turns of this round: tokens read (cached part) and written">Σ ${kt(tin)} in${sum("cache_read_tokens") ? ` (${kt(sum("cache_read_tokens"))} cached)` : ""} · ${kt(sum("output_tokens"))} out</span>`;
+}
+function saversCard(t) {
+  const s = { ...S.catalog.token_saver_defaults, ...(t.token_savers || {}) };
+  const dm = `${s.digest_model.backend}:${s.digest_model.model}`;
+  const dmOpts = [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
+    ...models("agy").filter((m) => !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
+  const log = (t.digest_log || []).slice(-1)[0];
+  return `<div class="card">
+    <h2>Token savers</h2>
+    <label class="inline saver"><input type="checkbox" data-saver="lean_system" ${s.lean_system ? "checked" : ""}>
+      Short system prompt for Claude turns <span class="muted">(instead of Claude Code's coding-agent prompt)</span></label>
+    <label class="inline saver">Paste all context files when they total up to
+      <input type="number" class="num" data-saver="auto_paste_kb" min="0" max="2000" value="${s.auto_paste_kb}"> KB
+      <span class="muted">(0 = off; then models open files with tools)</span></label>
+    <label class="inline saver"><input type="checkbox" data-saver="auto_digest" ${s.auto_digest ? "checked" : ""}>
+      Compress older rounds when the history exceeds
+      <input type="number" class="num" data-saver="digest_threshold" min="500" step="500" value="${s.digest_threshold}"> tokens,
+      keeping the last <input type="number" class="num" data-saver="keep_rounds" min="0" max="20" value="${s.keep_rounds}"> rounds in full</label>
+    <label class="inline saver">Digest written by <select data-saver="digest_model">${opts(dmOpts, dm)}</select> <span class="muted">at low effort</span></label>
+    ${log ? `<p class="muted">Last digest: rounds 1–${log.upto} by ${esc(log.by)}, ${kt(log.usage?.input_tokens)} in · ${kt(log.usage?.output_tokens)} out.</p>` : ""}
+  </div>`;
+}
+
 // ----- discussion -----
 function renderInstrPanel() {
   const el = $("#instr-panel"); if (!el) return;
@@ -397,6 +439,7 @@ function renderDiscussion() {
     return `
     <section>
       <div class="round-head"><h3>Round ${r.n}</h3><span class="badge" title="Steps run in order; ‖ = in parallel">${esc(roundLabel(r))}</span>
+        ${roundTotals(r)}
         ${r.n <= digestUpto ? `<span class="badge" title="Later prompts use the digest instead of this round">in digest</span>` : ""}
         <span class="sp"></span>
         ${r.n === rounds[rounds.length - 1].n && !S.d.busy ? `<button class="link" data-delround="${r.n}" title="Delete this round so you can re-run it">delete round</button>` : ""}
@@ -431,7 +474,7 @@ function head(p) {
 
 function turnCard(r, t) {
   const p = t.participant, u = t.usage || {}, long = (t.text || "").length > 2500;
-  const toks = u.input_tokens != null ? `${(u.input_tokens / 1000).toFixed(1)}k in · ${((u.output_tokens || 0) / 1000).toFixed(1)}k out` : "";
+  const toks = tokText(u);
   const shared = t.file_changes_shared ?? r.order === "parallel";
   const fcLabel = (t.file_changes_reverted === false || S.d.theme.access === "full") ? (shared ? "Files changed in this step" : "Changed files") : "Reverted file changes";
   const fc = t.file_changes?.length ? `<div class="warnline">${fcLabel}: ${esc(t.file_changes.join(", "))}</div>` : "";

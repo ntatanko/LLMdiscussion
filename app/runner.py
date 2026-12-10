@@ -11,7 +11,8 @@ from . import themes as T
 from .backends.agy_cli import AgyBackend
 from .backends.base import Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
-from .prompts import build_digest_prompt, build_synthesis_prompt, build_turn_prompt, role_label
+from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
+                      effective_access, role_label, savers, system_prompt, transcript)
 from .roles import SYNTH_TEMPLATES
 from .sandbox import SANDBOX, finish_stage, prepare_stage
 
@@ -160,13 +161,14 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     chat_dir = T.theme_dir(slug)
     stage_dir = prepare_stage(chat_dir, access, tid) if SANDBOX else None
     timeout = float(theme.get("turn_timeout_s", 1200))
+    sysp = system_prompt(access) if savers(theme)["lean_system"] else None
     use_fallback = p["backend"] == "claude" and theme.get("claude_fallback", True)
     fb_model = fallback_model(p["model"]) if use_fallback else None
     try:
         skip_claude = fb_model and p["id"] in h.claude_limited  # already hit the limit in this job
         if not skip_claude:
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
-                              access=access, timeout_s=timeout)
+                              access=access, timeout_s=timeout, system_prompt=sysp)
             await _attempt(h, tid, p["backend"], req, turn)
         if fb_model and not h.cancelled and (skip_claude or is_limit_error(turn["error"], turn["usage"])):
             reason = "Claude CLI limit already reached in this run" if skip_claude else (turn["error"] or "")[:300]
@@ -176,7 +178,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
             h.publish({"type": "reset", "turn_id": tid, "text": note})
             turn["tools"].append(note)
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=fb_model, effort=p["effort"],
-                              access=access, timeout_s=timeout)
+                              access=access, timeout_s=timeout, system_prompt=sysp)
             await _attempt(h, tid, "agy", req, turn)
             from .backends.agy_cli import resolve_model
 
@@ -222,6 +224,9 @@ def plan_order(plan: list[list[str]]) -> str:
 async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
     h = hub(slug)
     for i in range(n_rounds):
+        await _maybe_auto_digest(slug)
+        if h.cancelled:
+            break
         theme = T.load_theme(slug)
         rounds = T.load_rounds(slug)
         n = (rounds[-1]["n"] + 1) if rounds else 1
@@ -233,8 +238,8 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
         T.save_round(slug, rnd)
         h.publish({"type": "round_start", "round": rnd})
         snapshot(slug, f"Before round {n}")
-        access = theme["access"]
         d = T.theme_dir(slug)
+        access = effective_access(theme, d)  # read-only chats with all files pasted run without tools
         digest = _digest(slug, theme)
         by_id = {p["id"]: p for p in theme["participants"]}
 
@@ -345,21 +350,53 @@ def start_digest(slug: str, spec: dict, upto: int) -> None:
         raise Busy()
     h.cancelled = False
 
-    async def go():
-        theme = T.load_theme(slug)
-        p = _pick(theme, spec) | {"name": "Digest"}
-        h.activity = f"Compressing rounds 1–{upto}"
-        t = await run_turn(slug, theme, p, 0, build_digest_prompt(theme, T.load_rounds(slug), upto), "paste")
-        enforce_access(slug, "paste", "digest")
-        if t["error"] and not t["text"]:
-            raise RuntimeError(t["error"])
-        (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")
-        theme = T.load_theme(slug)
-        theme["digest_upto"] = upto
-        T.save_theme(theme)
-        h.publish({"type": "output", "file": "rounds/digest.md"})
+    h.task = asyncio.create_task(_job(slug, lambda: _digest_to(slug, spec, upto), "awaiting_decision"))
 
-    h.task = asyncio.create_task(_job(slug, go, "awaiting_decision"))
+
+async def _digest_to(slug: str, spec: dict, upto: int) -> None:
+    """Write rounds/digest.md covering rounds 1..upto (incrementally from the previous digest)."""
+    h = hub(slug)
+    theme = T.load_theme(slug)
+    prev_upto = theme.get("digest_upto", 0)
+    prev = _digest(slug, theme)
+    p = _pick(theme, spec) | {"name": "Digest"}
+    h.activity = f"Compressing rounds 1–{upto}"
+    prompt = build_digest_prompt(theme, T.load_rounds(slug), upto, prev, prev_upto)
+    t = await run_turn(slug, theme, p, 0, prompt, "paste")
+    enforce_access(slug, "paste", "digest")
+    if t["error"] and not t["text"]:
+        raise RuntimeError(t["error"])
+    (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")
+    theme = T.load_theme(slug)
+    theme["digest_upto"] = upto
+    theme.setdefault("digest_log", []).append({"upto": upto, "by": f"{p['backend']}/{p['model']}",
+                                               "usage": t.get("usage", {}),
+                                               "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    T.save_theme(theme)
+    h.publish({"type": "output", "file": "rounds/digest.md"})
+
+
+def auto_digest_upto(theme: dict, rounds: list[dict], digest: str | None) -> int:
+    """Round number to digest up to before the next round, or 0 when not needed."""
+    s = savers(theme)
+    if not s["auto_digest"] or not rounds:
+        return 0
+    prev_upto = theme.get("digest_upto", 0) if digest else 0
+    upto = rounds[-1]["n"] - max(0, int(s["keep_rounds"]))
+    if upto <= prev_upto:
+        return 0
+    hist = transcript(rounds, digest, prev_upto, rounds[-1]["n"] + 1)
+    return upto if approx_tokens(hist) > int(s["digest_threshold"]) else 0
+
+
+async def _maybe_auto_digest(slug: str) -> None:
+    theme = T.load_theme(slug)
+    upto = auto_digest_upto(theme, T.load_rounds(slug), _digest(slug, theme))
+    if upto:
+        try:
+            await _digest_to(slug, savers(theme)["digest_model"], upto)
+        except Exception as e:  # noqa: BLE001 - a failed digest must not stop the discussion
+            hub(slug).publish({"type": "error", "message": f"Automatic digest failed, continuing with the full history: {e}"})
 
 
 def cancel(slug: str) -> bool:

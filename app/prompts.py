@@ -23,6 +23,61 @@ ACCESS_TEXT = {
 }
 
 
+DEFAULT_SAVERS = {
+    "lean_system": True,       # short discussion system prompt for Claude instead of the coding-agent one
+    "auto_paste_kb": 30,       # paste all context files when their text totals at most this (0 = off)
+    "auto_digest": True,       # compress older rounds automatically
+    "digest_threshold": 8000,  # ...when the undigested transcript exceeds this many tokens (approx.)
+    "keep_rounds": 2,          # ...always keeping the last N rounds word-for-word
+    "digest_model": {"backend": "claude", "model": "claude-haiku-5-5", "effort": "low"},
+}
+
+
+def savers(theme: dict) -> dict:
+    return {**DEFAULT_SAVERS, **(theme.get("token_savers") or {})}
+
+
+def approx_tokens(text: str) -> int:
+    return len(text) // 4
+
+
+def system_prompt(access: str) -> str:
+    """Lean system prompt for Claude turns (replaces Claude Code's coding-agent prompt)."""
+    tools = {
+        "readonly": "You have read-only file tools for the working directory; use them only when the material "
+                    "in the message isn't enough. Never modify files.",
+        "paste": "You have no tools: work only from the message.",
+        "full": "You have file tools; you may write drafts under ./work/ when asked. Don't modify ./context/.",
+    }[access]
+    return ("You work for the human moderator of a structured multi-model discussion, run through a local app. "
+            "The user message gives your role, the topic, context material, the discussion so far and your "
+            "task. Follow it exactly and reply in markdown with your contribution only. " + tools)
+
+
+def pasted_files(theme: dict, theme_path: Path) -> tuple[list[str], bool]:
+    """Files whose full text goes into the prompt: pinned ones, plus all files when they are small.
+    Returns (paths, everything_pasted)."""
+    files = [f["path"] for f in list_files(theme["slug"])]
+    pinned = [f for f in theme.get("pinned", []) if (theme_path / f).is_file()]
+    limit = savers(theme)["auto_paste_kb"] * 1024
+    rest = [f for f in files if f not in pinned]
+    if limit and rest:
+        size = 0
+        for f in rest:
+            size += len(read_text_for_prompt(theme_path / f))
+            if size > limit:
+                return pinned, False
+        return pinned + rest, True
+    return pinned, not rest
+
+
+def effective_access(theme: dict, theme_path: Path) -> str:
+    """Read-only chats whose files are all pasted don't need tools at all."""
+    if theme["access"] == "readonly" and pasted_files(theme, theme_path)[1]:
+        return "paste"
+    return theme["access"]
+
+
 def role_label(p: dict) -> str:
     return ROLES.get(p.get("role", ""), {}).get("label", "Custom") if p.get("role") != "custom" else "Custom role"
 
@@ -84,16 +139,18 @@ def context_section(theme: dict, theme_path: Path, round_n: int = 0) -> str:
     fresh = set(new_files(theme, round_n)) if round_n else set()
     tag = lambda p: " **(new — added by the moderator for this round)**" if p in fresh else ""  # noqa: E731
     files = list_files(theme["slug"])
-    pinned = [f for f in theme.get("pinned", []) if (theme_path / f).is_file()]
+    pasted, everything = pasted_files(theme, theme_path)
     out = []
-    others = [f for f in files if f["path"] not in pinned]
+    others = [f for f in files if f["path"] not in pasted]
+    if everything and pasted:
+        out.append("All context files are included in full below; you don't need to open them.\n")
     if others and theme["access"] != "paste":
         out.append("Files available in the chat folder:")
         out += [f"- `{f['path']}` ({f['size']:,} bytes){tag(f['path'])}" for f in others]
         out.append("")
-    for rel in pinned:
+    for rel in pasted:
         text = read_text_for_prompt(theme_path / rel)
-        out.append(f"### Pinned file: `{rel}`{tag(rel)}\n\n<file path=\"{rel}\">\n{text}\n</file>\n")
+        out.append(f"### File: `{rel}`{tag(rel)}\n\n<file path=\"{rel}\">\n{text}\n</file>\n")
     if not out:
         out.append("(no context files)")
     return "\n".join(out)
@@ -144,7 +201,7 @@ You are **{participant['name']}**, one participant in a structured, multi-model 
 {theme.get('brief') or '(no brief given; infer the topic from the context files)'}
 
 ## Context
-{ACCESS_TEXT[theme['access']]}
+{ACCESS_TEXT[effective_access(theme, theme_path)]}
 
 {context_section(theme, theme_path, round_n)}
 
@@ -185,9 +242,17 @@ Output only the document in markdown, starting with a level-1 heading.
 """
 
 
-def build_digest_prompt(theme: dict, rounds: list[dict], upto: int) -> str:
-    hist = transcript([r for r in rounds if r["n"] <= upto], None, 0, upto + 1)
-    return f"""Compress the following discussion (rounds 1–{upto}) on "{theme['title']}" into a faithful digest that later participants can use instead of the full text. Keep every distinct argument, proposal, number, agreement and open disagreement, attributed by participant name. Drop repetition and pleasantries. Target about 20–30% of the original length. Output markdown only.
+def build_digest_prompt(theme: dict, rounds: list[dict], upto: int,
+                        prev_digest: str | None = None, prev_upto: int = 0) -> str:
+    """Digest of rounds 1..upto. With a previous digest of 1..prev_upto, only the newer rounds are
+    sent in full and merged into it (incremental, so the digest prompt stays small)."""
+    if prev_digest and 0 < prev_upto < upto:
+        hist = transcript([r for r in rounds if r["n"] <= upto], prev_digest, prev_upto, upto + 1)
+        what = f"the existing digest of rounds 1–{prev_upto} plus rounds {prev_upto + 1}–{upto} in full"
+    else:
+        hist = transcript([r for r in rounds if r["n"] <= upto], None, 0, upto + 1)
+        what = f"rounds 1–{upto}"
+    return f"""Compress the following discussion on "{theme['title']}" ({what}) into ONE faithful digest of rounds 1–{upto} that later participants can use instead of the full text. Keep every distinct argument, proposal, number, agreement and open disagreement, attributed by participant name, and note how positions changed over the rounds. Drop repetition and pleasantries. Target about 20–30% of the original length. Output markdown only.
 
 {hist}
 """

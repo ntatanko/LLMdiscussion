@@ -212,3 +212,6 @@ label.inline input { width: auto; }
 .model-info .mi-row { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .model-info .dots { letter-spacing: 1px; color: var(--accent); font-weight: 400; }
 .model-info .mi-effort { border-top: 1px solid var(--border); padding-top: 4px; margin-top: 2px; }
+label.inline.saver { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--text); margin: 0 0 10px; }
+label.inline.saver .num { width: 76px; }
+label.inline.saver select { width: auto; }

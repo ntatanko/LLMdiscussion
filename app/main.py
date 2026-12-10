@@ -19,6 +19,7 @@ from . import themes as T
 from .backends.agy_cli import agy_usage, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
+from .prompts import DEFAULT_SAVERS
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -72,6 +73,7 @@ async def catalog(refresh: bool = False):
                     "efforts": {f["id"]: (f["efforts"] or ["default"]) for f in fams}},
         },
         "effort_info": EFFORT_INFO,
+        "token_saver_defaults": DEFAULT_SAVERS,
         "roles": ROLES,
         "presets": PRESETS,
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
@@ -108,6 +110,21 @@ class Participant(BaseModel):
     role_prompt: str = ""
 
 
+class DigestModel(BaseModel):
+    backend: Literal["claude", "agy"]
+    model: str
+    effort: str = "low"
+
+
+class TokenSavers(BaseModel):
+    lean_system: bool | None = None
+    auto_paste_kb: int | None = Field(default=None, ge=0, le=2000)
+    auto_digest: bool | None = None
+    digest_threshold: int | None = Field(default=None, ge=500, le=500_000)
+    keep_rounds: int | None = Field(default=None, ge=0, le=20)
+    digest_model: DigestModel | None = None
+
+
 class ThemeUpdate(BaseModel):
     title: str | None = None
     brief: str | None = None
@@ -117,6 +134,7 @@ class ThemeUpdate(BaseModel):
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
     instructions: str | None = Field(default=None, max_length=50_000)
     claude_fallback: bool | None = None
+    token_savers: TokenSavers | None = None
 
 
 @app.get("/api/themes")
@@ -149,6 +167,8 @@ def get_theme(slug: str):
 def put_theme(slug: str, body: ThemeUpdate):
     theme = _theme_or_404(slug)
     upd = body.model_dump(exclude_none=True)
+    if "token_savers" in upd:  # merge, so the UI can send one field at a time
+        upd["token_savers"] = {**(theme.get("token_savers") or {}), **upd["token_savers"]}
     if "participants" in upd or "access" in upd:
         _not_busy(slug)
     theme.update(upd)

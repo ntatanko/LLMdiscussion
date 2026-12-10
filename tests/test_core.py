@@ -208,3 +208,53 @@ def test_no_fallback_on_other_errors_or_when_disabled(monkeypatch):
     assert "fallback" not in turn and agy2.calls == []
     assert runner.is_limit_error("", {"api_error_status": 429})
     assert runner.fallback_model("claude-haiku-5-5") == "claude-sonnet-5-5"
+
+
+def test_auto_paste_and_effective_access():
+    from app.prompts import effective_access, pasted_files
+
+    t = T.create_theme("paste")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "a.md").write_text("A" * 1000)
+    (d / "context" / "b.md").write_text("B" * 1000)
+    paths, everything = pasted_files(t, d)
+    assert everything and set(paths) == {"context/a.md", "context/b.md"}
+    assert effective_access(t, d) == "paste"  # nothing left to open with tools
+    (d / "context" / "b.md").write_text("B" * 2000)
+    t["token_savers"] = {"auto_paste_kb": 1}  # 1 KB limit; pinned files don't count toward it
+    t["pinned"] = ["context/a.md"]
+    paths, everything = pasted_files(t, d)
+    assert paths == ["context/a.md"] and not everything and effective_access(t, d) == "readonly"
+    t["access"] = "full"
+    assert effective_access(t, d) == "full"
+
+
+def test_auto_digest_trigger_and_incremental_prompt():
+    from app.prompts import build_digest_prompt
+
+    t = T.create_theme("dig")
+    big = "word " * 1500  # ~1.9k tokens per turn
+    rounds = [{"n": n, "order": "sequential", "note": "", "turns": [turn("Claude", f"R{n} {big}")]} for n in range(1, 5)]
+    t["token_savers"] = {"digest_threshold": 3000, "keep_rounds": 2}
+    assert runner.auto_digest_upto(t, rounds, None) == 2       # digest 1-2, keep 3-4 in full
+    t["token_savers"]["auto_digest"] = False
+    assert runner.auto_digest_upto(t, rounds, None) == 0
+    t["token_savers"]["auto_digest"] = True
+    t["digest_upto"] = 2
+    assert runner.auto_digest_upto(t, rounds, "short digest") == 0  # nothing new to fold in yet
+    rounds.append({"n": 5, "order": "sequential", "note": "", "turns": [turn("Claude", f"R5 {big}")]})
+    assert runner.auto_digest_upto(t, rounds, "short digest") == 3
+    p = build_digest_prompt(t, rounds, 3, "PREV DIGEST", 2)
+    assert "PREV DIGEST" in p and "R3 " in p and "R1 " not in p and "R4 " not in p
+
+
+def test_lean_system_prompt_reaches_claude_cmd():
+    from app.backends.base import TurnRequest
+    from app.backends.claude_cli import ClaudeBackend
+    from app.prompts import system_prompt
+    from pathlib import Path
+
+    req = TurnRequest("hi", Path("."), "claude-opus-5-5", "low", "paste", system_prompt=system_prompt("paste"))
+    cmd, _ = ClaudeBackend().build_cmd(req, "hi")
+    assert cmd[cmd.index("--system-prompt") + 1].startswith("You work for the human moderator")
+    assert cmd[cmd.index("--tools") + 1] == ""

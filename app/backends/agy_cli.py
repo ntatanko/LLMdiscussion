@@ -82,9 +82,15 @@ class AgyBackend(Backend):
         if ev == "result":
             r = obj.get("result", {})
             usage = r.get("usage", {}) or {}
+            total_in = usage.get("input_tokens", 0) or 0  # agy's input count already includes cache reads
+            cread = usage.get("cache_read_tokens", 0) or 0
             data = {
-                "input_tokens": usage.get("input_tokens", 0),
+                "input_tokens": total_in,
+                "fresh_input_tokens": max(0, total_in - cread),
+                "cache_read_tokens": cread,
+                "cache_write_tokens": 0,
                 "output_tokens": (usage.get("output_tokens", 0) or 0) + (usage.get("thinking_tokens", 0) or 0),
+                "thinking_tokens": usage.get("thinking_tokens", 0) or 0,
                 "cost_usd": None,
                 "duration_s": r.get("duration_seconds", 0),
             }

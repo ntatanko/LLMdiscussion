@@ -78,6 +78,13 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 **Quota.** The sidebar shows how much of the Antigravity quota has been used for each model group (5-hour and weekly windows, with reset times), read from `agy usage`. It refreshes after every run, every 5 minutes, and on ↻. agy reports only percentages, not absolute limits. Claude used through the claude CLI is billed to your Anthropic plan and isn't shown.
 
+**Token savers** (Setup → Token savers, all on by default):
+- *Short system prompt for Claude turns:* replaces Claude Code's coding-agent prompt. This cut Claude's input by about 70% in testing.
+- *Auto-paste:* when the context files total 30 KB or less, all of them are pasted into the prompt. Read-only chats then run without tools, so models don't re-open files every round.
+- *Rolling digest:* when the history exceeds 8k tokens, older rounds are compressed by a cheap model, and the last 2 rounds stay in full. Each new digest is built from the previous one.
+
+Each answer shows the tokens it read (how many came from cache) and wrote, and each round shows its total. agy's own ~10k-token system prompt per turn can't be changed from the app.
+
 **Model descriptions.** Each participant card shows what the chosen model is good for, its relative token use (1–5 dots), speed, a cost note, and what the chosen effort level means. The texts live in `app/model_info.py`, with sources noted there; unverified third-party figures are marked. Edit that file to adjust them.
 
 **Claude fallback.** If a claude CLI turn fails because the Claude subscription limit is reached, the turn is retried through agy with the nearest Claude model:

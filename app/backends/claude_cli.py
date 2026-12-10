@@ -30,6 +30,8 @@ class ClaudeBackend(Backend):
         ]
         if req.access == "full":
             cmd += ["--permission-mode", "acceptEdits"]
+        if req.system_prompt:  # lean discussion prompt instead of Claude Code's coding-agent prompt
+            cmd += ["--system-prompt", req.system_prompt]
         # Prompt goes over stdin: no ARG_MAX limit for Claude.
         return cmd, req.prompt.encode()
 
@@ -55,11 +57,16 @@ class ClaudeBackend(Backend):
             return out
         if t == "result" or ("duration_api_ms" in obj and "usage" in obj):
             usage = obj.get("usage", {}) or {}
+            fresh = usage.get("input_tokens", 0) or 0
+            cread = usage.get("cache_read_input_tokens", 0) or 0
+            cwrite = usage.get("cache_creation_input_tokens", 0) or 0
             data = {
-                "input_tokens": (usage.get("input_tokens", 0) or 0)
-                + (usage.get("cache_read_input_tokens", 0) or 0)
-                + (usage.get("cache_creation_input_tokens", 0) or 0),
+                "input_tokens": fresh + cread + cwrite,  # everything the model read
+                "fresh_input_tokens": fresh,
+                "cache_read_tokens": cread,
+                "cache_write_tokens": cwrite,
                 "output_tokens": usage.get("output_tokens", 0),
+                "thinking_tokens": (usage.get("output_tokens_details") or {}).get("thinking_tokens", 0),
                 "cost_usd": obj.get("total_cost_usd"),
                 "duration_s": (obj.get("duration_ms") or obj.get("duration_api_ms") or 0) / 1000,
                 "api_error_status": obj.get("api_error_status"),

@@ -25,6 +25,7 @@ class TurnRequest:
     effort: str
     access: Access
     timeout_s: float = 1200
+    system_prompt: str | None = None  # replaces the CLI's default system prompt where supported
 
 
 @dataclass
