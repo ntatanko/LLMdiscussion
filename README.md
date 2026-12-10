@@ -76,7 +76,7 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 **Adding files mid-discussion.** Use 📎 *Add files* in the decision bar (pinned by default). The next round's prompt tells the models which files are new.
 
-**Quota.** The sidebar shows the remaining Antigravity quota for each model group (5-hour and weekly windows, with reset times), read from `agy usage`. It refreshes after every run, every 5 minutes, and on ↻. agy reports only percentages, not absolute limits. Claude used through the claude CLI is billed to your Anthropic plan and isn't shown.
+**Quota.** The sidebar shows how much of the Antigravity quota has been used for each model group (5-hour and weekly windows, with reset times), read from `agy usage`. It refreshes after every run, every 5 minutes, and on ↻. agy reports only percentages, not absolute limits. Claude used through the claude CLI is billed to your Anthropic plan and isn't shown.
 
 **PDF.** In the Outputs tab, *save as PDF* renders the summary, decision or action items to `<name>.pdf` in the chat folder and downloads it.
 

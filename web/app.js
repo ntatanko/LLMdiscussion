@@ -611,7 +611,7 @@ boot();
 // ----- agy quota (sidebar) -----
 const QUOTA_SHORT = { "Gemini Models": "Gemini", "Claude and GPT models": "Claude / GPT via agy" };
 function untilText(iso) {
-  if (!iso) return "full";
+  if (!iso) return "unused";
   const ms = new Date(iso) - Date.now();
   if (ms <= 0) return "refreshing";
   const h = Math.floor(ms / 3600000), m = Math.round((ms % 3600000) / 60000);
@@ -622,7 +622,7 @@ async function loadQuota(refresh = false) {
   let q;
   try { q = await (await fetch(`/api/quota${refresh ? "?refresh=true" : ""}`)).json(); }
   catch { q = { ok: false, error: "server unreachable", groups: [] }; }
-  const head = `<div class="quota-head"><span>Antigravity quota</span>
+  const head = `<div class="quota-head"><span>Antigravity usage</span>
     <button class="link" id="quota-refresh" title="Read quota now">↻</button></div>`;
   if (!q.ok) {
     el.innerHTML = head + `<div class="muted quota-err">${esc(q.error || "unavailable")}</div>`;
@@ -631,13 +631,13 @@ async function loadQuota(refresh = false) {
       <div class="quota-group" title="${esc(g.models.join(", "))}">
         <div class="quota-name">${esc(QUOTA_SHORT[g.name] || g.name)}</div>
         ${g.buckets.map((b) => {
-          const pct = Math.round((b.remaining ?? 0) * 100);
-          const lvl = pct < 15 ? "low" : pct < 40 ? "mid" : "ok";
+          const pct = Math.round((1 - (b.remaining ?? 1)) * 100);  // used, not remaining
+          const lvl = pct > 85 ? "low" : pct > 60 ? "mid" : "ok";
           const reset = b.reset_time ? new Date(b.reset_time).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
           return `<div class="quota-row" title="${esc(b.description || "")}${reset ? ` · resets ${esc(reset)}` : ""}">
             <span class="quota-win">${b.window === "5h" ? "5 h" : "week"}</span>
             <span class="quota-bar"><span class="${lvl}" style="width:${pct}%"></span></span>
-            <span class="quota-pct">${pct}%</span>
+            <span class="quota-pct" title="used">${pct}%</span>
             <span class="quota-reset">${esc(untilText(b.reset_time))}</span></div>`;
         }).join("")}
       </div>`).join("");
