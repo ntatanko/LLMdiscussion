@@ -203,3 +203,5 @@ label.inline input { width: auto; }
 .quota-bar span { display: block; height: 100%; border-radius: 99px; }
 .quota-bar .ok { background: var(--ok); } .quota-bar .mid { background: var(--warn); } .quota-bar .low { background: var(--danger); }
 .quota-err { font-size: 11.5px; }
+.quota-note { font-size: 11px; color: var(--muted); line-height: 1.4; border-left: 2px solid var(--claude); padding-left: 6px; }
+.quota-note .mono { font-size: 10.5px; }

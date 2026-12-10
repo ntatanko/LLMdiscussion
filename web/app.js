@@ -642,6 +642,7 @@ async function loadQuota(refresh = false) {
         }).join("")}
       </div>`).join("");
   }
+  el.insertAdjacentHTML("beforeend", `<div class="quota-note">Only Antigravity (agy) is shown. Claude run through the <b>claude CLI</b> uses your Claude subscription: check those limits in Claude (claude.ai → Settings → Usage, or <span class="mono">/usage</span> in Claude Code).</div>`);
   $("#quota-refresh").onclick = () => loadQuota(true);
 }
 loadQuota();
