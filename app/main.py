@@ -1,0 +1,337 @@
+"""FastAPI app: REST for themes/files/turns, SSE for live rounds, static UI."""
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import runner
+from . import themes as T
+from .backends.agy_cli import list_agy_families
+from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
+
+WEB = Path(__file__).resolve().parent.parent / "web"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    runner.recover_interrupted()
+    await asyncio.to_thread(list_agy_families)  # warm the model cache
+    yield
+
+
+app = FastAPI(title="LLM Discussion", lifespan=lifespan)
+
+
+@app.exception_handler(ValueError)
+async def bad_path(request: Request, exc: ValueError):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.exception_handler(KeyError)
+async def no_theme(request: Request, exc: KeyError):
+    return JSONResponse({"detail": f"not found: {exc}"}, status_code=404)
+
+
+def _theme_or_404(slug: str) -> dict:
+    try:
+        return T.load_theme(slug)
+    except KeyError:
+        raise HTTPException(404, "theme not found")
+
+
+def _not_busy(slug: str) -> None:
+    if runner.hub(slug).busy:
+        raise HTTPException(409, "a round is running; stop it or wait")
+
+
+# ---------- catalog ----------
+
+@app.get("/api/catalog")
+async def catalog(refresh: bool = False):
+    fams = await asyncio.to_thread(list_agy_families, refresh)
+    return {
+        "backends": {
+            "claude": {"label": "Claude (claude CLI)", "models": CLAUDE_MODELS,
+                       "efforts": {m["id"]: CLAUDE_EFFORTS for m in CLAUDE_MODELS}},
+            "agy": {"label": "Antigravity (agy CLI)",
+                    "models": [{"id": f["id"], "label": f["label"]} for f in fams],
+                    "efforts": {f["id"]: (f["efforts"] or ["default"]) for f in fams}},
+        },
+        "roles": ROLES,
+        "presets": PRESETS,
+        "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
+        "themes_dir": str(T.THEMES_DIR),
+    }
+
+
+# ---------- themes ----------
+
+class NewTheme(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    brief: str = ""
+
+
+class Participant(BaseModel):
+    id: str
+    name: str
+    backend: Literal["claude", "agy"]
+    model: str
+    effort: str
+    role: str
+    role_prompt: str = ""
+
+
+class ThemeUpdate(BaseModel):
+    title: str | None = None
+    brief: str | None = None
+    access: Literal["readonly", "paste", "full"] | None = None
+    pinned: list[str] | None = None
+    participants: list[Participant] | None = Field(default=None, min_length=2, max_length=4)
+    turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
+
+
+@app.get("/api/themes")
+def get_themes():
+    return T.list_themes()
+
+
+@app.post("/api/themes")
+def post_theme(body: NewTheme):
+    return T.create_theme(body.title.strip(), body.brief)
+
+
+@app.get("/api/themes/{slug}")
+def get_theme(slug: str):
+    theme = _theme_or_404(slug)
+    h = runner.hub(slug)
+    return {
+        "theme": theme,
+        "rounds": T.load_rounds(slug),
+        "files": T.list_files(slug),
+        "path": str(T.theme_dir(slug)),
+        "busy": h.busy,
+        "activity": h.activity,
+        "live": list(h.live.values()),
+        "has_digest": (T.theme_dir(slug) / "rounds" / "digest.md").exists(),
+    }
+
+
+@app.put("/api/themes/{slug}")
+def put_theme(slug: str, body: ThemeUpdate):
+    theme = _theme_or_404(slug)
+    upd = body.model_dump(exclude_none=True)
+    if "participants" in upd or "access" in upd:
+        _not_busy(slug)
+    theme.update(upd)
+    T.save_theme(theme)
+    return theme
+
+
+# ---------- files ----------
+
+@app.post("/api/themes/{slug}/files")
+async def upload(slug: str, files: list[UploadFile]):
+    _theme_or_404(slug)
+    _not_busy(slug)
+    saved = []
+    for f in files:
+        name = Path(f.filename or "file").name  # flatten client paths
+        dest = T.safe_context_path(slug, name)
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved.append(f"context/{name}")
+    runner.snapshot(slug, f"Add {', '.join(saved)}")
+    return {"saved": saved}
+
+
+@app.delete("/api/themes/{slug}/files")
+def delete_file(slug: str, path: str):
+    theme = _theme_or_404(slug)
+    _not_busy(slug)
+    if not path.startswith("context/"):
+        raise HTTPException(400, "only files in context/ can be deleted here")
+    p = T.safe_context_path(slug, path.removeprefix("context/"))
+    if p.is_file():
+        p.unlink()
+    theme["pinned"] = [x for x in theme.get("pinned", []) if x != path]
+    T.save_theme(theme)
+    runner.snapshot(slug, f"Remove {path}")
+    return {"ok": True}
+
+
+@app.get("/api/themes/{slug}/raw")
+def raw_file(slug: str, path: str):
+    d = T.theme_dir(slug).resolve()
+    p = (d / path).resolve()
+    if d not in p.parents or not p.is_file() or ".git" in p.parts:
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.get("/api/themes/{slug}/outputs/{name:path}")
+def output(slug: str, name: str):
+    try:
+        text = T.read_output(slug, name)
+    except ValueError:
+        raise HTTPException(400)
+    if text is None:
+        raise HTTPException(404)
+    return {"name": name, "text": text}
+
+
+# ---------- running ----------
+
+class RunBody(BaseModel):
+    rounds: int = Field(1, ge=1, le=20)
+    order: Literal["sequential", "parallel"] = "sequential"
+    note: str = ""
+
+
+@app.post("/api/themes/{slug}/run")
+async def run(slug: str, body: RunBody):
+    theme = _theme_or_404(slug)
+    if len(theme["participants"]) < 2:
+        raise HTTPException(400, "need at least two participants")
+    try:
+        runner.start_rounds(slug, body.rounds, body.order, body.note.strip())
+    except runner.Busy:
+        raise HTTPException(409, "already running")
+    return {"ok": True}
+
+
+class SynthBody(BaseModel):
+    template: Literal["summary", "decision", "actions"] = "summary"
+    participant_id: str | None = None
+    backend: Literal["claude", "agy"] | None = None
+    model: str | None = None
+    effort: str | None = None
+    extra: str = ""
+
+
+@app.post("/api/themes/{slug}/synthesize")
+async def synthesize(slug: str, body: SynthBody):
+    _theme_or_404(slug)
+    try:
+        runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip())
+    except runner.Busy:
+        raise HTTPException(409, "already running")
+    except StopIteration:
+        raise HTTPException(400, "unknown participant")
+    return {"ok": True}
+
+
+class DigestBody(BaseModel):
+    upto: int = Field(ge=1)
+    participant_id: str | None = None
+    backend: Literal["claude", "agy"] | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+@app.post("/api/themes/{slug}/digest")
+async def digest(slug: str, body: DigestBody):
+    _theme_or_404(slug)
+    try:
+        runner.start_digest(slug, body.model_dump(), body.upto)
+    except runner.Busy:
+        raise HTTPException(409, "already running")
+    return {"ok": True}
+
+
+@app.delete("/api/themes/{slug}/digest")
+def drop_digest(slug: str):
+    theme = _theme_or_404(slug)
+    theme["digest_upto"] = 0
+    T.save_theme(theme)
+    return {"ok": True}
+
+
+@app.post("/api/themes/{slug}/cancel")
+async def cancel(slug: str):
+    return {"cancelled": runner.cancel(slug)}
+
+
+@app.post("/api/themes/{slug}/reopen")
+def reopen(slug: str):
+    theme = _theme_or_404(slug)
+    _not_busy(slug)
+    theme["status"] = "awaiting_decision"
+    T.save_theme(theme)
+    return theme
+
+
+class TurnEdit(BaseModel):
+    text: str | None = None
+    dropped: bool | None = None
+
+
+@app.put("/api/themes/{slug}/rounds/{n}/turns/{tid}")
+def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
+    _theme_or_404(slug)
+    _not_busy(slug)
+    rnd = next((r for r in T.load_rounds(slug) if r["n"] == n), None)
+    turn = next((t for t in (rnd or {}).get("turns", []) if t["id"] == tid), None)
+    if not turn:
+        raise HTTPException(404, "turn not found")
+    if body.text is not None and body.text != turn["text"]:
+        turn.setdefault("original_text", turn["text"])
+        turn["text"] = body.text
+        turn["edited"] = body.text != turn["original_text"]
+    if body.dropped is not None:
+        turn["dropped"] = body.dropped
+    T.save_round(slug, rnd)
+    return turn
+
+
+@app.delete("/api/themes/{slug}/rounds/{n}")
+def delete_round(slug: str, n: int):
+    """Only the last round can be deleted (to re-run it)."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    rounds = T.load_rounds(slug)
+    if not rounds or rounds[-1]["n"] != n:
+        raise HTTPException(400, "only the last round can be deleted")
+    d = T.theme_dir(slug) / "rounds"
+    (d / f"round-{n:02d}.json").unlink(missing_ok=True)
+    (d / f"round-{n:02d}.md").unlink(missing_ok=True)
+    theme = T.load_theme(slug)
+    if theme.get("digest_upto", 0) >= n:
+        theme["digest_upto"] = 0
+        T.save_theme(theme)
+    return {"ok": True}
+
+
+@app.get("/api/themes/{slug}/events")
+async def events(slug: str, request: Request):
+    _theme_or_404(slug)
+    h = runner.hub(slug)
+    q: asyncio.Queue = asyncio.Queue()
+    h.subscribers.add(q)
+
+    async def gen():
+        try:
+            yield f"data: {json.dumps({'type': 'hello', 'busy': h.busy, 'live': list(h.live.values())})}\n\n"
+            while not await request.is_disconnected():
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            h.subscribers.discard(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+app.mount("/", StaticFiles(directory=WEB, html=True), name="web")

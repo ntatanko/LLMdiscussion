@@ -1,0 +1,208 @@
+"""Theme folders: theme.json + context/ + rounds/ + synthesis outputs.
+
+Layout of themes/<slug>/:
+  theme.json            settings and status (app-owned)
+  context/              files the user added
+  work/                 scratch area models may write to in full-agent mode
+  rounds/round-NN.json  authoritative turn data (app-owned)
+  rounds/round-NN.md    human-readable copy, regenerated on every change
+  rounds/digest.md      optional compressed history
+  summary.md, decision.md, action-items.md   synthesis outputs
+The folder is a git repo tracking context/ and work/ so model edits can be
+reverted (read-only modes) or reviewed (full-agent mode).
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+THEMES_DIR = ROOT / "themes"
+
+GITIGNORE = """# app-owned files: never snapshotted or reverted
+/theme.json
+/rounds/
+/summary.md
+/decision.md
+/action-items.md
+.DS_Store
+"""
+
+
+def slugify(title: str) -> str:
+    s = re.sub(r"[^\w\s-]", "", title, flags=re.U).strip().lower()
+    s = re.sub(r"[\s_-]+", "-", s)[:60].strip("-")
+    return s or "theme"
+
+
+def theme_dir(slug: str) -> Path:
+    d = (THEMES_DIR / slug).resolve()
+    if d.parent != THEMES_DIR.resolve() or not (d / "theme.json").exists():
+        raise KeyError(slug)
+    return d
+
+
+def default_participants() -> list[dict]:
+    from .roles import ROLES
+
+    return [
+        {"id": uuid.uuid4().hex[:8], "name": "Claude", "backend": "claude", "model": "claude-opus-5-5",
+         "effort": "high", "role": "proposer", "role_prompt": ROLES["proposer"]["prompt"]},
+        {"id": uuid.uuid4().hex[:8], "name": "Gemini", "backend": "agy", "model": "gemini-4-neon",
+         "effort": "high", "role": "critic", "role_prompt": ROLES["critic"]["prompt"]},
+    ]
+
+
+def git(d: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(d), *args], capture_output=True, text=True)
+
+
+def create_theme(title: str, brief: str = "") -> dict:
+    THEMES_DIR.mkdir(exist_ok=True)
+    base = slugify(title)
+    slug, i = base, 2
+    while (THEMES_DIR / slug).exists():
+        slug, i = f"{base}-{i}", i + 1
+    d = THEMES_DIR / slug
+    for sub in ("context", "work", "rounds"):
+        (d / sub).mkdir(parents=True)
+    (d / "context" / ".keep").write_text("")
+    (d / "work" / ".keep").write_text("")
+    theme = {
+        "slug": slug,
+        "title": title,
+        "brief": brief,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "access": "readonly",
+        "pinned": [],
+        "participants": default_participants(),
+        "status": "idle",
+        "digest_upto": 0,
+        "turn_timeout_s": 1200,
+    }
+    save_theme(theme)
+    (d / ".gitignore").write_text(GITIGNORE)
+    git(d, "init", "-q")
+    git(d, "add", "-A")
+    git(d, "-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost",
+        "commit", "-qm", "Create theme")
+    return theme
+
+
+def load_theme(slug: str) -> dict:
+    return json.loads((theme_dir(slug) / "theme.json").read_text())
+
+
+def save_theme(theme: dict) -> None:
+    d = THEMES_DIR / theme["slug"]
+    tmp = d / "theme.json.tmp"
+    tmp.write_text(json.dumps(theme, indent=2, ensure_ascii=False))
+    tmp.replace(d / "theme.json")
+
+
+def list_themes() -> list[dict]:
+    out = []
+    if not THEMES_DIR.exists():
+        return out
+    for p in sorted(THEMES_DIR.iterdir()):
+        f = p / "theme.json"
+        if f.exists():
+            t = json.loads(f.read_text())
+            out.append({"slug": t["slug"], "title": t["title"], "status": t["status"],
+                        "created": t.get("created", ""), "rounds": len(list_round_numbers(p))})
+    out.sort(key=lambda t: t["created"], reverse=True)
+    return out
+
+
+# ---------- rounds ----------
+
+def list_round_numbers(d: Path) -> list[int]:
+    nums = []
+    for f in (d / "rounds").glob("round-*.json"):
+        m = re.match(r"round-(\d+)\.json$", f.name)
+        if m:
+            nums.append(int(m.group(1)))
+    return sorted(nums)
+
+
+def load_rounds(slug: str) -> list[dict]:
+    d = theme_dir(slug)
+    return [json.loads((d / "rounds" / f"round-{n:02d}.json").read_text()) for n in list_round_numbers(d)]
+
+
+def save_round(slug: str, rnd: dict, theme: dict | None = None) -> None:
+    d = theme_dir(slug)
+    f = d / "rounds" / f"round-{rnd['n']:02d}.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rnd, indent=2, ensure_ascii=False))
+    tmp.replace(f)
+    (d / "rounds" / f"round-{rnd['n']:02d}.md").write_text(render_round_md(rnd))
+
+
+def render_round_md(rnd: dict) -> str:
+    lines = [f"# Round {rnd['n']} ({rnd['order']})", ""]
+    if rnd.get("note"):
+        lines += [f"> **Moderator:** {rnd['note']}", ""]
+    for t in rnd["turns"]:
+        p = t["participant"]
+        flag = " — *dropped*" if t.get("dropped") else (" — *edited by moderator*" if t.get("edited") else "")
+        lines += [
+            f"## {p['name']} · {p.get('role_label', p.get('role', ''))}{flag}",
+            f"<!-- backend={p['backend']} model={p['model']} effort={p['effort']} "
+            f"tokens_in={t.get('usage', {}).get('input_tokens', '')} "
+            f"tokens_out={t.get('usage', {}).get('output_tokens', '')} -->",
+            "",
+            t.get("text") or (f"*Error: {t['error']}*" if t.get("error") else ""),
+            "",
+        ]
+    return "\n".join(lines)
+
+
+# ---------- context files ----------
+
+def safe_context_path(slug: str, rel: str) -> Path:
+    base = (theme_dir(slug) / "context").resolve()
+    p = (base / rel).resolve()
+    if base != p and base not in p.parents:
+        raise ValueError("path outside context/")
+    return p
+
+
+def list_files(slug: str) -> list[dict]:
+    d = theme_dir(slug)
+    out = []
+    for sub in ("context", "work"):
+        base = d / sub
+        for p in sorted(base.rglob("*")):
+            if p.is_file() and p.name not in (".keep", ".DS_Store"):
+                out.append({"path": str(p.relative_to(d)), "size": p.stat().st_size, "area": sub})
+    return out
+
+
+def read_text_for_prompt(path: Path, limit: int = 400_000) -> str:
+    if path.suffix.lower() == ".pdf":
+        try:
+            from pypdf import PdfReader
+
+            text = "\n\n".join((pg.extract_text() or "") for pg in PdfReader(str(path)).pages)
+        except Exception as e:  # noqa: BLE001
+            return f"[could not extract PDF text: {e}]"
+    else:
+        raw = path.read_bytes()
+        if b"\x00" in raw[:4096]:
+            return "[binary file: not pasted; open it with your tools if supported]"
+        text = raw.decode(errors="replace")
+    if len(text) > limit:
+        text = text[:limit] + f"\n\n[... truncated, {len(text) - limit} more characters ...]"
+    return text
+
+
+def read_output(slug: str, name: str) -> str | None:
+    if name not in ("summary.md", "decision.md", "action-items.md", "rounds/digest.md"):
+        raise ValueError(name)
+    p = theme_dir(slug) / name
+    return p.read_text() if p.exists() else None

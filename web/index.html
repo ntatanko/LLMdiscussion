@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLM Discussion</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand">LLM&nbsp;Discussion</div>
+    <button id="new-theme" class="primary wide">+ New theme</button>
+    <nav id="theme-list"></nav>
+    <div class="side-foot" id="themes-dir"></div>
+  </aside>
+  <main id="main">
+    <div id="empty" class="empty">
+      <h1>Claude × Gemini discussions</h1>
+      <p>Create a theme to start. Each theme gets its own folder with context files, round transcripts and results.</p>
+    </div>
+    <div id="theme" hidden>
+      <header id="theme-head">
+        <input id="title" class="title-input" aria-label="Theme title">
+        <span id="status-pill" class="pill"></span>
+        <div class="tabs" role="tablist">
+          <button data-tab="setup" role="tab">Setup</button>
+          <button data-tab="discussion" role="tab">Discussion</button>
+          <button data-tab="outputs" role="tab">Outputs</button>
+        </div>
+      </header>
+      <div id="notice" class="notice" hidden></div>
+      <section id="tab-setup" class="tab-body"></section>
+      <section id="tab-discussion" class="tab-body"></section>
+      <section id="tab-outputs" class="tab-body"></section>
+      <footer id="decision"></footer>
+    </div>
+  </main>
+
+  <dialog id="new-dialog">
+    <form method="dialog" id="new-form">
+      <h2>New theme</h2>
+      <label>Title<input name="title" required maxlength="200" placeholder="e.g. EKF3 vs. alternative estimators"></label>
+      <label>Topic / question for the models<textarea name="brief" rows="5" placeholder="What should they discuss or decide?"></textarea></label>
+      <div class="row end">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="edit-dialog">
+    <form method="dialog" id="edit-form">
+      <h2 id="edit-title">Edit turn</h2>
+      <p class="muted">The edited text is what the other models see in later rounds. The original is kept in the round's JSON.</p>
+      <textarea name="text" rows="20"></textarea>
+      <div class="row end">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

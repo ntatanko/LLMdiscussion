@@ -1,0 +1,282 @@
+"""Round orchestration, live event fan-out, and theme-folder protection."""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from . import themes as T
+from .backends.agy_cli import AgyBackend
+from .backends.base import Backend, TurnRequest, kill_proc
+from .backends.claude_cli import ClaudeBackend
+from .prompts import build_digest_prompt, build_synthesis_prompt, build_turn_prompt, role_label
+from .roles import SYNTH_TEMPLATES
+
+BACKENDS: dict[str, Backend] = {"claude": ClaudeBackend(), "agy": AgyBackend()}
+GIT_ID = ["-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost"]
+
+
+@dataclass
+class Hub:
+    subscribers: set[asyncio.Queue] = field(default_factory=set)
+    task: asyncio.Task | None = None
+    procs: set = field(default_factory=set)
+    live: dict[str, dict] = field(default_factory=dict)  # turn_id -> streaming state
+    cancelled: bool = False
+    activity: str = ""
+
+    def publish(self, ev: dict) -> None:
+        for q in list(self.subscribers):
+            q.put_nowait(ev)
+
+    @property
+    def busy(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+
+HUBS: dict[str, Hub] = {}
+
+
+class Busy(Exception):
+    pass
+
+
+def hub(slug: str) -> Hub:
+    return HUBS.setdefault(slug, Hub())
+
+
+def recover_interrupted() -> None:
+    """A server restart kills running jobs; reopen those themes for a decision."""
+    for t in T.list_themes():
+        if t["status"] == "running":
+            th = T.load_theme(t["slug"])
+            th["status"] = "awaiting_decision"
+            th["notice"] = "The server restarted while a round was running; the unfinished turn was lost."
+            T.save_theme(th)
+
+
+# ---------- git protection ----------
+
+def snapshot(slug: str, msg: str) -> None:
+    d = T.theme_dir(slug)
+    if T.git(d, "status", "--porcelain").stdout.strip():
+        T.git(d, "add", "-A")
+        T.git(d, *GIT_ID, "commit", "-qm", msg)
+
+
+def enforce_access(slug: str, access: str, label: str) -> list[str]:
+    """Read-only modes: revert anything a model changed. Full mode: commit it."""
+    d = T.theme_dir(slug)
+    changed = [ln[3:] for ln in T.git(d, "status", "--porcelain").stdout.splitlines() if ln.strip()]
+    if not changed:
+        return []
+    if access == "full":
+        T.git(d, "add", "-A")
+        T.git(d, *GIT_ID, "commit", "-qm", f"Changes by {label}")
+    else:
+        T.git(d, "reset", "--hard", "-q")
+        T.git(d, "clean", "-fdq")
+    return changed
+
+
+# ---------- turns ----------
+
+def participant_snapshot(p: dict) -> dict:
+    return {k: p.get(k) for k in ("id", "name", "backend", "model", "effort", "role")} | {
+        "role_label": role_label(p)}
+
+
+async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str) -> dict:
+    h = hub(slug)
+    tid = uuid.uuid4().hex[:10]
+    snap = participant_snapshot(p)
+    h.live[tid] = {"turn_id": tid, "round": round_n, "participant": snap, "text": "", "tools": []}
+    h.publish({"type": "turn_start", **h.live[tid]})
+    started = time.time()
+    turn = {"id": tid, "participant": snap, "text": "", "error": None, "usage": {},
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
+    streamed = []
+    req = TurnRequest(prompt=prompt, cwd=T.theme_dir(slug), model=p["model"], effort=p["effort"],
+                      access=access, timeout_s=float(theme.get("turn_timeout_s", 1200)))
+    try:
+        async for ev in BACKENDS[p["backend"]].stream(req, h.procs):
+            if ev.kind == "text":
+                streamed.append(ev.text)
+                h.live[tid]["text"] += ev.text
+                h.publish({"type": "delta", "turn_id": tid, "text": ev.text})
+            elif ev.kind == "tool":
+                turn["tools"].append(ev.text)
+                h.live[tid]["tools"].append(ev.text)
+                h.publish({"type": "tool", "turn_id": tid, "text": ev.text})
+            elif ev.kind == "done":
+                turn["text"] = (ev.text or "".join(streamed)).strip()
+                turn["usage"] = ev.data
+            elif ev.kind == "error":
+                turn["error"] = ev.text
+                turn["usage"] = ev.data
+                turn["text"] = "".join(streamed).strip()
+    except Exception as e:  # noqa: BLE001
+        turn["error"] = f"{type(e).__name__}: {e}"
+        turn["text"] = "".join(streamed).strip()
+    if h.cancelled and not turn["error"] and not turn["text"]:
+        turn["error"] = "Cancelled"
+    turn["usage"].setdefault("duration_s", round(time.time() - started, 1))
+    turn["usage"]["wall_s"] = round(time.time() - started, 1)
+    h.live.pop(tid, None)
+    h.publish({"type": "turn_end", "round": round_n, "turn": turn})
+    return turn
+
+
+def _digest(slug: str, theme: dict) -> str | None:
+    return T.read_output(slug, "rounds/digest.md") if theme.get("digest_upto") else None
+
+
+async def _run_batch(slug: str, n_rounds: int, order: str, note: str) -> None:
+    h = hub(slug)
+    for i in range(n_rounds):
+        theme = T.load_theme(slug)
+        rounds = T.load_rounds(slug)
+        n = (rounds[-1]["n"] + 1) if rounds else 1
+        rnd = {"n": n, "order": order, "note": note if i == 0 else "",
+               "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
+        T.save_round(slug, rnd)
+        h.publish({"type": "round_start", "round": rnd})
+        snapshot(slug, f"Before round {n}")
+        access = theme["access"]
+        d = T.theme_dir(slug)
+        digest = _digest(slug, theme)
+        h.activity = f"Round {n} of this batch ({i + 1}/{n_rounds})"
+
+        if order == "parallel":
+            prompts = [build_turn_prompt(theme, d, p, rounds, n, order, rnd["note"], [], digest)
+                       for p in theme["participants"]]
+            results = await asyncio.gather(*[
+                run_turn(slug, theme, p, n, pr, access) for p, pr in zip(theme["participants"], prompts)])
+            rnd["turns"] = list(results)
+            reverted = enforce_access(slug, access, f"round {n} (parallel)")
+            if reverted:
+                for t in rnd["turns"]:
+                    t["file_changes"] = reverted
+            T.save_round(slug, rnd)
+        else:
+            for p in theme["participants"]:
+                if h.cancelled:
+                    break
+                prompt = build_turn_prompt(theme, d, p, rounds, n, order, rnd["note"], rnd["turns"], digest)
+                t = await run_turn(slug, theme, p, n, prompt, access)
+                changed = enforce_access(slug, access, f"{p['name']} in round {n}")
+                if changed:
+                    t["file_changes"] = changed
+                    t["file_changes_reverted"] = access != "full"
+                rnd["turns"].append(t)
+                T.save_round(slug, rnd)
+        rnd["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        T.save_round(slug, rnd)
+        h.publish({"type": "round_end", "round": rnd})
+        if h.cancelled:
+            break
+
+
+async def _job(slug: str, coro_factory, final_status: str) -> None:
+    h = hub(slug)
+    theme = T.load_theme(slug)
+    theme["status"] = "running"
+    theme.pop("notice", None)
+    T.save_theme(theme)
+    h.publish({"type": "status", "status": "running"})
+    status = final_status
+    try:
+        await coro_factory()
+    except Exception as e:  # noqa: BLE001
+        h.publish({"type": "error", "message": f"{type(e).__name__}: {e}"})
+        status = "awaiting_decision"
+    finally:
+        theme = T.load_theme(slug)
+        theme["status"] = "awaiting_decision" if h.cancelled and status == "finished" else status
+        T.save_theme(theme)
+        h.cancelled = False
+        h.activity = ""
+        h.live.clear()
+        h.publish({"type": "status", "status": theme["status"]})
+
+
+def start_rounds(slug: str, n_rounds: int, order: str, note: str) -> None:
+    h = hub(slug)
+    if h.busy:
+        raise Busy()
+    h.cancelled = False
+    h.task = asyncio.create_task(
+        _job(slug, lambda: _run_batch(slug, n_rounds, order, note), "awaiting_decision"))
+
+
+def _pick(theme: dict, spec: dict) -> dict:
+    if spec.get("participant_id"):
+        p = next(p for p in theme["participants"] if p["id"] == spec["participant_id"])
+        return {**p}
+    return {"id": "synth", "name": spec.get("name") or "Rapporteur", "backend": spec["backend"],
+            "model": spec["model"], "effort": spec.get("effort", "high"), "role": "custom"}
+
+
+def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
+    h = hub(slug)
+    if h.busy:
+        raise Busy()
+    h.cancelled = False
+
+    async def go():
+        theme = T.load_theme(slug)
+        p = _pick(theme, spec) | {"name": f"{_pick(theme, spec)['name']} — synthesis"}
+        tpl = SYNTH_TEMPLATES[template]
+        prompt = build_synthesis_prompt(theme, T.theme_dir(slug), T.load_rounds(slug), tpl["prompt"],
+                                        extra, _digest(slug, theme))
+        h.activity = f"Writing {tpl['file']}"
+        access = "paste" if theme["access"] == "paste" else "readonly"
+        t = await run_turn(slug, theme, p, 0, prompt, access)
+        enforce_access(slug, access, "synthesis")
+        if t["error"] and not t["text"]:
+            raise RuntimeError(t["error"])
+        header = (f"<!-- written by {p['name']} ({p['backend']}/{p['model']}/{p['effort']}) "
+                  f"on {time.strftime('%Y-%m-%d %H:%M')} -->\n\n")
+        (T.theme_dir(slug) / tpl["file"]).write_text(header + t["text"] + "\n")
+        theme = T.load_theme(slug)
+        theme.setdefault("outputs", [])
+        if tpl["file"] not in theme["outputs"]:
+            theme["outputs"].append(tpl["file"])
+        T.save_theme(theme)
+        h.publish({"type": "output", "file": tpl["file"]})
+
+    h.task = asyncio.create_task(_job(slug, go, "finished"))
+
+
+def start_digest(slug: str, spec: dict, upto: int) -> None:
+    h = hub(slug)
+    if h.busy:
+        raise Busy()
+    h.cancelled = False
+
+    async def go():
+        theme = T.load_theme(slug)
+        p = _pick(theme, spec) | {"name": "Digest"}
+        h.activity = f"Compressing rounds 1–{upto}"
+        t = await run_turn(slug, theme, p, 0, build_digest_prompt(theme, T.load_rounds(slug), upto), "paste")
+        enforce_access(slug, "paste", "digest")
+        if t["error"] and not t["text"]:
+            raise RuntimeError(t["error"])
+        (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")
+        theme = T.load_theme(slug)
+        theme["digest_upto"] = upto
+        T.save_theme(theme)
+        h.publish({"type": "output", "file": "rounds/digest.md"})
+
+    h.task = asyncio.create_task(_job(slug, go, "awaiting_decision"))
+
+
+def cancel(slug: str) -> bool:
+    h = hub(slug)
+    if not h.busy:
+        return False
+    h.cancelled = True
+    for proc in list(h.procs):
+        kill_proc(proc)
+    return True

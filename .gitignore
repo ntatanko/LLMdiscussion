@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# theme folders hold private context; keep them out of the app repo
+themes/*
+!themes/.gitkeep

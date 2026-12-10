@@ -1,0 +1,93 @@
+"""Antigravity CLI backend (Gemini, and anything else `agy models` lists)."""
+from __future__ import annotations
+
+import re
+import subprocess
+
+from .base import Backend, Event, TurnRequest
+
+EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
+_cache: list[dict] | None = None
+
+
+def list_agy_families(refresh: bool = False) -> list[dict]:
+    """Group `agy models` ids like gemini-4-neon-high into families with efforts."""
+    global _cache
+    if _cache is not None and not refresh:
+        return _cache
+    try:
+        out = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    fams: dict[str, dict] = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        mid, label = parts[0].strip(), parts[1].strip()
+        m = EFFORT_SUFFIX.search(mid)
+        if m:
+            fam, eff = mid[: m.start()], m.group(1)
+            flabel = re.sub(r"\s*\((Low|Medium|High|XHigh|Max)\)$", "", label)
+        else:
+            fam, eff, flabel = mid, "", label
+        f = fams.setdefault(fam, {"id": fam, "label": flabel, "efforts": []})
+        if eff:
+            f["efforts"].append(eff)
+    order = ["low", "medium", "high", "xhigh", "max"]
+    for f in fams.values():
+        f["efforts"].sort(key=order.index)
+    _cache = list(fams.values())
+    return _cache
+
+
+def resolve_model(family: str, effort: str) -> str:
+    fam = next((f for f in list_agy_families() if f["id"] == family), None)
+    if fam and fam["efforts"]:
+        if effort not in fam["efforts"]:
+            effort = fam["efforts"][-1] if effort in ("xhigh", "max") else fam["efforts"][0]
+        return f"{family}-{effort}"
+    return family
+
+
+class AgyBackend(Backend):
+    name = "agy"
+
+    def build_cmd(self, req: TurnRequest, prompt_arg: str):
+        cmd = [
+            "agy", f"--print={prompt_arg}",
+            "--output-format", "stream-json",
+            "--model", resolve_model(req.model, req.effort),
+            "--disable-slash-commands",
+            "--add-dir", str(req.cwd),
+        ]
+        if req.access == "full":
+            cmd += ["--mode", "accept-edits"]
+        # readonly/paste: agy has no hard tool switch here; the runner reverts any
+        # file change in the theme folder after the turn (git), and the prompt forbids it.
+        return cmd, None
+
+    def parse_line(self, obj: dict) -> list[Event]:
+        ev = obj.get("event")
+        if ev == "step_update":
+            su = obj.get("step_update", {})
+            if "text_delta" in su:
+                return [Event("text", su["text_delta"])]
+            if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                params = (su.get("tool_info") or {}).get("parameters") or {}
+                detail = params.get("Path") or params.get("Query") or params.get("CommandLine") or ""
+                return [Event("tool", f"{su.get('tool_name')} {detail}".strip()), Event("text", "\n\n")]
+            return []
+        if ev == "result":
+            r = obj.get("result", {})
+            usage = r.get("usage", {}) or {}
+            data = {
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": (usage.get("output_tokens", 0) or 0) + (usage.get("thinking_tokens", 0) or 0),
+                "cost_usd": None,
+                "duration_s": r.get("duration_seconds", 0),
+            }
+            if r.get("status") != "SUCCESS":
+                return [Event("error", r.get("error") or r.get("status", "error"), data)]
+            return [Event("done", r.get("response", ""), data)]
+        return []

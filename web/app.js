@@ -1,0 +1,501 @@
+"use strict";
+
+const S = { catalog: null, themes: [], slug: null, d: null, tab: "setup", es: null, live: {}, saveT: null };
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || "")) : `<pre>${esc(s)}</pre>`;
+const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
+const ACCESS = {
+  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files themselves. Any change they make is reverted."],
+  paste: ["Paste only", "Only pinned files, pasted into the prompt. No tools: fastest and most predictable."],
+  full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the theme's git repo."],
+};
+
+async function api(method, url, body) {
+  const opt = { method, headers: {} };
+  if (body instanceof FormData) opt.body = body;
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(url, opt);
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
+    alert(`${method} ${url}: ${msg}`);
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+// ---------- catalog helpers ----------
+const models = (be) => S.catalog.backends[be]?.models || [];
+const efforts = (be, m) => S.catalog.backends[be]?.efforts?.[m] || ["default"];
+const modelLabel = (be, m) => models(be).find((x) => x.id === m)?.label || m;
+function opts(list, sel) {
+  return list.map((o) => {
+    const [v, l] = typeof o === "string" ? [o, o] : [o.id, o.label];
+    return `<option value="${esc(v)}" ${v === sel ? "selected" : ""}>${esc(l)}</option>`;
+  }).join("");
+}
+
+// ---------- boot ----------
+async function boot() {
+  S.catalog = await api("GET", "/api/catalog");
+  $("#themes-dir").textContent = `Themes folder: ${S.catalog.themes_dir}`;
+  await loadThemes();
+  const h = decodeURIComponent(location.hash.slice(1));
+  if (h && S.themes.some((t) => t.slug === h)) openTheme(h);
+  else if (S.themes[0]) openTheme(S.themes[0].slug);
+}
+
+async function loadThemes() {
+  S.themes = await api("GET", "/api/themes");
+  $("#theme-list").innerHTML = S.themes.map((t) => `
+    <a href="#${esc(t.slug)}" data-slug="${esc(t.slug)}" class="${t.slug === S.slug ? "active" : ""}">
+      <div class="t">${esc(t.title)}</div>
+      <div class="s"><span class="dot ${t.status}"></span>${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</div>
+    </a>`).join("") || `<div class="muted" style="padding:8px">No themes yet.</div>`;
+}
+
+$("#theme-list").addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-slug]");
+  if (a) { e.preventDefault(); openTheme(a.dataset.slug); }
+});
+
+$("#new-theme").onclick = () => { $("#new-form").reset(); $("#new-dialog").showModal(); };
+$("#new-dialog").addEventListener("close", async () => {
+  if ($("#new-dialog").returnValue !== "ok") return;
+  const f = new FormData($("#new-form"));
+  const t = await api("POST", "/api/themes", { title: f.get("title"), brief: f.get("brief") });
+  await loadThemes();
+  S.tab = "setup";
+  openTheme(t.slug);
+});
+
+async function openTheme(slug) {
+  if (S.es) { S.es.close(); S.es = null; }
+  S.slug = slug; S.live = {};
+  history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
+  await refresh();
+  if (!S.d.rounds.length && S.tab === "discussion") S.tab = "setup";
+  else if (S.d.rounds.length && S.tab === "setup" && S.d.theme.status !== "idle") S.tab = "discussion";
+  connect();
+  renderAll();
+  loadThemes();
+}
+
+async function refresh() {
+  S.d = await api("GET", `/api/themes/${encodeURIComponent(S.slug)}`);
+  for (const l of S.d.live) S.live[l.turn_id] = l;
+}
+
+// ---------- live events ----------
+function connect() {
+  const es = new EventSource(`/api/themes/${encodeURIComponent(S.slug)}/events`);
+  S.es = es;
+  es.onmessage = async (m) => {
+    const ev = JSON.parse(m.data);
+    switch (ev.type) {
+      case "hello":
+        S.live = {}; for (const l of ev.live) S.live[l.turn_id] = l;
+        if (ev.live.length) renderDiscussion();
+        break;
+      case "turn_start":
+        S.live[ev.turn_id] = { ...ev, text: "", tools: [] };
+        renderDiscussion(); scrollToEnd();
+        break;
+      case "delta": {
+        const l = S.live[ev.turn_id]; if (!l) break;
+        l.text += ev.text; paintLive(ev.turn_id);
+        break;
+      }
+      case "tool": {
+        const l = S.live[ev.turn_id]; if (!l) break;
+        l.tools.push(ev.text); paintLive(ev.turn_id);
+        break;
+      }
+      case "turn_end":
+        delete S.live[ev.turn.id];
+        await refresh(); renderDiscussion(); renderDecision();
+        break;
+      case "round_start": case "round_end":
+        await refresh(); renderDiscussion();
+        break;
+      case "output":
+        await refresh(); renderOutputs();
+        break;
+      case "status":
+        await refresh(); renderAll(); loadThemes();
+        break;
+      case "error":
+        alert(ev.message);
+        break;
+    }
+  };
+}
+
+const paintTimers = {};
+function paintLive(tid) {
+  if (paintTimers[tid]) return;
+  paintTimers[tid] = setTimeout(() => {
+    delete paintTimers[tid];
+    const l = S.live[tid]; const el = document.getElementById(`live-${tid}`);
+    if (!l || !el) return;
+    const nearBottom = isNearBottom();
+    $(".tools", el).innerHTML = l.tools.slice(-4).map((t) => `<div>⚙ ${esc(t)}</div>`).join("");
+    $(".body", el).innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking…</div>`;
+    $(".body", el).classList.toggle("typing", !!l.text);
+    if (nearBottom) scrollToEnd();
+  }, 120);
+}
+function isNearBottom() { const b = $("#tab-discussion"); return b.scrollHeight - b.scrollTop - b.clientHeight < 160; }
+function scrollToEnd() { const b = $("#tab-discussion"); b.scrollTop = b.scrollHeight; }
+
+// ---------- rendering ----------
+function renderAll() {
+  $("#empty").hidden = !!S.d; $("#theme").hidden = !S.d;
+  if (!S.d) return;
+  const t = S.d.theme;
+  if (document.activeElement !== $("#title")) $("#title").value = t.title;
+  const st = S.d.busy ? "running" : t.status;
+  $("#status-pill").className = `pill ${st}`;
+  $("#status-pill").textContent = S.d.busy && S.d.activity ? `${STATUS.running}: ${S.d.activity}` : STATUS[st] || st;
+  $("#notice").hidden = !t.notice; $("#notice").textContent = t.notice || "";
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === S.tab));
+  for (const k of ["setup", "discussion", "outputs"]) $(`#tab-${k}`).hidden = k !== S.tab;
+  renderSetup(); renderDiscussion(); renderOutputs(); renderDecision();
+}
+
+document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => { S.tab = b.dataset.tab; renderAll(); if (S.tab === "discussion") scrollToEnd(); });
+$("#title").addEventListener("change", (e) => save({ title: e.target.value.trim() || S.d.theme.title }).then(loadThemes));
+
+// ----- setup -----
+function renderSetup() {
+  const t = S.d.theme, busy = S.d.busy;
+  const ctx = S.d.files.filter((f) => f.area === "context"), work = S.d.files.filter((f) => f.area === "work");
+  const fileRow = (f) => `
+    <div class="file">
+      <input type="checkbox" data-pin="${esc(f.path)}" ${t.pinned.includes(f.path) ? "checked" : ""} title="Pin: paste into every prompt">
+      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
+      <span class="muted">${fmtSize(f.size)}</span>
+      ${f.area === "context" ? `<button class="link" data-del="${esc(f.path)}" title="Delete">✕</button>` : ""}
+    </div>`;
+  $("#tab-setup").innerHTML = `
+  <div class="setup-grid">
+    <div class="card">
+      <h2>Topic / question</h2>
+      <textarea id="brief" rows="8" placeholder="What should the models discuss or decide?">${esc(t.brief)}</textarea>
+      <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span></p>
+    </div>
+    <div class="card">
+      <h2>Context files</h2>
+      <div class="drop" id="drop">Drop files here or click to add<input type="file" id="file-in" multiple hidden></div>
+      <div class="files">${ctx.map(fileRow).join("") || `<div class="muted">No files yet.</div>`}</div>
+      ${work.length ? `<p class="muted" style="margin:10px 0 2px">Written by models (work/):</p><div class="files">${work.map(fileRow).join("")}</div>` : ""}
+      <p class="muted">☑ = pinned: the full text goes into every prompt (PDFs are converted to text).</p>
+    </div>
+    <div class="card">
+      <h2>File access</h2>
+      <div class="access">${Object.entries(ACCESS).map(([k, [l, d]]) => `
+        <label><input type="radio" name="access" value="${k}" ${t.access === k ? "checked" : ""} ${busy ? "disabled" : ""}>
+          <span><b>${l}</b><span class="muted">${d}</span></span></label>`).join("")}</div>
+    </div>
+    <div class="card">
+      <h2>Run settings</h2>
+      <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
+      <p class="muted">You set rounds, turn order and moderator notes in the bar at the bottom before each run.</p>
+    </div>
+    <div class="card span2">
+      <div class="row" style="margin-bottom:10px">
+        <h2 class="grow" style="margin:0">Participants (${t.participants.length}/4, in speaking order)</h2>
+        <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400">Role preset
+          <select id="preset" ${busy ? "disabled" : ""}><option value="">Apply…</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: v.label })))}</select></label>
+        <button id="add-p" ${t.participants.length >= 4 || busy ? "disabled" : ""}>+ Add participant</button>
+      </div>
+      <div class="participants">${t.participants.map(pCard).join("")}</div>
+    </div>
+  </div>`;
+  wireSetup();
+}
+
+function pCard(p, i) {
+  const busy = S.d.busy, dis = busy ? "disabled" : "";
+  const roleOpts = Object.entries(S.catalog.roles).map(([k, v]) => ({ id: k, label: v.label }));
+  return `
+  <div class="pcard ${p.backend}" data-i="${i}">
+    <div class="row" style="margin-bottom:8px">
+      <input class="grow" data-f="name" value="${esc(p.name)}" ${dis} aria-label="Name" style="font-weight:600">
+      <button class="link" data-up="${i}" ${i === 0 || busy ? "disabled" : ""} title="Speak earlier">↑</button>
+      <button class="link danger" data-rm="${i}" ${S.d.theme.participants.length <= 2 || busy ? "disabled" : ""} title="Remove">✕</button>
+    </div>
+    <div class="two">
+      <label>CLI<select data-f="backend" ${dis}>${opts(Object.entries(S.catalog.backends).map(([k, v]) => ({ id: k, label: v.label })), p.backend)}</select></label>
+      <label>Effort<select data-f="effort" ${dis}>${opts(efforts(p.backend, p.model), p.effort)}</select></label>
+    </div>
+    <label>Model<select data-f="model" ${dis}>${opts(models(p.backend), p.model)}</select></label>
+    <label>Role<select data-f="role" ${dis}>${opts(roleOpts, p.role)}</select></label>
+    <label>Role prompt<textarea data-f="role_prompt" rows="4" ${dis}>${esc(p.role_prompt)}</textarea></label>
+  </div>`;
+}
+
+function wireSetup() {
+  const t = S.d.theme;
+  $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
+  $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
+  document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
+  const drop = $("#drop"), fin = $("#file-in");
+  drop.onclick = () => fin.click();
+  fin.onchange = () => upload(fin.files);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files); };
+  document.querySelectorAll("[data-pin]").forEach((c) => c.onchange = () => {
+    const pinned = new Set(t.pinned); c.checked ? pinned.add(c.dataset.pin) : pinned.delete(c.dataset.pin);
+    save({ pinned: [...pinned] });
+  });
+  document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
+    if (!confirm(`Delete ${b.dataset.del}? (It stays in the theme's git history.)`)) return;
+    await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/files?path=${encodeURIComponent(b.dataset.del)}`);
+    await refresh(); renderSetup();
+  });
+  $("#add-p").onclick = () => {
+    const ps = structuredClone(t.participants);
+    const be = ps.length % 2 ? "agy" : "claude", m = models(be)[0]?.id || "";
+    ps.push({ id: Math.random().toString(16).slice(2, 10), name: `Participant ${ps.length + 1}`, backend: be, model: m,
+      effort: efforts(be, m).includes("high") ? "high" : efforts(be, m)[0], role: "judge", role_prompt: S.catalog.roles.judge.prompt });
+    saveParticipants(ps);
+  };
+  $("#preset").onchange = (e) => {
+    const pr = S.catalog.presets[e.target.value]; if (!pr) return;
+    const ps = structuredClone(t.participants).map((p, i) => ({ ...p, role: pr.roles[i], role_prompt: S.catalog.roles[pr.roles[i]].prompt }));
+    saveParticipants(ps);
+  };
+  document.querySelectorAll(".pcard").forEach((card) => {
+    const i = +card.dataset.i;
+    card.querySelectorAll("[data-f]").forEach((el) => {
+      const ev = el.tagName === "SELECT" ? "change" : "input";
+      el.addEventListener(ev, () => {
+        const ps = structuredClone(S.d.theme.participants), p = ps[i], f = el.dataset.f;
+        p[f] = el.value;
+        if (f === "backend") { p.model = models(p.backend)[0]?.id || ""; }
+        if (f === "backend" || f === "model") {
+          const ef = efforts(p.backend, p.model); if (!ef.includes(p.effort)) p.effort = ef.includes("high") ? "high" : ef[ef.length - 1];
+          if (f === "backend" && /^Participant|^Claude$|^Gemini$/.test(p.name)) p.name = p.backend === "claude" ? "Claude" : "Gemini";
+        }
+        if (f === "role" && el.value !== "custom") p.role_prompt = S.catalog.roles[el.value].prompt;
+        if (f === "role_prompt" && p.role !== "custom" && el.value !== S.catalog.roles[p.role]?.prompt) {
+          p.role = "custom"; card.querySelector('[data-f="role"]').value = "custom";  // no re-render: keep focus
+        }
+        if (f === "name" || f === "role_prompt") debounceSave({ participants: ps }, () => { S.d.theme.participants = ps; });
+        else saveParticipants(ps);
+      });
+    });
+  });
+  document.querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => saveParticipants(t.participants.filter((_, j) => j !== +b.dataset.rm)));
+  document.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => {
+    const ps = structuredClone(t.participants), j = +b.dataset.up; [ps[j - 1], ps[j]] = [ps[j], ps[j - 1]]; saveParticipants(ps);
+  });
+}
+
+async function saveParticipants(ps) { await save({ participants: ps }); renderSetup(); renderDecision(); }
+async function save(patch) { S.d.theme = await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}`, patch); return S.d.theme; }
+function debounceSave(patch, local) {
+  if (local) local(); else Object.assign(S.d.theme, patch);
+  clearTimeout(S.saveT); S.pending = { ...(S.pending || {}), ...patch };
+  S.saveT = setTimeout(() => { const p = S.pending; S.pending = null; save(p); }, 500);
+}
+async function upload(fileList) {
+  if (!fileList?.length) return;
+  const fd = new FormData(); for (const f of fileList) fd.append("files", f);
+  await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/files`, fd);
+  await refresh(); renderSetup();
+}
+const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+
+// ----- discussion -----
+function renderDiscussion() {
+  const el = $("#tab-discussion"), keepBottom = isNearBottom();
+  const rounds = S.d.rounds, liveList = Object.values(S.live);
+  if (!rounds.length && !liveList.length) {
+    el.innerHTML = `<div class="empty"><h1>No rounds yet</h1><p>Check the setup, then press <b>Run</b> in the bar below.</p></div>`;
+    return;
+  }
+  const digestUpto = S.d.theme.digest_upto || 0;
+  el.innerHTML = `<div class="rounds">${rounds.map((r) => {
+    const liveHere = liveList.filter((l) => l.round === r.n);
+    return `
+    <section>
+      <div class="round-head"><h3>Round ${r.n}</h3><span class="badge">${r.order}</span>
+        ${r.n <= digestUpto ? `<span class="badge" title="Later prompts use the digest instead of this round">in digest</span>` : ""}
+        <span class="sp"></span>
+        ${r.n === rounds[rounds.length - 1].n && !S.d.busy ? `<button class="link" data-delround="${r.n}" title="Delete this round so you can re-run it">delete round</button>` : ""}
+      </div>
+      ${r.note ? `<div class="modnote"><b>Moderator:</b> ${esc(r.note)}</div>` : ""}
+      <div class="turns ${r.order}">${r.turns.map((t) => turnCard(r, t)).join("")}${liveHere.map(liveCard).join("")}</div>
+    </section>`;
+  }).join("")}
+  ${liveList.filter((l) => l.round === 0).map((l) => `<section><div class="round-head"><h3>${esc(l.participant.name)}</h3></div><div class="turns">${liveCard(l)}</div></section>`).join("")}
+  </div>`;
+  liveList.forEach((l) => paintLive(l.turn_id));
+  el.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => editTurn(+b.dataset.r, b.dataset.edit));
+  el.querySelectorAll("[data-drop]").forEach((b) => b.onclick = async () => {
+    await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${b.dataset.r}/turns/${b.dataset.drop}`, { dropped: b.dataset.v === "1" });
+    await refresh(); renderDiscussion();
+  });
+  el.querySelectorAll("[data-more]").forEach((b) => b.onclick = () => { const body = b.closest(".turn").querySelector(".body"); body.classList.toggle("collapsed"); b.textContent = body.classList.contains("collapsed") ? "expand" : "collapse"; });
+  el.querySelectorAll("[data-delround]").forEach((b) => b.onclick = async () => {
+    if (!confirm(`Delete round ${b.dataset.delround}? Its transcript files are removed.`)) return;
+    await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${b.dataset.delround}`);
+    await refresh(); renderAll(); loadThemes();
+  });
+  if (keepBottom) scrollToEnd();
+}
+
+function head(p) {
+  return `<span class="who">${esc(p.name)}</span><span class="badge">${esc(p.role_label || p.role)}</span>
+    <span class="badge">${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)}</span>`;
+}
+
+function turnCard(r, t) {
+  const p = t.participant, u = t.usage || {}, long = (t.text || "").length > 2500;
+  const toks = u.input_tokens != null ? `${(u.input_tokens / 1000).toFixed(1)}k in · ${((u.output_tokens || 0) / 1000).toFixed(1)}k out` : "";
+  const fc = t.file_changes?.length ? `<div class="warnline">${t.file_changes_reverted === false || S.d.theme.access === "full" ? "Changed files" : "Reverted file changes"}: ${esc(t.file_changes.join(", "))}</div>` : "";
+  return `
+  <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
+    <div class="turn-head">${head(p)}<span class="sp"></span>
+      ${t.edited ? `<span class="badge" title="Edited by you">edited</span>` : ""}
+      ${t.dropped ? `<span class="badge">dropped</span>` : ""}
+    </div>
+    ${t.tools?.length ? `<div class="tools" title="${esc(t.tools.join("\n"))}">⚙ ${t.tools.length} tool call${t.tools.length > 1 ? "s" : ""}</div>` : ""}
+    ${t.error ? `<div class="err">⚠ ${esc(t.error)}</div>` : ""}
+    ${fc}
+    <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
+    <div class="turn-foot">
+      <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}${u.cost_usd ? `<span>$${u.cost_usd.toFixed(3)}</span>` : ""}
+      <span class="sp"></span>
+      ${long ? `<button class="link" data-more>expand</button>` : ""}
+      ${S.d.busy ? "" : `
+        <button class="link" data-edit="${t.id}" data-r="${r.n}">edit</button>
+        <button class="link" data-drop="${t.id}" data-r="${r.n}" data-v="${t.dropped ? 0 : 1}">${t.dropped ? "restore" : "drop"}</button>`}
+    </div>
+  </article>`;
+}
+
+function liveCard(l) {
+  return `
+  <article class="turn ${l.participant.backend}" id="live-${l.turn_id}">
+    <div class="turn-head">${head(l.participant)}<span class="sp"></span><span class="dot running"></span></div>
+    <div class="tools"></div>
+    <div class="body"><div class="waiting">thinking…</div></div>
+  </article>`;
+}
+
+function editTurn(n, tid) {
+  const t = S.d.rounds.find((r) => r.n === n).turns.find((x) => x.id === tid);
+  const dlg = $("#edit-dialog");
+  $("#edit-title").textContent = `Edit ${t.participant.name}, round ${n}`;
+  dlg.querySelector("textarea").value = t.text;
+  dlg.onclose = async () => {
+    if (dlg.returnValue !== "ok") return;
+    await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${n}/turns/${tid}`, { text: dlg.querySelector("textarea").value });
+    await refresh(); renderDiscussion();
+  };
+  dlg.showModal();
+}
+
+// ----- decision bar -----
+function renderDecision() {
+  const el = $("#decision"), t = S.d.theme;
+  if (S.d.busy) {
+    el.innerHTML = `<div class="running-bar"><span class="dot running"></span><span class="grow">${esc(S.d.activity || "Running…")}</span>
+      <button class="danger" id="stop">■ Stop</button></div>`;
+    $("#stop").onclick = () => api("POST", `/api/themes/${encodeURIComponent(S.slug)}/cancel`);
+    return;
+  }
+  const nR = S.d.rounds.length;
+  const lastOrder = S.d.rounds[nR - 1]?.order || "sequential";
+  const synthOpts = [
+    ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),
+    ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high` })),
+    ...models("agy").filter((m) => m.id.startsWith("gemini")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high` })),
+  ];
+  const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+  el.innerHTML = `
+  <div class="dec">
+    <div>
+      <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
+      <div class="row">
+        <button class="primary" id="run">▶ Run</button>
+        <input type="number" class="num" id="nrounds" min="1" max="20" value="1" title="Rounds to run before pausing again">
+        <span class="muted">round(s),</span>
+        <select id="order">${opts([{ id: "sequential", label: "sequential (reply in turn)" }, { id: "parallel", label: "parallel (independent)" }], lastOrder)}</select>
+        <button id="to-setup" title="Change models, roles or effort">Edit participants</button>
+      </div>
+      <textarea id="note" rows="2" style="margin-top:8px" placeholder="Moderator note for the next round (optional), e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'"></textarea>
+    </div>
+    <div>
+      <h4>Finish or compress</h4>
+      <div class="row">
+        <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), sel("ld.tpl"))}</select>
+        <select id="synth-by" style="max-width:220px">${opts(synthOpts, sel("ld.synth"))}</select>
+      </div>
+      <input id="synth-extra" style="margin-top:8px" placeholder="Extra instruction for the synthesis (optional)">
+      <div class="row" style="margin-top:8px">
+        <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
+        <button id="digest" ${nR >= 2 ? "" : "disabled"} title="Replace rounds 1..N in future prompts with a compressed digest, written by the model selected above">Compress rounds 1–</button>
+        <input type="number" class="num" id="digest-upto" min="1" max="${nR}" value="${Math.max(1, nR - 1)}" title="Last round to include in the digest" ${nR >= 2 ? "" : "disabled"}>
+        ${t.digest_upto ? `<button class="link" id="undigest">digest covers 1–${t.digest_upto} · remove</button>` : ""}
+        ${t.status === "finished" ? `<span class="muted">Finished. Run again to continue.</span>` : ""}
+      </div>
+    </div>
+  </div>`;
+  $("#run").onclick = async () => {
+    await flushSave();
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: +$("#nrounds").value || 1, order: $("#order").value, note: $("#note").value });
+    S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
+  };
+  $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
+  const spec = () => {
+    const v = $("#synth-by").value;
+    try { localStorage.setItem("ld.synth", v); localStorage.setItem("ld.tpl", $("#tpl").value); } catch {}
+    if (v.startsWith("p:")) return { participant_id: v.slice(2) };
+    const [, backend, model] = v.split(":"); const ef = efforts(backend, model);
+    return { backend, model, effort: ef.includes("high") ? "high" : ef[ef.length - 1] };
+  };
+  $("#synth").onclick = async () => {
+    const extra = $("#synth-extra").value;
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/synthesize`, { template: $("#tpl").value, extra, ...spec() });
+    S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
+  };
+  $("#digest").onclick = async () => {
+    const upto = +$("#digest-upto").value;
+    if (!upto || upto < 1 || upto > nR) return;
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/digest`, { upto, ...spec() });
+    await refresh(); renderAll();
+  };
+  if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
+}
+
+async function flushSave() {
+  if (S.pending) { clearTimeout(S.saveT); const p = S.pending; S.pending = null; await save(p); }
+}
+
+// ----- outputs -----
+async function renderOutputs() {
+  const el = $("#tab-outputs"), outs = [...(S.d.theme.outputs || [])];
+  if (S.d.has_digest) outs.push("rounds/digest.md");
+  if (!outs.length) {
+    el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the theme folder.</p>
+      <p class="mono">${esc(S.d.path)}</p></div>`;
+    return;
+  }
+  const docs = await Promise.all(outs.map((n) => fetch(`/api/themes/${encodeURIComponent(S.slug)}/outputs/${n}`).then((r) => r.ok ? r.json() : null)));
+  el.innerHTML = `<div class="outputs">
+    <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
+    ${docs.filter(Boolean).map((d) => `<div class="card"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
+      <button class="link" data-copy="${esc(d.name)}">copy markdown</button></div><div class="body">${md(d.text)}</div></div>`).join("")}
+  </div>`;
+  el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => {
+    const d = docs.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";
+  });
+}
+
+boot();
