@@ -11,18 +11,18 @@
 <body>
   <aside id="sidebar">
     <div class="brand">LLM&nbsp;Discussion</div>
-    <button id="new-theme" class="primary wide">+ New theme</button>
+    <button id="new-theme" class="primary wide">+ New chat</button>
     <nav id="theme-list"></nav>
     <div class="side-foot" id="themes-dir"></div>
   </aside>
   <main id="main">
     <div id="empty" class="empty">
       <h1>Claude × Gemini discussions</h1>
-      <p>Create a theme to start. Each theme gets its own folder with context files, round transcripts and results.</p>
+      <p>Create a chat to start. Each chat gets its own folder with context files, round transcripts and results.</p>
     </div>
     <div id="theme" hidden>
       <header id="theme-head">
-        <input id="title" class="title-input" aria-label="Theme title">
+        <input id="title" class="title-input" aria-label="Chat title">
         <span id="status-pill" class="pill"></span>
         <div class="tabs" role="tablist">
           <button data-tab="setup" role="tab">Setup</button>
@@ -40,7 +40,7 @@
 
   <dialog id="new-dialog">
     <form method="dialog" id="new-form">
-      <h2>New theme</h2>
+      <h2>New chat</h2>
       <label>Title<input name="title" required maxlength="200" placeholder="e.g. EKF3 vs. alternative estimators"></label>
       <label>Topic / question for the models<textarea name="brief" rows="5" placeholder="What should they discuss or decide?"></textarea></label>
       <div class="row end">

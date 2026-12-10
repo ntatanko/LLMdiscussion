@@ -1,4 +1,4 @@
-"""Round orchestration, live event fan-out, and theme-folder protection."""
+"""Round orchestration, live event fan-out, and chat-folder protection."""
 from __future__ import annotations
 
 import asyncio
@@ -47,7 +47,7 @@ def hub(slug: str) -> Hub:
 
 
 def recover_interrupted() -> None:
-    """A server restart kills running jobs; reopen those themes for a decision."""
+    """A server restart kills running jobs; reopen those chats for a decision."""
     for t in T.list_themes():
         if t["status"] == "running":
             th = T.load_theme(t["slug"])

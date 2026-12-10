@@ -1,6 +1,6 @@
 # LLM Discussion
 
-A local web app for moderated discussions between Claude and Gemini (and other models). You set up a theme, add files, choose 2–4 participants (CLI, model, effort, role) and run rounds. After each batch of rounds you decide what happens next.
+A local web app for moderated discussions between Claude and Gemini (and other models). You start a chat, add files, choose 2–4 participants (CLI, model, effort, role) and run rounds. After each batch of rounds you decide what happens next.
 
 - **Claude** runs through the `claude` CLI (`claude -p --output-format stream-json`).
 - **Gemini** runs through Antigravity's `agy` CLI (`agy --print … --output-format stream-json`). Any model listed by `agy models` can be used.
@@ -16,11 +16,11 @@ Then open http://localhost:8765.
 
 ## How it works
 
-Each theme is a folder in `themes/<slug>/`:
+Each chat is a folder in `chats/<slug>/`:
 
 | Path | What it holds |
 |---|---|
-| `theme.json` | Title, topic, participants, file-access mode, pinned files, status |
+| `chat.json` | Title, topic, participants, file-access mode, pinned files, status |
 | `context/` | Your files (drag and drop in Setup). Pinned ones are pasted into every prompt; PDFs are converted to text |
 | `work/` | Drafts the models write in *Full agent* mode |
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
@@ -34,7 +34,7 @@ Each theme is a folder in `themes/<slug>/`:
 - *Sequential:* each participant sees the earlier turns of the same round.
 - *Parallel:* everyone answers independently, and the next round starts with cross-review.
 
-**File access** is set per theme:
+**File access** is set per chat:
 - *Hybrid read-only (default):* pinned files are pasted into the prompt, and the models can open the rest of the folder with read-only tools.
 - *Paste only:* the models get only the pinned files and no tools.
 - *Full agent:* the models may also write to `work/`.

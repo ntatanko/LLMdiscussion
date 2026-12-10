@@ -24,6 +24,7 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    T.migrate_legacy()
     runner.recover_interrupted()
     await asyncio.to_thread(list_agy_families)  # warm the model cache
     yield
@@ -46,7 +47,7 @@ def _theme_or_404(slug: str) -> dict:
     try:
         return T.load_theme(slug)
     except KeyError:
-        raise HTTPException(404, "theme not found")
+        raise HTTPException(404, "chat not found")
 
 
 def _not_busy(slug: str) -> None:

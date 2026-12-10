@@ -8,7 +8,7 @@ const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Yo
 const ACCESS = {
   readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files themselves. Any change they make is reverted."],
   paste: ["Paste only", "Only pinned files, pasted into the prompt. No tools: fastest and most predictable."],
-  full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the theme's git repo."],
+  full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the chat's git repo."],
 };
 
 async function api(method, url, body) {
@@ -39,7 +39,7 @@ function opts(list, sel) {
 // ---------- boot ----------
 async function boot() {
   S.catalog = await api("GET", "/api/catalog");
-  $("#themes-dir").textContent = `Themes folder: ${S.catalog.themes_dir}`;
+  $("#themes-dir").textContent = `Chats folder: ${S.catalog.themes_dir}`;
   await loadThemes();
   const h = decodeURIComponent(location.hash.slice(1));
   if (h && S.themes.some((t) => t.slug === h)) openTheme(h);
@@ -52,7 +52,7 @@ async function loadThemes() {
     <a href="#${esc(t.slug)}" data-slug="${esc(t.slug)}" class="${t.slug === S.slug ? "active" : ""}">
       <div class="t">${esc(t.title)}</div>
       <div class="s"><span class="dot ${t.status}"></span>${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</div>
-    </a>`).join("") || `<div class="muted" style="padding:8px">No themes yet.</div>`;
+    </a>`).join("") || `<div class="muted" style="padding:8px">No chats yet.</div>`;
 }
 
 $("#theme-list").addEventListener("click", (e) => {
@@ -252,7 +252,7 @@ function wireSetup() {
     save({ pinned: [...pinned] });
   });
   document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
-    if (!confirm(`Delete ${b.dataset.del}? (It stays in the theme's git history.)`)) return;
+    if (!confirm(`Delete ${b.dataset.del}? (It stays in the chat's git history.)`)) return;
     await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/files?path=${encodeURIComponent(b.dataset.del)}`);
     await refresh(); renderSetup();
   });
@@ -483,7 +483,7 @@ async function renderOutputs() {
   const el = $("#tab-outputs"), outs = [...(S.d.theme.outputs || [])];
   if (S.d.has_digest) outs.push("rounds/digest.md");
   if (!outs.length) {
-    el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the theme folder.</p>
+    el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
       <p class="mono">${esc(S.d.path)}</p></div>`;
     return;
   }

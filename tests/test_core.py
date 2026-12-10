@@ -10,8 +10,8 @@ from app.prompts import build_turn_prompt, transcript
 
 @pytest.fixture(autouse=True)
 def tmp_themes(tmp_path, monkeypatch):
-    monkeypatch.setattr(T, "THEMES_DIR", tmp_path / "themes")
-    yield tmp_path / "themes"
+    monkeypatch.setattr(T, "THEMES_DIR", tmp_path / "chats")
+    yield tmp_path / "chats"
 
 
 def turn(name, text, **kw):
@@ -103,5 +103,17 @@ def test_api_edit_drop_and_files(monkeypatch):
         md = (T.theme_dir(slug) / "rounds" / "round-01.md").read_text()
         assert "dropped" in md
         assert cl.put(f"/api/themes/{slug}", json={"participants": []}).status_code == 422
-        assert cl.delete(f"/api/themes/{slug}/files", params={"path": "context/../theme.json"}).status_code == 400
+        assert cl.delete(f"/api/themes/{slug}/files", params={"path": "context/../chat.json"}).status_code == 400
         assert cl.get(f"/api/themes/{slug}/raw", params={"path": ".git/config"}).status_code == 404
+
+
+def test_migrate_legacy(tmp_themes):
+    old = tmp_themes.parent / "themes" / "old-topic"
+    old.mkdir(parents=True)
+    (old / "theme.json").write_text('{"slug": "old-topic", "title": "Old", "status": "idle"}')
+    (old / ".gitignore").write_text("/theme.json\n/rounds/\n")
+    T.migrate_legacy()
+    new = tmp_themes / "old-topic"
+    assert (new / "chat.json").exists() and not (tmp_themes.parent / "themes").exists()
+    assert "/chat.json" in (new / ".gitignore").read_text()
+    assert T.load_theme("old-topic")["title"] == "Old"

@@ -1,4 +1,4 @@
-"""Build the stateless prompt for one turn from theme settings + transcript."""
+"""Build the stateless prompt for one turn from chat settings + transcript."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,7 +8,7 @@ from .themes import list_files, read_text_for_prompt
 
 ACCESS_TEXT = {
     "readonly": (
-        "Your working directory is the theme folder. Other context files are listed below; "
+        "Your working directory is the chat folder. Other context files are listed below; "
         "open and search them with your read-only tools when relevant. "
         "Do NOT create, modify or delete any files: changes are reverted automatically."
     ),
@@ -16,7 +16,7 @@ ACCESS_TEXT = {
         "Work only from the material pasted in this prompt. Do not use any tools or open files."
     ),
     "full": (
-        "Your working directory is the theme folder. You may read any file, and you may create or edit "
+        "Your working directory is the chat folder. You may read any file, and you may create or edit "
         "files under ./work/ when the task calls for a written artifact. Don't modify ./context/. "
         "Mention in your reply which files you created or changed."
     ),
@@ -64,7 +64,7 @@ def context_section(theme: dict, theme_path: Path) -> str:
     out = []
     others = [f for f in files if f["path"] not in pinned]
     if others and theme["access"] != "paste":
-        out.append("Files available in the theme folder:")
+        out.append("Files available in the chat folder:")
         out += [f"- `{f['path']}` ({f['size']:,} bytes)" for f in others]
         out.append("")
     for rel in pinned:

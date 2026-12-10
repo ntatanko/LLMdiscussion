@@ -1,7 +1,9 @@
-"""Theme folders: theme.json + context/ + rounds/ + synthesis outputs.
+"""Chat folders: chat.json + context/ + rounds/ + synthesis outputs.
 
-Layout of themes/<slug>/:
-  theme.json            settings and status (app-owned)
+(Internally a chat is still called a "theme" in code.)
+
+Layout of chats/<slug>/:
+  chat.json             settings and status (app-owned)
   context/              files the user added
   work/                 scratch area models may write to in full-agent mode
   rounds/round-NN.json  authoritative turn data (app-owned)
@@ -21,16 +23,38 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-THEMES_DIR = ROOT / "themes"
+THEMES_DIR = ROOT / "chats"
+META = "chat.json"
 
 GITIGNORE = """# app-owned files: never snapshotted or reverted
-/theme.json
+/chat.json
 /rounds/
 /summary.md
 /decision.md
 /action-items.md
 .DS_Store
 """
+
+
+def migrate_legacy() -> None:
+    """Move pre-rename data: themes/ -> chats/, theme.json -> chat.json."""
+    old = THEMES_DIR.parent / "themes"
+    if old.is_dir() and old != THEMES_DIR:
+        THEMES_DIR.mkdir(exist_ok=True)
+        for p in old.iterdir():
+            if p.is_dir() and not (THEMES_DIR / p.name).exists():
+                p.rename(THEMES_DIR / p.name)
+        if not any(x for x in old.iterdir() if x.name != ".gitkeep"):
+            for x in old.iterdir():
+                x.unlink()
+            old.rmdir()
+    if THEMES_DIR.is_dir():
+        for p in THEMES_DIR.iterdir():
+            if (p / "theme.json").exists() and not (p / META).exists():
+                (p / "theme.json").rename(p / META)
+                gi = p / ".gitignore"
+                if gi.exists():
+                    gi.write_text(gi.read_text().replace("/theme.json", "/chat.json"))
 
 
 def slugify(title: str) -> str:
@@ -41,7 +65,7 @@ def slugify(title: str) -> str:
 
 def theme_dir(slug: str) -> Path:
     d = (THEMES_DIR / slug).resolve()
-    if d.parent != THEMES_DIR.resolve() or not (d / "theme.json").exists():
+    if d.parent != THEMES_DIR.resolve() or not (d / META).exists():
         raise KeyError(slug)
     return d
 
@@ -89,19 +113,19 @@ def create_theme(title: str, brief: str = "") -> dict:
     git(d, "init", "-q")
     git(d, "add", "-A")
     git(d, "-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost",
-        "commit", "-qm", "Create theme")
+        "commit", "-qm", "Create chat")
     return theme
 
 
 def load_theme(slug: str) -> dict:
-    return json.loads((theme_dir(slug) / "theme.json").read_text())
+    return json.loads((theme_dir(slug) / META).read_text())
 
 
 def save_theme(theme: dict) -> None:
     d = THEMES_DIR / theme["slug"]
-    tmp = d / "theme.json.tmp"
+    tmp = d / (META + ".tmp")
     tmp.write_text(json.dumps(theme, indent=2, ensure_ascii=False))
-    tmp.replace(d / "theme.json")
+    tmp.replace(d / META)
 
 
 def list_themes() -> list[dict]:
@@ -109,7 +133,7 @@ def list_themes() -> list[dict]:
     if not THEMES_DIR.exists():
         return out
     for p in sorted(THEMES_DIR.iterdir()):
-        f = p / "theme.json"
+        f = p / META
         if f.exists():
             t = json.loads(f.read_text())
             out.append({"slug": t["slug"], "title": t["title"], "status": t["status"],
