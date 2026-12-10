@@ -85,6 +85,17 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 Each answer shows the tokens it read (how many came from cache) and wrote, and each round shows its total. agy's own ~10k-token system prompt per turn can't be changed from the app.
 
+**Roles.** Besides Proposer, Critic, Experts, Debaters, Author, Reviewer and Judge, there are:
+- Fact-checker, Clarifier, Red team, Security reviewer, Cost & performance analyst, Implementer.
+- Two presets that use them: Proposer / Critic / Fact-checker, and Author / Red team / Security / Cost.
+
+**Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
+- *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
+  - *Use only the brief* runs read-only chats without file tools, which is cheapest. In testing, Gemini's input fell from about 49k to 16k tokens per turn.
+- *Round reviewer:* one call after each round.
+  - *Facilitator:* lists agreements, open points and 2–3 questions; these become the next round's note.
+  - *Convergence judge:* says whether another round would add anything, and can stop a multi-round run early.
+
 **Deleting a chat.** Click 🗑 Delete in the chat header. The folder is moved to `chats/.trash/<slug>-<time>`, not erased; move it back into `chats/` to restore it. Empty the trash by deleting that folder yourself.
 
 **Model descriptions.** Each participant card shows what the chosen model is good for, its relative token use (1–5 dots), speed, a cost note, and what the chosen effort level means. The texts live in `app/model_info.py`, with sources noted there; unverified third-party figures are marked. Edit that file to adjust them.

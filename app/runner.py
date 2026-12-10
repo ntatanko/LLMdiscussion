@@ -13,6 +13,7 @@ from .backends.base import Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
                       effective_access, role_label, savers, system_prompt, transcript)
+from .helpers import BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review, scout_needed
 from .roles import SYNTH_TEMPLATES
 from .sandbox import SANDBOX, finish_stage, prepare_stage
 
@@ -223,6 +224,13 @@ def plan_order(plan: list[list[str]]) -> str:
 
 async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
     h = hub(slug)
+    theme = T.load_theme(slug)
+    if scout_needed(theme, T.theme_dir(slug)):
+        try:
+            await _run_scout(slug)
+        except Exception as e:  # noqa: BLE001 - the discussion can go on without a brief
+            h.publish({"type": "error", "message": f"Scout failed, continuing without a brief: {e}"})
+    next_note, note_source = note, "moderator"
     for i in range(n_rounds):
         await _maybe_auto_digest(slug)
         if h.cancelled:
@@ -233,8 +241,11 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
         steps = normalize_plan(theme, plan)
         if not steps:
             raise RuntimeError("the round plan has no participants")
-        rnd = {"n": n, "order": plan_order(steps), "plan": steps, "note": note if i == 0 else "",
+        rnd = {"n": n, "order": plan_order(steps), "plan": steps, "note": next_note,
                "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
+        if next_note and note_source != "moderator":
+            rnd["note_source"] = note_source
+        next_note, note_source = "", "moderator"
         T.save_round(slug, rnd)
         h.publish({"type": "round_start", "round": rnd})
         snapshot(slug, f"Before round {n}")
@@ -270,6 +281,76 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
         h.publish({"type": "round_end", "round": rnd})
         if h.cancelled:
             break
+        review = await _review_round(slug, rnd)
+        more = i < n_rounds - 1
+        if review and more and review.get("converged") and helpers(T.load_theme(slug))["review"]["stop_on_converge"]:
+            rnd["stopped_early"] = n_rounds - 1 - i  # rounds skipped
+            T.save_round(slug, rnd)
+            h.publish({"type": "round_end", "round": rnd})
+            break
+        if review and review.get("questions") and helpers(T.load_theme(slug))["review"]["facilitator"]:
+            next_note, note_source = "Facilitator's questions for this round:\n" + review["questions"], "facilitator"
+
+
+def _helper_participant(spec: dict, name: str) -> dict:
+    return {"id": name.lower(), "name": name, "backend": spec["backend"], "model": spec["model"],
+            "effort": spec.get("effort", "low"), "role": "custom"}
+
+
+async def _run_scout(slug: str) -> None:
+    """Scout reads the context with tools and writes context/brief.md (pinned for all participants)."""
+    h = hub(slug)
+    theme = T.load_theme(slug)
+    spec = helpers(theme)["scout"]
+    h.activity = "Scout is reading the context"
+    t = await run_turn(slug, theme, _helper_participant(spec, "Scout"), 0,
+                       build_scout_prompt(theme, int(spec.get("max_words", 1500))), "readonly")
+    enforce_access(slug, "readonly", "scout")
+    if t["error"] and not t["text"]:
+        raise RuntimeError(t["error"])
+    d = T.theme_dir(slug)
+    (d / BRIEF).write_text(t["text"].strip() + "\n")
+    theme = T.load_theme(slug)
+    theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), BRIEF]))
+    theme["brief_sig"] = files_signature(theme)
+    theme.setdefault("scout_log", []).append({"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
+                                              "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    T.save_theme(theme)
+    snapshot(slug, "Scout brief")
+    h.publish({"type": "output", "file": BRIEF})
+
+
+async def _review_round(slug: str, rnd: dict) -> dict | None:
+    """Facilitator and/or convergence judge after a round, in one cheap call."""
+    theme = T.load_theme(slug)
+    spec = helpers(theme)["review"]
+    if not (spec["facilitator"] or spec["judge"]) or not any(t.get("text") for t in rnd["turns"]):
+        return None
+    h = hub(slug)
+    h.activity = f"Reviewing round {rnd['n']}"
+    try:
+        prompt = build_review_prompt(theme, T.theme_dir(slug), T.load_rounds(slug), _digest(slug, theme),
+                                     spec["facilitator"], spec["judge"])
+        t = await run_turn(slug, theme, _helper_participant(spec, "Reviewer"), 0, prompt, "paste")
+        enforce_access(slug, "paste", "review")
+    except Exception as e:  # noqa: BLE001
+        h.publish({"type": "error", "message": f"Round review failed: {e}"})
+        return None
+    if not t["text"]:
+        return None
+    review = parse_review(t["text"]) | {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {})}
+    rnd["review"] = review
+    T.save_round(slug, rnd)
+    h.publish({"type": "round_end", "round": rnd})
+    return review
+
+
+def start_scout(slug: str) -> None:
+    h = hub(slug)
+    if h.busy:
+        raise Busy()
+    h.cancelled = False
+    h.task = asyncio.create_task(_job(slug, lambda: _run_scout(slug), "awaiting_decision"))
 
 
 async def _job(slug: str, coro_factory, final_status: str) -> None:

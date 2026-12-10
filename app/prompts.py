@@ -72,10 +72,16 @@ def pasted_files(theme: dict, theme_path: Path) -> tuple[list[str], bool]:
 
 
 def effective_access(theme: dict, theme_path: Path) -> str:
-    """Read-only chats whose files are all pasted don't need tools at all."""
-    if theme["access"] == "readonly" and pasted_files(theme, theme_path)[1]:
+    """Read-only chats run without tools when all files are pasted, or when the Scout's brief exists
+    and the chat is set to rely on it."""
+    if theme["access"] != "readonly":
+        return theme["access"]
+    if pasted_files(theme, theme_path)[1]:
         return "paste"
-    return theme["access"]
+    scout = (theme.get("helpers") or {}).get("scout") or {}
+    if scout.get("enabled") and scout.get("brief_only") and (theme_path / "context" / "brief.md").exists():
+        return "paste"
+    return "readonly"
 
 
 def role_label(p: dict) -> str:
@@ -144,6 +150,13 @@ def context_section(theme: dict, theme_path: Path, round_n: int = 0) -> str:
     others = [f for f in files if f["path"] not in pasted]
     if everything and pasted:
         out.append("All context files are included in full below; you don't need to open them.\n")
+    elif (theme_path / "context" / "brief.md").exists():
+        if effective_access(theme, theme_path) == "paste":
+            out.append("Work from `context/brief.md` below, written by the Scout who read all the files. The "
+                       "original files are not available to you in this chat; say so if the brief lacks a detail.\n")
+        else:
+            out.append("Start from `context/brief.md` below, written by the Scout who read all the files. Open the "
+                       "original files only for a detail the brief doesn't cover.\n")
     if others and theme["access"] != "paste":
         out.append("Files available in the chat folder:")
         out += [f"- `{f['path']}` ({f['size']:,} bytes){tag(f['path'])}" for f in others]

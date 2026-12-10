@@ -1,0 +1,128 @@
+"""Helper roles that run around the discussion rather than in it.
+
+- Scout (code/context reader): before round 1, a cheap model reads large context once and writes
+  context/brief.md, which is pinned so the expensive participants read the brief instead of exploring.
+- Round reviewer: after a round, a cheap model acts as facilitator (questions for the next round)
+  and/or convergence judge (stop the batch early when nothing new is coming). One call does both.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+from .prompts import savers, transcript
+from .themes import list_files, read_text_for_prompt
+
+BRIEF = "context/brief.md"
+
+DEFAULT_HELPERS = {
+    "scout": {"enabled": False, "backend": "claude", "model": "claude-haiku-5-5", "effort": "medium",
+              "max_words": 1500, "brief_only": False},
+    "review": {"facilitator": False, "judge": False, "stop_on_converge": True,
+               "backend": "claude", "model": "claude-haiku-5-5", "effort": "low"},
+}
+
+
+def helpers(theme: dict) -> dict:
+    h = theme.get("helpers") or {}
+    return {k: {**v, **(h.get(k) or {})} for k, v in DEFAULT_HELPERS.items()}
+
+
+# ---------- scout ----------
+
+def files_signature(theme: dict) -> str:
+    """Changes when any context/work file (other than the brief) is added, removed or modified."""
+    rows = [f"{f['path']}:{f['size']}" for f in list_files(theme["slug"]) if f["path"] != BRIEF]
+    return hashlib.sha1("\n".join(sorted(rows)).encode()).hexdigest()[:16]
+
+
+def scout_needed(theme: dict, theme_path: Path) -> bool:
+    s = helpers(theme)["scout"]
+    if not s["enabled"]:
+        return False
+    files = [f["path"] for f in list_files(theme["slug"]) if f["path"] != BRIEF]
+    if not files:
+        return False  # nothing to read
+    limit = savers(theme)["auto_paste_kb"] * 1024
+    if limit and sum(len(read_text_for_prompt(theme_path / f)) for f in files) <= limit:
+        return False  # small enough to paste in full: a brief would only add cost
+    return not (theme_path / BRIEF).exists() or theme.get("brief_sig") != files_signature(theme)
+
+
+def build_scout_prompt(theme: dict, max_words: int) -> str:
+    files = [f for f in list_files(theme["slug"]) if f["path"] != BRIEF]
+    listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files)
+    instr = (theme.get("instructions") or "").strip()
+    return f"""# Scout brief for: {theme['title']}
+
+You are the Scout. Expert participants will discuss the topic below. They will read YOUR brief instead of the files, so they depend on its accuracy. Read the files in the chat folder with your tools (list, search, read); open what matters for the topic, skim the rest.
+
+## Topic / question
+{theme.get('brief') or '(no brief: infer from the files)'}
+{('## Standing instructions for the discussion' + chr(10) + instr + chr(10)) if instr else ''}
+## Files
+{listing}
+
+## Write the brief (markdown, at most about {max_words} words)
+1. **File map**: one line per file or folder: what it is, and whether it matters for the topic.
+2. **Key facts**: numbers, constraints, requirements, decisions already made, with their source file.
+3. **Relevant excerpts**: the few passages or code snippets the experts most need, quoted verbatim and short, each with `path:line`.
+4. **Gaps**: what the files don't say that the discussion will need.
+
+Report only what the files say; don't argue for a solution. Don't modify any file. Output only the brief, starting with a level-1 heading.
+"""
+
+
+# ---------- round reviewer (facilitator + convergence judge) ----------
+
+def build_review_prompt(theme: dict, theme_path: Path, rounds: list[dict], digest: str | None,
+                        facilitator: bool, judge: bool) -> str:
+    n = rounds[-1]["n"]
+    hist = transcript(rounds, digest, theme.get("digest_upto", 0), n + 1)
+    parts = []
+    if judge:
+        parts.append("CONVERGED: yes or no. 'yes' only if another round would most likely not add anything "
+                     "important: positions have settled, remaining disagreements are clear and unlikely to move, "
+                     "and no open question needs another round.\nREASON: one short sentence.")
+    if facilitator:
+        parts.append("AGREED: up to 3 short bullets of what the participants now agree on.\n"
+                     "OPEN: up to 3 short bullets of the disagreements or gaps that still matter.\n"
+                     "QUESTIONS: 2 or 3 numbered, pointed questions for the next round that would settle the open "
+                     "points, addressed to participants by name where useful.")
+    return f"""# Round review: {theme['title']}
+
+You are a neutral reviewer for the human moderator. You don't take a position on the topic.
+
+## Topic / question
+{theme.get('brief') or '(see discussion)'}
+
+## Discussion so far (latest round is {n})
+{hist}
+
+## Output
+Reply with exactly these labelled sections and nothing else:
+
+{chr(10).join(parts)}
+"""
+
+
+def parse_review(text: str) -> dict:
+    out: dict = {"raw": text.strip()}
+    m = re.search(r"CONVERGED:\s*\**\s*(yes|no)\b", text, re.I)
+    if m:
+        out["converged"] = m.group(1).lower() == "yes"
+    m = re.search(r"REASON:\s*(.+)", text)
+    if m:
+        out["reason"] = m.group(1).strip().strip("*").strip()
+
+    def section(name: str) -> str:
+        m = re.search(rf"{name}:\s*(.*?)(?=\n\s*\**(?:CONVERGED|REASON|AGREED|OPEN|QUESTIONS):|\Z)", text, re.S)
+        return m.group(1).strip() if m else ""
+
+    for key in ("agreed", "open", "questions"):
+        v = section(key.upper())
+        if v:
+            out[key] = v
+    return out
+

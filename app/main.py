@@ -19,6 +19,7 @@ from . import themes as T
 from .backends.agy_cli import agy_usage, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
+from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 
@@ -74,6 +75,7 @@ async def catalog(refresh: bool = False):
         },
         "effort_info": EFFORT_INFO,
         "token_saver_defaults": DEFAULT_SAVERS,
+        "helper_defaults": DEFAULT_HELPERS,
         "roles": ROLES,
         "presets": PRESETS,
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
@@ -125,6 +127,29 @@ class TokenSavers(BaseModel):
     digest_model: DigestModel | None = None
 
 
+class ScoutSettings(BaseModel):
+    enabled: bool | None = None
+    backend: Literal["claude", "agy"] | None = None
+    model: str | None = None
+    effort: str | None = None
+    max_words: int | None = Field(default=None, ge=200, le=10_000)
+    brief_only: bool | None = None
+
+
+class ReviewSettings(BaseModel):
+    facilitator: bool | None = None
+    judge: bool | None = None
+    stop_on_converge: bool | None = None
+    backend: Literal["claude", "agy"] | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+class HelperSettings(BaseModel):
+    scout: ScoutSettings | None = None
+    review: ReviewSettings | None = None
+
+
 class ThemeUpdate(BaseModel):
     title: str | None = None
     brief: str | None = None
@@ -135,6 +160,7 @@ class ThemeUpdate(BaseModel):
     instructions: str | None = Field(default=None, max_length=50_000)
     claude_fallback: bool | None = None
     token_savers: TokenSavers | None = None
+    helpers: HelperSettings | None = None
 
 
 @app.get("/api/themes")
@@ -160,6 +186,7 @@ def get_theme(slug: str):
         "activity": h.activity,
         "live": list(h.live.values()),
         "has_digest": (T.theme_dir(slug) / "rounds" / "digest.md").exists(),
+        "brief_stale": scout_needed(theme, T.theme_dir(slug)),
     }
 
 
@@ -179,6 +206,10 @@ def put_theme(slug: str, body: ThemeUpdate):
     upd = body.model_dump(exclude_none=True)
     if "token_savers" in upd:  # merge, so the UI can send one field at a time
         upd["token_savers"] = {**(theme.get("token_savers") or {}), **upd["token_savers"]}
+    if "helpers" in upd:
+        cur = theme.get("helpers") or {}
+        upd["helpers"] = {k: {**(cur.get(k) or {}), **(upd["helpers"].get(k) or {})}
+                          for k in {*cur, *upd["helpers"]}}
     if "participants" in upd or "access" in upd:
         _not_busy(slug)
     theme.update(upd)
@@ -335,6 +366,17 @@ def drop_digest(slug: str):
     theme = _theme_or_404(slug)
     theme["digest_upto"] = 0
     T.save_theme(theme)
+    return {"ok": True}
+
+
+@app.post("/api/themes/{slug}/scout")
+async def scout(slug: str):
+    """Run (or refresh) the Scout's brief now."""
+    _theme_or_404(slug)
+    try:
+        runner.start_scout(slug)
+    except runner.Busy:
+        raise HTTPException(409, "already running")
     return {"ok": True}
 
 

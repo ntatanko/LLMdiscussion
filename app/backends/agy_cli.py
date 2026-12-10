@@ -82,11 +82,11 @@ class AgyBackend(Backend):
         if ev == "result":
             r = obj.get("result", {})
             usage = r.get("usage", {}) or {}
-            total_in = usage.get("input_tokens", 0) or 0  # agy's input count already includes cache reads
-            cread = usage.get("cache_read_tokens", 0) or 0
+            fresh = usage.get("input_tokens", 0) or 0  # agy reports uncached input here...
+            cread = usage.get("cache_read_tokens", 0) or 0  # ...and cache reads separately (checked per step)
             data = {
-                "input_tokens": total_in,
-                "fresh_input_tokens": max(0, total_in - cread),
+                "input_tokens": fresh + cread,  # everything the model read
+                "fresh_input_tokens": fresh,
                 "cache_read_tokens": cread,
                 "cache_write_tokens": 0,
                 "output_tokens": (usage.get("output_tokens", 0) or 0) + (usage.get("thinking_tokens", 0) or 0),

@@ -217,3 +217,13 @@ label.inline.saver .num { width: 76px; }
 label.inline.saver select { width: auto; }
 #delete-chat { color: var(--danger); }
 button.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+
+/* helpers */
+.helpers { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.helpers p { margin: 4px 0 8px; }
+.helpers select { width: auto; }
+@media (max-width: 900px) { .helpers { grid-template-columns: 1fr; } }
+.review { margin-top: 10px; border: 1px dashed var(--border); border-radius: var(--radius); padding: 8px 12px; font-size: 13px; display: grid; gap: 4px; background: var(--panel); }
+.review .rv-sec p, .review .rv-sec ul, .review .rv-sec ol { margin: 2px 0; }
+.badge.conv-yes { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.badge.conv-no { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }

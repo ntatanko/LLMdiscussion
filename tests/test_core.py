@@ -273,3 +273,66 @@ def test_delete_moves_chat_to_trash(monkeypatch, tmp_themes):
         assert len(trashed) == 1 and (trashed[0] / "chat.json").exists()
         assert all(t["slug"] != slug for t in cl.get("/api/themes").json())
         assert cl.delete(f"/api/themes/{slug}").status_code == 404
+
+
+def test_parse_review():
+    from app.helpers import parse_review
+
+    r = parse_review("**CONVERGED:** yes\nREASON: positions settled.\nAGREED:\n- A\nOPEN:\n- B\nQUESTIONS:\n1. Claude, why?\n2. Gemini, cost?")
+    assert r["converged"] is True and r["reason"] == "positions settled."
+    assert r["agreed"] == "- A" and r["open"] == "- B" and r["questions"].startswith("1. Claude")
+    assert parse_review("CONVERGED: no\nREASON: x")["converged"] is False
+
+
+def test_scout_needed(tmp_themes):
+    from app.helpers import BRIEF, files_signature, scout_needed
+
+    t = T.create_theme("scout")
+    d = T.theme_dir(t["slug"])
+    assert not scout_needed(t, d)                      # disabled
+    t["helpers"] = {"scout": {"enabled": True}}
+    assert not scout_needed(t, d)                      # no files
+    (d / "context" / "big.md").write_text("x" * 40_000)
+    assert scout_needed(t, d)                          # large, no brief yet
+    (d / BRIEF).write_text("# brief")
+    t["brief_sig"] = files_signature(t)
+    assert not scout_needed(t, d)                      # up to date
+    (d / "context" / "big.md").write_text("y" * 41_000)
+    assert scout_needed(t, d)                          # files changed
+    (d / "context" / "big.md").write_text("small")
+    assert not scout_needed(t, d)                      # small enough to paste
+
+
+class ScriptedBackend:
+    """Fake CLI: answers participants, and plays reviewer when the prompt is a round review."""
+    def __init__(self, converge_after: int):
+        self.calls, self.converge_after, self.reviews = [], converge_after, 0
+
+    async def stream(self, req, procs):
+        from app.backends.base import Event
+
+        self.calls.append(req.prompt)
+        if req.prompt.startswith("# Round review"):
+            self.reviews += 1
+            yes = "yes" if self.reviews >= self.converge_after else "no"
+            text = f"CONVERGED: {yes}\nREASON: r{self.reviews}\nAGREED:\n- a\nOPEN:\n- o\nQUESTIONS:\n1. Q{self.reviews}?"
+        else:
+            text = "answer"
+        yield Event("done", text, {"input_tokens": 10})
+
+
+def test_reviewer_feeds_questions_and_stops_early(monkeypatch):
+    be = ScriptedBackend(converge_after=2)
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    t = T.create_theme("review")
+    t["helpers"] = {"review": {"facilitator": True, "judge": True, "stop_on_converge": True}}
+    T.save_theme(t)
+    plan = runner.normalize_plan(t, [], "sequential")
+    _run(runner._run_batch(t["slug"], 5, plan, "first note"))
+    rounds = T.load_rounds(t["slug"])
+    assert [r["n"] for r in rounds] == [1, 2]            # stopped after the judge said yes in round 2
+    assert rounds[0]["note"] == "first note" and "note_source" not in rounds[0]
+    assert rounds[1]["note_source"] == "facilitator" and "Q1?" in rounds[1]["note"]
+    assert rounds[1]["stopped_early"] == 3 and rounds[1]["review"]["converged"] is True
+    assert any("Q1?" in p for p in be.calls if not p.startswith("# Round review"))  # participants saw it
+    runner.hub(t["slug"]).claude_limited.clear()

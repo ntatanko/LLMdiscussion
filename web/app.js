@@ -236,6 +236,7 @@ function renderSetup() {
       <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
     </div>
     ${saversCard(t)}
+    ${helpersCard(t)}
     <div class="card span2">
       <div class="row" style="margin-bottom:10px">
         <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
@@ -275,6 +276,24 @@ function wireSetup() {
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
+  document.querySelectorAll("[data-helper]").forEach((el) => el.addEventListener("change", async () => {
+    const [grp, k] = el.dataset.helper.split(".");
+    let patch;
+    if (k === "model") {
+      const [backend, model] = el.value.split(":"), ef = efforts(backend, model);
+      const cur = { ...S.catalog.helper_defaults[grp], ...((S.d.theme.helpers || {})[grp] || {}) };
+      patch = { backend, model, effort: ef.includes(cur.effort) ? cur.effort : ef[0] };
+    } else {
+      patch = { [k]: el.type === "checkbox" ? el.checked : el.type === "number" ? Math.max(0, +el.value || 0) : el.value };
+    }
+    await save({ helpers: { [grp]: patch } });
+    await refresh(); renderSetup(); renderDecision();
+  }));
+  const scoutBtn = $("#scout-run");
+  if (scoutBtn) scoutBtn.onclick = async () => {
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/scout`);
+    S.tab = "discussion"; await refresh(); renderAll();
+  };
   document.querySelectorAll("[data-saver]").forEach((el) => el.addEventListener("change", () => {
     const k = el.dataset.saver;
     let v = el.type === "checkbox" ? el.checked : el.tagName === "SELECT" ? el.value : Math.max(0, +el.value || 0);
@@ -307,7 +326,10 @@ function wireSetup() {
   };
   $("#preset").onchange = (e) => {
     const pr = S.catalog.presets[e.target.value]; if (!pr) return;
-    const ps = structuredClone(t.participants).map((p, i) => ({ ...p, role: pr.roles[i], role_prompt: S.catalog.roles[pr.roles[i]].prompt }));
+    const ps = structuredClone(t.participants).map((p, i) => {
+      const role = pr.roles[i % pr.roles.length];  // presets list 4 roles; repeat for participants 5-6
+      return { ...p, role, role_prompt: S.catalog.roles[role].prompt };
+    });
     saveParticipants(ps);
   };
   document.querySelectorAll(".pcard").forEach((card) => {
@@ -388,6 +410,62 @@ function saversCard(t) {
   </div>`;
 }
 
+function helpersCard(t) {
+  const H = S.catalog.helper_defaults, cur = t.helpers || {};
+  const sc = { ...H.scout, ...(cur.scout || {}) }, rv = { ...H.review, ...(cur.review || {}) };
+  const mOpts = [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
+    ...models("agy").filter((m) => !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` }))];
+  const briefExists = S.d.files.some((f) => f.path === "context/brief.md");
+  const slog = (t.scout_log || []).slice(-1)[0];
+  const status = !sc.enabled ? "" : !briefExists ? (S.d.brief_stale ? "No brief yet: it is written before the next round." : "Not needed: the files are small enough to paste in full.")
+    : S.d.brief_stale ? "Brief is out of date (files changed): it is rewritten before the next round." : "Brief is up to date.";
+  return `<div class="card span2">
+    <h2>Helpers <span class="muted" style="font-weight:400">· cheap models that work around the discussion</span></h2>
+    <div class="helpers">
+      <div>
+        <label class="inline saver"><input type="checkbox" data-helper="scout.enabled" ${sc.enabled ? "checked" : ""}>
+          <b>Scout</b> <span class="muted">(code / context reader)</span></label>
+        <p class="muted">Before round 1, reads large context once with its tools and writes <span class="mono">context/brief.md</span> (pinned). The other participants read the brief instead of exploring the files every turn. Skipped when the files are small enough to paste.</p>
+        <div class="row">
+          <select data-helper="scout.model" style="max-width:300px">${opts(mOpts, `${sc.backend}:${sc.model}`)}</select>
+          <select data-helper="scout.effort">${opts(efforts(sc.backend, sc.model), sc.effort)}</select>
+          <label class="inline">max <input type="number" class="num" data-helper="scout.max_words" min="200" step="100" value="${sc.max_words}"> words</label>
+        </div>
+        <label class="inline saver" style="margin-top:6px"><input type="checkbox" data-helper="scout.brief_only" ${sc.brief_only ? "checked" : ""}>
+          Participants use only the brief (no file tools) <span class="muted">· cheapest; add a Fact-checker if claims need checking against the files</span></label>
+        ${status ? `<p class="muted">${esc(status)}${slog ? ` Last brief: ${esc(slog.by)}, ${kt(slog.usage?.input_tokens)} in · ${kt(slog.usage?.output_tokens)} out.` : ""}</p>` : ""}
+        <button id="scout-run" ${S.d.busy ? "disabled" : ""}>${briefExists ? "Rewrite brief now" : "Run scout now"}</button>
+      </div>
+      <div>
+        <b>Round reviewer</b> <span class="muted">(one cheap call after each round)</span>
+        <label class="inline saver" style="margin-top:6px"><input type="checkbox" data-helper="review.facilitator" ${rv.facilitator ? "checked" : ""}>
+          Facilitator: lists agreements, open points and 2–3 questions; they become the next round's note</label>
+        <label class="inline saver"><input type="checkbox" data-helper="review.judge" ${rv.judge ? "checked" : ""}>
+          Convergence judge: says whether another round would add anything</label>
+        <label class="inline saver" style="padding-left:22px"><input type="checkbox" data-helper="review.stop_on_converge" ${rv.stop_on_converge ? "checked" : ""} ${rv.judge ? "" : "disabled"}>
+          Stop a multi-round run early when converged</label>
+        <div class="row">
+          <select data-helper="review.model" style="max-width:300px">${opts(mOpts, `${rv.backend}:${rv.model}`)}</select>
+          <select data-helper="review.effort">${opts(efforts(rv.backend, rv.model), rv.effort)}</select>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function reviewBox(r) {
+  const v = r.review;
+  if (!v && !r.stopped_early) return "";
+  return `<div class="review">
+    ${v && v.converged != null ? `<div><span class="badge ${v.converged ? "conv-yes" : "conv-no"}">${v.converged ? "converged" : "not converged"}</span> ${esc(v.reason || "")}</div>` : ""}
+    ${v?.agreed ? `<div class="rv-sec"><b>Agreed</b>${md(v.agreed)}</div>` : ""}
+    ${v?.open ? `<div class="rv-sec"><b>Open</b>${md(v.open)}</div>` : ""}
+    ${v?.questions ? `<div class="rv-sec"><b>Questions for the next round</b>${md(v.questions)}</div>` : ""}
+    ${r.stopped_early ? `<div class="warnline" style="padding:0">Stopped early: the judge found the discussion converged (${r.stopped_early} planned round${r.stopped_early > 1 ? "s" : ""} skipped).</div>` : ""}
+    ${v ? `<div class="muted">Review by ${esc(v.by || "")} · ${tokText(v.usage || {})}</div>` : ""}
+  </div>`;
+}
+
 // ----- discussion -----
 function renderInstrPanel() {
   const el = $("#instr-panel"); if (!el) return;
@@ -444,10 +522,11 @@ function renderDiscussion() {
         <span class="sp"></span>
         ${r.n === rounds[rounds.length - 1].n && !S.d.busy ? `<button class="link" data-delround="${r.n}" title="Delete this round so you can re-run it">delete round</button>` : ""}
       </div>
-      ${r.note ? `<div class="modnote"><b>Moderator:</b> ${esc(r.note)}</div>` : ""}
+      ${r.note ? `<div class="modnote"><b>${r.note_source === "facilitator" ? "Facilitator" : "Moderator"}:</b> ${r.note_source === "facilitator" ? md(r.note) : esc(r.note)}</div>` : ""}
       ${stages.map((s, i) => `
         ${showSteps ? `<div class="step-label">Step ${i + 1}${s.items.length > 1 ? " · in parallel" : ""}</div>` : ""}
         <div class="turns ${s.items.length > 1 ? "parallel" : ""}">${s.items.map((it) => it.turn ? turnCard(r, it.turn) : liveCard(it.live)).join("")}</div>`).join("")}
+      ${reviewBox(r)}
     </section>`;
   }).join("")}
   ${liveList.filter((l) => l.round === 0).map((l) => `<section><div class="round-head"><h3>${esc(l.participant.name)}</h3></div><div class="turns">${liveCard(l)}</div></section>`).join("")}
@@ -536,6 +615,11 @@ function renderDecision() {
   const ps = t.participants, nStepsMax = ps.length;
   const steps = planSteps();
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
+  const lastQ = S.d.rounds[nR - 1]?.review?.questions;
+  if (lastQ && !S.dec.noteTouched && !S.dec.note && S.dec.prefilledFor !== nR) {
+    S.dec.note = "Facilitator's questions for this round:\n" + lastQ;  // editable suggestion
+    S.dec.prefilledFor = nR;
+  }
   const synthOpts = [
     ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),
     ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
@@ -582,7 +666,7 @@ function renderDecision() {
       </div>
     </div>
   </div>`;
-  $("#note").oninput = (e) => { S.dec.note = e.target.value; };
+  $("#note").oninput = (e) => { S.dec.note = e.target.value; S.dec.noteTouched = true; };
   $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); };
   $("#attach-pin").onchange = (e) => { S.dec.pin = e.target.checked; };
   $("#attach").onclick = () => $("#attach-in").click();
@@ -593,7 +677,7 @@ function renderDecision() {
   $("#run").onclick = async () => {
     await flushSave();
     await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
-    S.dec.note = "";
+    S.dec.note = ""; S.dec.noteTouched = false;
     S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
   };
   $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
