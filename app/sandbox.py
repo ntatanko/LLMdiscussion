@@ -26,13 +26,21 @@ def _agent_ids() -> tuple[int, int, str]:
 
 
 def cli_kwargs() -> dict:
-    """Extra subprocess kwargs so a CLI runs as the agent user (no-op outside the container)."""
+    """Extra subprocess kwargs (the agent's environment); no-op outside the container."""
     if not SANDBOX:
         return {}
-    uid, gid, home = _agent_ids()
+    _, _, home = _agent_ids()
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLMD_")}
     env.update(HOME=home, USER=AGENT, LOGNAME=AGENT)
-    return {"user": uid, "group": gid, "extra_groups": [], "env": env}
+    return {"env": env}
+
+
+def wrap_cmd(cmd: list[str]) -> list[str]:
+    """Prefix a CLI command so it runs as the agent user (asyncio can't switch users itself)."""
+    if not SANDBOX:
+        return cmd
+    uid, gid, _ = _agent_ids()
+    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--", *cmd]
 
 
 def prepare_stage(src: Path, access: str, turn_id: str) -> Path:

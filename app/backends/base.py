@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Literal
 
-from ..sandbox import cli_kwargs
+from ..sandbox import cli_kwargs, wrap_cmd
 
 Access = Literal["readonly", "paste", "full"]
 
@@ -56,14 +56,14 @@ class Backend:
             )
         cmd, stdin_bytes = self.build_cmd(req, prompt_arg)
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            *wrap_cmd(cmd),
             cwd=str(req.cwd),
             stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,  # own process group so cancel kills children too
             limit=16 * 1024 * 1024,
-            **cli_kwargs(),  # container mode: run as the unprivileged agent user
+            **cli_kwargs(),  # container mode: the agent user's environment
         )
         procs.add(proc)
         stderr_chunks: list[bytes] = []

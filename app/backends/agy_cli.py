@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from ..sandbox import cli_kwargs
+from ..sandbox import cli_kwargs, wrap_cmd
 from .base import Backend, Event, TurnRequest
 
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
@@ -17,7 +17,7 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
     if _cache is not None and not refresh:
         return _cache
     try:
-        out = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=60, **cli_kwargs()).stdout
+        out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60, **cli_kwargs()).stdout
     except (OSError, subprocess.TimeoutExpired):
         out = ""
     fams: dict[str, dict] = {}

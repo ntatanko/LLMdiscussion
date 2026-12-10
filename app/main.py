@@ -71,7 +71,7 @@ async def catalog(refresh: bool = False):
         "roles": ROLES,
         "presets": PRESETS,
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
-        "themes_dir": str(T.THEMES_DIR),
+        "themes_dir": T.display_path(T.THEMES_DIR),
     }
 
 
@@ -119,7 +119,7 @@ def get_theme(slug: str):
         "theme": theme,
         "rounds": T.load_rounds(slug),
         "files": T.list_files(slug),
-        "path": str(T.theme_dir(slug)),
+        "path": T.display_path(T.theme_dir(slug)),
         "busy": h.busy,
         "activity": h.activity,
         "live": list(h.live.values()),

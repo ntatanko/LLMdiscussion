@@ -25,6 +25,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 THEMES_DIR = Path(os.environ.get("LLMD_CHATS_DIR") or ROOT / "chats")
+# In Docker, where the chats folder lives on the host (for display only).
+HOST_CHATS_DIR = os.environ.get("LLMD_HOST_CHATS_DIR") or ""
+
+
+def display_path(p: Path) -> str:
+    if HOST_CHATS_DIR:
+        try:
+            return str(Path(HOST_CHATS_DIR) / Path(p).relative_to(THEMES_DIR))
+        except ValueError:
+            pass
+    return str(p)
 META = "chat.json"
 
 GITIGNORE = """# app-owned files: never snapshotted or reverted

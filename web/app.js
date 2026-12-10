@@ -357,7 +357,8 @@ function head(p) {
 function turnCard(r, t) {
   const p = t.participant, u = t.usage || {}, long = (t.text || "").length > 2500;
   const toks = u.input_tokens != null ? `${(u.input_tokens / 1000).toFixed(1)}k in · ${((u.output_tokens || 0) / 1000).toFixed(1)}k out` : "";
-  const fc = t.file_changes?.length ? `<div class="warnline">${t.file_changes_reverted === false || S.d.theme.access === "full" ? "Changed files" : "Reverted file changes"}: ${esc(t.file_changes.join(", "))}</div>` : "";
+  const fcLabel = (t.file_changes_reverted === false || S.d.theme.access === "full") ? (r.order === "parallel" ? "Files changed this round" : "Changed files") : "Reverted file changes";
+  const fc = t.file_changes?.length ? `<div class="warnline">${fcLabel}: ${esc(t.file_changes.join(", "))}</div>` : "";
   return `
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
     <div class="turn-head">${head(p)}<span class="sp"></span>
