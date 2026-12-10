@@ -78,6 +78,8 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 **Quota.** The sidebar shows how much of the Antigravity quota has been used for each model group (5-hour and weekly windows, with reset times), read from `agy usage`. It refreshes after every run, every 5 minutes, and on ↻. agy reports only percentages, not absolute limits. Claude used through the claude CLI is billed to your Anthropic plan and isn't shown.
 
+**Model descriptions.** Each participant card shows what the chosen model is good for, its relative token use (1–5 dots), speed, a cost note, and what the chosen effort level means. The texts live in `app/model_info.py`, with sources noted there; unverified third-party figures are marked. Edit that file to adjust them.
+
 **Claude fallback.** If a claude CLI turn fails because the Claude subscription limit is reached, the turn is retried through agy with the nearest Claude model:
 - Opus → Opus 5.5, Sonnet → Sonnet 5.5, Haiku → Sonnet 5.5, Fable → Opus 5.5.
 - Effort goes up to high at most, and the turn uses the Antigravity quota.

@@ -31,6 +31,20 @@ async function api(method, url, body) {
 const models = (be) => S.catalog.backends[be]?.models || [];
 const efforts = (be, m) => S.catalog.backends[be]?.efforts?.[m] || ["default"];
 const modelLabel = (be, m) => models(be).find((x) => x.id === m)?.label || m;
+const modelInfo = (be, m) => models(be).find((x) => x.id === m)?.info || null;
+const dots = (n) => "●".repeat(n) + "○".repeat(5 - n);
+// model options with their token-use level, e.g. "Claude Opus 5.5 · tokens: high"
+const modelOpts = (be) => models(be).map((m) => ({ id: m.id, label: m.info ? `${m.label} · tokens: ${m.info.tokens_label}` : m.label }));
+function infoBox(be, model, effort) {
+  const i = modelInfo(be, model), e = S.catalog.effort_info?.[effort];
+  if (!i && !e) return "";
+  return `<div class="model-info">
+    ${i ? `<div>${esc(i.good_for)}</div>
+      <div class="mi-row"><span title="Relative token use at the same effort (1–5)">Tokens <b class="dots">${dots(i.tokens)}</b> ${esc(i.tokens_label)}</span><span>Speed: ${esc(i.speed)}</span></div>
+      ${i.note ? `<div class="muted">${esc(i.note)}</div>` : ""}` : `<div class="muted">No description for this model yet.</div>`}
+    ${e ? `<div class="mi-effort"><b>Effort ${esc(effort)}:</b> ${esc(e)}</div>` : ""}
+  </div>`;
+}
 function opts(list, sel) {
   return list.map((o) => {
     const [v, l] = typeof o === "string" ? [o, o] : [o.id, o.label];
@@ -248,7 +262,8 @@ function pCard(p, i) {
       <label>CLI<select data-f="backend" ${dis}>${opts(Object.entries(S.catalog.backends).map(([k, v]) => ({ id: k, label: v.label })), p.backend)}</select></label>
       <label>Effort<select data-f="effort" ${dis}>${opts(efforts(p.backend, p.model), p.effort)}</select></label>
     </div>
-    <label>Model<select data-f="model" ${dis}>${opts(models(p.backend), p.model)}</select></label>
+    <label>Model<select data-f="model" ${dis}>${opts(modelOpts(p.backend), p.model)}</select></label>
+    ${infoBox(p.backend, p.model, p.effort)}
     <label>Role<select data-f="role" ${dis}>${opts(roleOpts, p.role)}</select></label>
     <label>Role prompt<textarea data-f="role_prompt" rows="4" ${dis}>${esc(p.role_prompt)}</textarea></label>
   </div>`;
@@ -480,8 +495,8 @@ function renderDecision() {
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
   const synthOpts = [
     ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),
-    ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high` })),
-    ...models("agy").filter((m) => m.id.startsWith("gemini")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high` })),
+    ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
+    ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
   ];
   const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
   el.innerHTML = `

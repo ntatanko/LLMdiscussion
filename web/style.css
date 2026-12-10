@@ -206,3 +206,9 @@ label.inline input { width: auto; }
 .quota-note { font-size: 11px; color: var(--muted); line-height: 1.4; border-left: 2px solid var(--claude); padding-left: 6px; }
 .quota-note .mono { font-size: 10.5px; }
 .badge.fallback { background: color-mix(in srgb, var(--agy) 18%, transparent); color: var(--agy); }
+
+/* model descriptions in participant cards */
+.model-info { font-size: 12px; line-height: 1.45; background: var(--panel-2); border-radius: 8px; padding: 7px 9px; margin: -2px 0 10px; display: grid; gap: 3px; }
+.model-info .mi-row { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.model-info .dots { letter-spacing: 1px; color: var(--accent); font-weight: 400; }
+.model-info .mi-effort { border-top: 1px solid var(--border); padding-top: 4px; margin-top: 2px; }

@@ -18,6 +18,7 @@ from . import runner
 from . import themes as T
 from .backends.agy_cli import agy_usage, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+from .model_info import EFFORT_INFO, info_for
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -63,12 +64,14 @@ async def catalog(refresh: bool = False):
     fams = await asyncio.to_thread(list_agy_families, refresh)
     return {
         "backends": {
-            "claude": {"label": "Claude (claude CLI)", "models": CLAUDE_MODELS,
+            "claude": {"label": "Claude (claude CLI)",
+                       "models": [{**m, "info": info_for(m["id"])} for m in CLAUDE_MODELS],
                        "efforts": {m["id"]: CLAUDE_EFFORTS for m in CLAUDE_MODELS}},
             "agy": {"label": "Antigravity (agy CLI)",
-                    "models": [{"id": f["id"], "label": f["label"]} for f in fams],
+                    "models": [{"id": f["id"], "label": f["label"], "info": info_for(f["id"])} for f in fams],
                     "efforts": {f["id"]: (f["efforts"] or ["default"]) for f in fams}},
         },
+        "effort_info": EFFORT_INFO,
         "roles": ROLES,
         "presets": PRESETS,
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
