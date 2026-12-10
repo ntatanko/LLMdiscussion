@@ -78,6 +78,12 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 **Quota.** The sidebar shows how much of the Antigravity quota has been used for each model group (5-hour and weekly windows, with reset times), read from `agy usage`. It refreshes after every run, every 5 minutes, and on ↻. agy reports only percentages, not absolute limits. Claude used through the claude CLI is billed to your Anthropic plan and isn't shown.
 
+**Claude fallback.** If a claude CLI turn fails because the Claude subscription limit is reached, the turn is retried through agy with the nearest Claude model:
+- Opus → Opus 5.5, Sonnet → Sonnet 5.5, Haiku → Sonnet 5.5, Fable → Opus 5.5.
+- Effort goes up to high at most, and the turn uses the Antigravity quota.
+
+The answer is marked *via agy*. For the rest of that run, the participant goes straight to agy. This is on by default and can be switched off per chat in Setup → Run settings.
+
 **PDF.** In the Outputs tab, *save as PDF* renders the summary, decision or action items to `<name>.pdf` in the chat folder and downloads it.
 
 **Turns are stateless.** Every turn is a fresh CLI call whose prompt is rebuilt from the transcript. Editing or dropping a turn, swapping a model, or changing a role all take effect in the next round.

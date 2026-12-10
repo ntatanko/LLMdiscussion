@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ class Hub:
     live: dict[str, dict] = field(default_factory=dict)  # turn_id -> streaming state
     cancelled: bool = False
     activity: str = ""
+    claude_limited: set = field(default_factory=set)  # participant ids that fell back in this job
 
     def publish(self, ev: dict) -> None:
         for q in list(self.subscribers):
@@ -88,23 +90,43 @@ def participant_snapshot(p: dict) -> dict:
         "role_label": role_label(p)}
 
 
-async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str,
-                   stage: int = 0) -> dict:
-    h = hub(slug)
-    tid = uuid.uuid4().hex[:10]
-    snap = participant_snapshot(p)
-    h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": []}
-    h.publish({"type": "turn_start", **h.live[tid]})
-    started = time.time()
-    turn = {"id": tid, "stage": stage, "participant": snap, "text": "", "error": None, "usage": {},
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
-    streamed = []
-    chat_dir = T.theme_dir(slug)
-    stage = prepare_stage(chat_dir, access, tid) if SANDBOX else None
-    req = TurnRequest(prompt=prompt, cwd=stage or chat_dir, model=p["model"], effort=p["effort"],
-                      access=access, timeout_s=float(theme.get("turn_timeout_s", 1200)))
+LIMIT_PATTERNS = re.compile(
+    r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|\b429\b|quota|"
+    r"credit balance|out of (?:extra )?usage|weekly limit|5-hour limit|session limit",
+    re.I,
+)
+# claude CLI model -> agy model family to use when the Claude subscription limit is hit
+AGY_CLAUDE_FALLBACK = {
+    "claude-opus-5-5": "claude-opus-5-5",
+    "claude-sonnet-5-5": "claude-sonnet-5-5",
+    "claude-haiku-5-5": "claude-sonnet-5-5",
+    "claude-fable-5-2": "claude-opus-5-5",
+}
+
+
+def is_limit_error(err: str | None, data: dict | None = None) -> bool:
+    if (data or {}).get("api_error_status") == 429:
+        return True
+    return bool(err) and bool(LIMIT_PATTERNS.search(err))
+
+
+def fallback_model(model: str) -> str | None:
+    """agy model family for a claude CLI model, if agy offers it."""
+    from .backends.agy_cli import list_agy_families
+
+    fam = AGY_CLAUDE_FALLBACK.get(model) or ("claude-sonnet-5-5" if model.startswith("claude-") else None)
+    available = {f["id"] for f in list_agy_families()}
+    if fam in available:
+        return fam
+    return next((f for f in ("claude-sonnet-5-5", "claude-opus-5-5") if f in available), None)
+
+
+async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict) -> None:
+    """One CLI run; fills turn text/error/usage and streams events to the UI."""
+    streamed: list[str] = []
+    turn["text"], turn["error"], turn["usage"] = "", None, {}
     try:
-        async for ev in BACKENDS[p["backend"]].stream(req, h.procs):
+        async for ev in BACKENDS[backend].stream(req, h.procs):
             if ev.kind == "text":
                 streamed.append(ev.text)
                 h.live[tid]["text"] += ev.text
@@ -123,9 +145,46 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     except Exception as e:  # noqa: BLE001
         turn["error"] = f"{type(e).__name__}: {e}"
         turn["text"] = "".join(streamed).strip()
+
+
+async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str,
+                   stage: int = 0) -> dict:
+    h = hub(slug)
+    tid = uuid.uuid4().hex[:10]
+    snap = participant_snapshot(p)
+    h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": []}
+    h.publish({"type": "turn_start", **h.live[tid]})
+    started = time.time()
+    turn = {"id": tid, "stage": stage, "participant": snap, "text": "", "error": None, "usage": {},
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
+    chat_dir = T.theme_dir(slug)
+    stage_dir = prepare_stage(chat_dir, access, tid) if SANDBOX else None
+    timeout = float(theme.get("turn_timeout_s", 1200))
+    use_fallback = p["backend"] == "claude" and theme.get("claude_fallback", True)
+    fb_model = fallback_model(p["model"]) if use_fallback else None
+    try:
+        skip_claude = fb_model and p["id"] in h.claude_limited  # already hit the limit in this job
+        if not skip_claude:
+            req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
+                              access=access, timeout_s=timeout)
+            await _attempt(h, tid, p["backend"], req, turn)
+        if fb_model and not h.cancelled and (skip_claude or is_limit_error(turn["error"], turn["usage"])):
+            reason = "Claude CLI limit already reached in this run" if skip_claude else (turn["error"] or "")[:300]
+            h.claude_limited.add(p["id"])
+            note = f"Claude CLI limit reached: retrying via agy ({fb_model})"
+            h.live[tid]["text"] = ""
+            h.publish({"type": "reset", "turn_id": tid, "text": note})
+            turn["tools"].append(note)
+            req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=fb_model, effort=p["effort"],
+                              access=access, timeout_s=timeout)
+            await _attempt(h, tid, "agy", req, turn)
+            from .backends.agy_cli import resolve_model
+
+            turn["fallback"] = {"from": "claude CLI", "to": "agy", "model": resolve_model(fb_model, p["effort"]),
+                                "reason": reason}
     finally:
-        if stage:
-            finish_stage(stage, chat_dir, access)
+        if stage_dir:
+            finish_stage(stage_dir, chat_dir, access)
     if h.cancelled and not turn["error"] and not turn["text"]:
         turn["error"] = "Cancelled"
     turn["usage"].setdefault("duration_s", round(time.time() - started, 1))
@@ -228,6 +287,7 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         h.cancelled = False
         h.activity = ""
         h.live.clear()
+        h.claude_limited.clear()
         h.publish({"type": "status", "status": theme["status"]})
 
 

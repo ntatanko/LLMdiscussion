@@ -152,3 +152,59 @@ def test_migrate_legacy(tmp_themes):
     assert (new / "chat.json").exists() and not (tmp_themes.parent / "themes").exists()
     assert "/chat.json" in (new / ".gitignore").read_text()
     assert T.load_theme("old-topic")["title"] == "Old"
+
+
+class FakeBackend:
+    def __init__(self, events):
+        self.events, self.calls = events, []
+
+    async def stream(self, req, procs):
+        from app.backends.base import Event
+
+        self.calls.append(req.model)
+        for kind, text, data in self.events:
+            yield Event(kind, text, data)
+
+
+def _run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+def _fallback_setup(monkeypatch, claude_events):
+    monkeypatch.setattr("app.backends.agy_cli._cache", [
+        {"id": "claude-opus-5-5", "label": "Opus", "efforts": ["low", "medium", "high"]},
+        {"id": "claude-sonnet-5-5", "label": "Sonnet", "efforts": ["low", "medium", "high"]}])
+    claude = FakeBackend(claude_events)
+    agy = FakeBackend([("text", "from agy", {}), ("done", "from agy", {"input_tokens": 1})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": claude, "agy": agy})
+    t = T.create_theme("fb")
+    p = t["participants"][0]  # Claude via claude CLI, opus, high
+    return t, p, claude, agy
+
+
+def test_fallback_on_limit(monkeypatch):
+    t, p, claude, agy = _fallback_setup(monkeypatch, [
+        ("text", "partial", {}), ("error", "Claude AI usage limit reached|1765400000", {})])
+    p["effort"] = "max"
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
+    assert turn["text"] == "from agy" and turn["error"] is None
+    assert turn["fallback"]["model"] == "claude-opus-5-5-high"  # max clamps to agy's highest
+    assert claude.calls == ["claude-opus-5-5"] and agy.calls == ["claude-opus-5-5"]
+    # the same participant skips the claude CLI for the rest of this job
+    turn2 = _run(runner.run_turn(t["slug"], t, p, 2, "prompt", "readonly"))
+    assert claude.calls == ["claude-opus-5-5"] and turn2["fallback"]
+    runner.hub(t["slug"]).claude_limited.clear()
+
+
+def test_no_fallback_on_other_errors_or_when_disabled(monkeypatch):
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "claude exited with code 1: boom", {})])
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
+    assert turn["error"].endswith("boom") and "fallback" not in turn and agy.calls == []
+    t2, p2, claude2, agy2 = _fallback_setup(monkeypatch, [("error", "", {"api_error_status": 429})])
+    t2["claude_fallback"] = False
+    turn = _run(runner.run_turn(t2["slug"], t2, p2, 1, "prompt", "readonly"))
+    assert "fallback" not in turn and agy2.calls == []
+    assert runner.is_limit_error("", {"api_error_status": 429})
+    assert runner.fallback_model("claude-haiku-5-5") == "claude-sonnet-5-5"

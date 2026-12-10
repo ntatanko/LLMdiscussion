@@ -62,6 +62,7 @@ class ClaudeBackend(Backend):
                 "output_tokens": usage.get("output_tokens", 0),
                 "cost_usd": obj.get("total_cost_usd"),
                 "duration_s": (obj.get("duration_ms") or obj.get("duration_api_ms") or 0) / 1000,
+                "api_error_status": obj.get("api_error_status"),
             }
             if obj.get("is_error") or obj.get("subtype", "success") not in ("success", None):
                 return [Event("error", str(obj.get("result") or obj.get("subtype")), data)]

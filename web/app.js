@@ -109,6 +109,11 @@ function connect() {
         l.text += ev.text; paintLive(ev.turn_id);
         break;
       }
+      case "reset": {  // e.g. falling back from the claude CLI to agy: clear the partial text
+        const l = S.live[ev.turn_id]; if (!l) break;
+        l.text = ""; l.tools.push(ev.text); paintLive(ev.turn_id);
+        break;
+      }
       case "tool": {
         const l = S.live[ev.turn_id]; if (!l) break;
         l.tools.push(ev.text); paintLive(ev.turn_id);
@@ -211,7 +216,10 @@ function renderSetup() {
     <div class="card">
       <h2>Run settings</h2>
       <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
-      <p class="muted">You set rounds, turn order and moderator notes in the bar at the bottom before each run.</p>
+      <label class="inline" style="color:var(--text);margin-bottom:6px"><input type="checkbox" id="claude-fallback" ${t.claude_fallback !== false ? "checked" : ""}>
+        If the claude CLI hits its subscription limit, retry the turn via agy</label>
+      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer.</p>
+      <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
     </div>
     <div class="card span2">
       <div class="row" style="margin-bottom:10px">
@@ -250,6 +258,7 @@ function wireSetup() {
   const t = S.d.theme;
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
+  $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
   $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
   const drop = $("#drop"), fin = $("#file-in");
@@ -414,6 +423,7 @@ function turnCard(r, t) {
   return `
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
     <div class="turn-head">${head(p)}<span class="sp"></span>
+      ${t.fallback ? `<span class="badge fallback" title="${esc(t.fallback.reason || "")}">via agy · ${esc(t.fallback.model)}</span>` : ""}
       ${t.edited ? `<span class="badge" title="Edited by you">edited</span>` : ""}
       ${t.dropped ? `<span class="badge">dropped</span>` : ""}
     </div>

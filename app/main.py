@@ -113,6 +113,7 @@ class ThemeUpdate(BaseModel):
     participants: list[Participant] | None = Field(default=None, min_length=2, max_length=6)
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
     instructions: str | None = Field(default=None, max_length=50_000)
+    claude_fallback: bool | None = None
 
 
 @app.get("/api/themes")
