@@ -85,6 +85,8 @@ For example, Claude ‖ Gemini → Judge means two independent answers, then a j
 
 Each answer shows the tokens it read (how many came from cache) and wrote, and each round shows its total. agy's own ~10k-token system prompt per turn can't be changed from the app.
 
+**Deleting a chat.** Click 🗑 Delete in the chat header. The folder is moved to `chats/.trash/<slug>-<time>`, not erased; move it back into `chats/` to restore it. Empty the trash by deleting that folder yourself.
+
 **Model descriptions.** Each participant card shows what the chosen model is good for, its relative token use (1–5 dots), speed, a cost note, and what the chosen effort level means. The texts live in `app/model_info.py`, with sources noted there; unverified third-party figures are marked. Edit that file to adjust them.
 
 **Claude fallback.** If a claude CLI turn fails because the Claude subscription limit is reached, the turn is retried through agy with the nearest Claude model:

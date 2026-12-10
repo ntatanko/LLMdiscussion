@@ -30,6 +30,7 @@
           <button data-tab="discussion" role="tab">Discussion</button>
           <button data-tab="outputs" role="tab">Outputs</button>
         </div>
+        <button id="delete-chat" class="link danger" title="Delete this chat">🗑 Delete</button>
       </header>
       <div id="notice" class="notice" hidden></div>
       <section id="tab-setup" class="tab-body"></section>
@@ -59,6 +60,18 @@
       <div class="row end">
         <button value="cancel" formnovalidate>Cancel</button>
         <button value="ok" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="delete-dialog">
+    <form method="dialog">
+      <h2>Delete chat?</h2>
+      <p id="delete-text"></p>
+      <p class="muted">The chat folder is moved to <span class="mono">chats/.trash/</span>. You can restore it by moving the folder back into <span class="mono">chats/</span>.</p>
+      <div class="row end">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="danger-solid">Delete</button>
       </div>
     </form>
   </dialog>

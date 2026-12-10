@@ -258,3 +258,18 @@ def test_lean_system_prompt_reaches_claude_cmd():
     cmd, _ = ClaudeBackend().build_cmd(req, "hi")
     assert cmd[cmd.index("--system-prompt") + 1].startswith("You work for the human moderator")
     assert cmd[cmd.index("--tools") + 1] == ""
+
+
+def test_delete_moves_chat_to_trash(monkeypatch, tmp_themes):
+    monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
+    from app.main import app
+
+    with TestClient(app) as cl:
+        slug = cl.post("/api/themes", json={"title": "to delete"}).json()["slug"]
+        r = cl.delete(f"/api/themes/{slug}")
+        assert r.status_code == 200
+        assert not (tmp_themes / slug).exists()
+        trashed = list((tmp_themes / ".trash").iterdir())
+        assert len(trashed) == 1 and (trashed[0] / "chat.json").exists()
+        assert all(t["slug"] != slug for t in cl.get("/api/themes").json())
+        assert cl.delete(f"/api/themes/{slug}").status_code == 404

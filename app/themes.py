@@ -138,6 +138,19 @@ def create_theme(title: str, brief: str = "") -> dict:
     return theme
 
 
+TRASH = ".trash"
+
+
+def trash_theme(slug: str) -> Path:
+    """Move a chat folder to chats/.trash/<slug>-<timestamp> (recoverable by moving it back)."""
+    d = theme_dir(slug)
+    trash = THEMES_DIR / TRASH
+    trash.mkdir(exist_ok=True)
+    dest = trash / f"{slug}-{time.strftime('%Y%m%d-%H%M%S')}"
+    d.rename(dest)
+    return dest
+
+
 def load_theme(slug: str) -> dict:
     return json.loads((theme_dir(slug) / META).read_text())
 

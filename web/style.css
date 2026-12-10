@@ -215,3 +215,5 @@ label.inline input { width: auto; }
 label.inline.saver { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--text); margin: 0 0 10px; }
 label.inline.saver .num { width: 76px; }
 label.inline.saver select { width: auto; }
+#delete-chat { color: var(--danger); }
+button.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }

@@ -674,6 +674,25 @@ async function renderOutputs() {
   });
 }
 
+// ----- delete chat -----
+$("#delete-chat").onclick = () => {
+  if (!S.d) return;
+  const t = S.d.theme, n = S.d.rounds.length;
+  $("#delete-text").innerHTML = `“<b>${esc(t.title)}</b>” with ${n} round${n === 1 ? "" : "s"}, its context files and outputs.` +
+    (S.d.busy ? `<br><span class="err">A round is running: stop it first.</span>` : "");
+  $("#delete-dialog").querySelector('button[value="ok"]').disabled = S.d.busy;
+  $("#delete-dialog").showModal();
+};
+$("#delete-dialog").addEventListener("close", async () => {
+  if ($("#delete-dialog").returnValue !== "ok" || !S.slug) return;
+  await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}`);
+  if (S.es) { S.es.close(); S.es = null; }
+  S.slug = null; S.d = null;
+  history.replaceState(null, "", location.pathname);
+  await loadThemes();
+  if (S.themes[0]) openTheme(S.themes[0].slug); else renderAll();
+});
+
 boot();
 
 // ----- agy quota (sidebar) -----

@@ -163,6 +163,16 @@ def get_theme(slug: str):
     }
 
 
+@app.delete("/api/themes/{slug}")
+def delete_theme(slug: str):
+    """Move the chat to chats/.trash (not a permanent delete)."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    dest = T.trash_theme(slug)
+    runner.HUBS.pop(slug, None)
+    return {"ok": True, "trashed_to": T.display_path(dest)}
+
+
 @app.put("/api/themes/{slug}")
 def put_theme(slug: str, body: ThemeUpdate):
     theme = _theme_or_404(slug)
