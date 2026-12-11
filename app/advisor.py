@@ -130,6 +130,7 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 
 ### What reading files with tools costs
 Every tool call re-sends the whole conversation, so in read-only or full access a model reading files spends far more than their size: about 3–4× the files' tokens per participant in its first round (less later), and about 18× for a Scout that reads everything. Measured: ~65k tokens of files → ~250k input per participant, ~1.2M for the Scout. Pasting (pinned files, or paste-only) costs the text once per call. Count this in the cost note.
+agy (Gemini) gets its prompt as one command-line argument, capped at about 120 KB: a longer prompt (pinned files + transcript + instructions) is written to a file that agy reads in parts, about 6× the tokens (measured: 476k and 775k input for one turn). With Gemini participants, keep the pinned files well under 120 KB, e.g. pin only the files that matter most and use read-only access for the rest, or leave Gemini out of rounds that need all the files.
 
 ### Token savers
 lean_system (short system prompt for Claude; keep true unless the task is coding inside the files), auto_paste_kb (paste all files when their text is at most this many KB), auto_digest (compress old rounds), digest_threshold (tokens), keep_rounds (last N rounds kept word for word).
