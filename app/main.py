@@ -27,6 +27,7 @@ from .sandbox import PAID_API_VARS, SANDBOX, clear_stages, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 from . import advisor as ADV
+from . import projects as PJ
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -152,6 +153,7 @@ async def quota(refresh: bool = False):
 class NewTheme(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     brief: str = ""
+    project: str | None = None  # create the chat inside this project
 
 
 class Participant(BaseModel):
@@ -224,7 +226,12 @@ def get_themes():
 
 @app.post("/api/themes")
 def post_theme(body: NewTheme):
-    return T.create_theme(body.title.strip(), body.brief)
+    if body.project:
+        _project_or_404(body.project)
+    t = T.create_theme(body.title.strip(), body.brief)
+    if body.project:
+        t = PJ.set_chat_project(t["slug"], body.project)
+    return t
 
 
 @app.get("/api/themes/{slug}")
@@ -241,6 +248,7 @@ def get_theme(slug: str):
         "live": list(h.live.values()),
         "has_digest": (T.theme_dir(slug) / "rounds" / "digest.md").exists(),
         "brief_stale": scout_needed(theme, T.theme_dir(slug)),
+        "project": T.project_info(theme),
     }
 
 
@@ -323,8 +331,27 @@ IMAGE_VIEW = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", 
 def raw_file(slug: str, path: str):
     d = T.theme_dir(slug).resolve()
     p = (d / path).resolve()
-    if d not in p.parents or not p.is_file() or ".git" in p.parts:
+    roots = [d]
+    if (d / PJ.LINK).is_symlink():  # the project's shared files, reached through the chat's link
+        roots.append((d / PJ.LINK / "context").resolve())
+    if not any(r in p.parents for r in roots) or not p.is_file() or ".git" in p.parts:
         raise HTTPException(404)
+    return _serve_file(p)
+
+
+@app.get("/api/projects/{pslug}/raw")
+def project_raw(pslug: str, path: str):
+    _project_or_404(pslug)
+    try:
+        p = PJ.safe_file(pslug, path)
+    except ValueError:
+        raise HTTPException(404)
+    if not p.is_file():
+        raise HTTPException(404)
+    return _serve_file(p)
+
+
+def _serve_file(p: Path):
     # Files can come from models or the web. Anything the browser could run (HTML, SVG, ...)
     # is downloaded, never shown on the app's origin, where it could call the API.
     safe = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'"}
@@ -611,6 +638,112 @@ async def events(slug: str, request: Request):
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- projects ----------
+
+def _project_or_404(pslug: str) -> dict:
+    try:
+        return PJ.load_project(pslug)
+    except KeyError:
+        raise HTTPException(404, "project not found")
+
+
+class NewProject(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    instructions: str = Field(default="", max_length=50_000)
+
+
+class ProjectUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    instructions: str | None = Field(default=None, max_length=50_000)
+    pinned: list[str] | None = None
+
+
+class ChatProject(BaseModel):
+    project: str | None = None  # None: take the chat out of its project
+
+
+@app.get("/api/projects")
+def get_projects():
+    return PJ.list_projects()
+
+
+@app.post("/api/projects")
+def post_project(body: NewProject):
+    return PJ.create_project(body.title.strip(), body.instructions)
+
+
+@app.get("/api/projects/{pslug}")
+def get_project(pslug: str):
+    p = _project_or_404(pslug)
+    return {"project": p, "files": PJ.project_files(pslug),
+            "chats": [t for t in T.list_themes() if t.get("project") == pslug],
+            "path": T.display_path(PJ.project_dir(pslug))}
+
+
+@app.put("/api/projects/{pslug}")
+def put_project(pslug: str, body: ProjectUpdate):
+    _project_or_404(pslug)
+    upd = body.model_dump(exclude_none=True)
+    if "title" in upd:
+        upd["title"] = upd["title"].strip()
+    if "pinned" in upd:
+        have = {f["path"] for f in PJ.project_files(pslug)}
+        upd["pinned"] = [x for x in dict.fromkeys(upd["pinned"]) if x in have]
+    return PJ.update_project(pslug, lambda p: p.update(upd))
+
+
+@app.delete("/api/projects/{pslug}")
+def delete_project(pslug: str):
+    """Chats leave the project (they keep their own files and discussions); the project goes to chats/.trash."""
+    _project_or_404(pslug)
+    busy = [c for c in PJ.chats_of(pslug) if runner.hub(c).busy]
+    if busy:
+        raise HTTPException(409, f"a round is running in {', '.join(busy)}")
+    return {"ungrouped": PJ.delete_project(pslug)}
+
+
+@app.post("/api/projects/{pslug}/files")
+async def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False)):
+    _project_or_404(pslug)
+    saved = []
+    for f in files:
+        name = Path(f.filename or "file").name
+        dest = PJ.safe_file(pslug, name)
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved.append(f"context/{name}")
+    if pin:
+        PJ.update_project(pslug, lambda p: p.update(pinned=list(dict.fromkeys([*p.get("pinned", []), *saved]))))
+    return {"saved": saved}
+
+
+@app.delete("/api/projects/{pslug}/files")
+def project_delete_file(pslug: str, path: str):
+    _project_or_404(pslug)
+    try:
+        p = PJ.safe_file(pslug, path)
+    except ValueError:
+        raise HTTPException(400, "path outside the project's context/")
+    if p.is_file():
+        p.unlink()
+    rel = f"context/{p.name}" if not path.startswith("context/") else path
+    PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", []) if x != rel]))
+    return {"ok": True}
+
+
+@app.put("/api/themes/{slug}/project")
+def put_chat_project(slug: str, body: ChatProject):
+    """Move a chat into a project, to another one, or out of it."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    if body.project:
+        _project_or_404(body.project)
+    try:
+        return PJ.set_chat_project(slug, body.project or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 # Only a browser on this machine may talk to the app. The Host check stops DNS rebinding

@@ -15,7 +15,7 @@ from .helpers import BRIEF, DEFAULT_HELPERS
 from .model_info import EFFORT_INFO, info_for
 from .prompts import DEFAULT_SAVERS, savers
 from .roles import ROLES, SYNTH_TEMPLATES
-from .themes import file_block, list_files, read_text_for_prompt, theme_dir
+from .themes import file_block, list_files, project_info, read_text_for_prompt, theme_dir
 
 SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
 RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came, kept so a paid-for call is never lost
@@ -56,6 +56,15 @@ def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None =
     d = theme_dir(theme["slug"])
     files = list_files(theme["slug"])
     texts = {f["path"]: read_text_for_prompt(d / f["path"]) for f in files}
+    pr = project_info(theme)
+    project_part = ""
+    if pr:  # shared with other chats: the advisor works around it, it doesn't change it
+        project_part = (f"## Project \"{pr['title']}\" (shared by several chats; not yours to change)\n"
+                        f"Its files appear below as project/context/...; files pinned by the project: "
+                        f"{', '.join(pr.get('pinned') or []) or 'none'}.\n"
+                        f"Project instructions (already sent with every turn, before the chat's own):\n"
+                        f"{(pr.get('instructions') or '').strip() or '(none)'}\n"
+                        "Suggest chat instructions that add to these; don't repeat them.\n\n")
     total = sum(len(t) for t in texts.values())
     access = "paste" if total <= PASTE_LIMIT else "readonly"
     listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files) or "(no files)"
@@ -92,7 +101,7 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 ## Topic / question (written by the moderator)
 {theme.get('brief') or '(empty: infer the task from the title and files)'}
 
-## Current chat instructions
+{project_part}## Current chat instructions
 {theme.get('instructions') or '(none)'}
 
 {files_part}

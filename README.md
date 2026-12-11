@@ -77,10 +77,17 @@ Each chat is a folder in `chats/<slug>/`:
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
 | `rounds/setup-suggestion.json` | The last setup suggestion (see *Suggest the setup*) |
 | `rounds/setup-suggestion.raw.md` | The advisor's last answer as it came, kept even when it couldn't be used |
-| `rounds/.bak/` | A copy of a round before you edit a turn or delete the round (newest 30 kept); `rounds/` isn't in git |
+| `rounds/.bak/` | A copy of a round before you edit a turn or delete the round (newest 10 per round kept); `rounds/` isn't in git |
 | `rounds/prompts/` | The exact prompt of every turn (also helpers and syntheses). Open it with the *prompt* link on an answer; hovering the link shows its size per section |
 | `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
 | `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
+| `project` | Only in a chat that belongs to a project: a link to the project's folder (see *Projects*); not in the chat's git |
+
+**Projects** group chats that share files and instructions, like projects in the Claude app. Each chat in a project keeps its own topic, participants, settings and discussion.
+- Create one with **+ Project** in the sidebar. The project page has the project's instructions, its shared files, and its chats; **+ New chat in this project** or *Add an existing chat…* puts chats in. In a chat, Setup → *Project* moves it into, between or out of projects. The sidebar shows each project with its chats (click the arrow to collapse); a new chat goes into the project you're looking at.
+- Shared files live once, in `chats/.projects/<slug>/context/`. Every chat of the project sees them as `project/context/…`, in prompts, the Scout, the advisor, the estimate and each turn's copy of the chat. Files the project pins are pasted into every chat's prompts; a chat can also pin a shared file for itself.
+- Project instructions go into every turn of every chat in the project, before the chat's own instructions. The setup advisor sees them and suggests chat instructions that add to them.
+- Deleting a project keeps its chats (they become ungrouped and lose the shared files and instructions) and moves the project folder to `chats/.trash/projects/`.
 
 **Chat instructions** are standing rules that go into every turn and into the synthesis, for example "answer in Russian, max 200 words". You edit them in Setup, or in the panel at the top of the Discussion tab between rounds.
 

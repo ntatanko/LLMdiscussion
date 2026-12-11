@@ -46,6 +46,7 @@ GITIGNORE = """# app-owned files: never snapshotted or reverted
 /decision.md
 /action-items.md
 /*.pdf
+/project
 .DS_Store
 """
 
@@ -194,7 +195,8 @@ def list_themes() -> list[dict]:
         if f.exists():
             t = json.loads(f.read_text())
             out.append({"slug": t["slug"], "title": t["title"], "status": t["status"],
-                        "created": t.get("created", ""), "rounds": len(list_round_numbers(p))})
+                        "created": t.get("created", ""), "rounds": len(list_round_numbers(p)),
+                        "project": t.get("project")})
     out.sort(key=lambda t: t["created"], reverse=True)
     return out
 
@@ -287,14 +289,46 @@ def safe_context_path(slug: str, rel: str) -> Path:
 
 
 def list_files(slug: str) -> list[dict]:
+    """The chat's files, plus its project's shared files as project/context/... (area 'project')."""
     d = theme_dir(slug)
     out = []
-    for sub in ("context", "work"):
+    for sub, area in (("context", "context"), ("work", "work"), ("project/context", "project")):
         base = d / sub
+        if not base.is_dir():
+            continue
         for p in sorted(base.rglob("*")):
             if p.is_file() and p.name not in (".keep", ".DS_Store"):
-                out.append({"path": str(p.relative_to(d)), "size": p.stat().st_size, "area": sub})
+                out.append({"path": str(p.relative_to(d)), "size": p.stat().st_size, "area": area})
     return out
+
+
+def project_info(theme: dict) -> dict | None:
+    """The chat's project settings (title, instructions, pinned), read through its project link."""
+    if not theme.get("project"):
+        return None
+    try:
+        return json.loads((theme_dir(theme["slug"]) / "project" / "project.json").read_text())
+    except (OSError, ValueError, KeyError):
+        return None  # link broken (project deleted by hand): behave as a plain chat
+
+
+def project_pins(theme: dict) -> list[str]:
+    """The project's pinned files, as paths in the chat (project/context/...)."""
+    pr = project_info(theme)
+    return [f"project/{p}" for p in (pr or {}).get("pinned", [])]
+
+
+def standing_instructions(theme: dict) -> str:
+    """Project instructions (shared by every chat of the project) followed by this chat's own."""
+    own = (theme.get("instructions") or "").strip()
+    pr = project_info(theme)
+    shared = ((pr or {}).get("instructions") or "").strip()
+    if not shared:
+        return own
+    parts = [f"From the project \"{pr['title']}\" (shared by all its chats):\n{shared}"]
+    if own:
+        parts.append(f"For this chat:\n{own}")
+    return "\n\n".join(parts)
 
 
 _TEXT_CACHE: dict[tuple, str] = {}

@@ -1077,3 +1077,43 @@ def test_code_review_preset_sets_the_plan():
     from app.roles import PRESETS
     pr = PRESETS["code_review"]
     assert pr["roles"] == ["reviewer", "red_team", "fact_checker"] and pr["plan"] == [[0, 1], [2]]
+
+
+def test_projects_share_files_and_instructions(tmp_themes, monkeypatch, tmp_path):
+    from app.main import app
+    with signed_in(app) as cl:
+        pr = cl.post("/api/projects", json={"title": "Drone EKF", "instructions": "Use SI units."}).json()
+        ps = pr["slug"]
+        r = cl.post(f"/api/projects/{ps}/files", files=[("files", ("spec.md", b"SHARED SPEC"))], data={"pin": "true"})
+        assert r.json()["saved"] == ["context/spec.md"]
+        a = cl.post("/api/themes", json={"title": "Chat A", "project": ps}).json()
+        b = cl.post("/api/themes", json={"title": "Chat B"}).json()
+        assert cl.put(f"/api/themes/{b['slug']}/project", json={"project": ps}).json()["project"] == ps  # group an existing chat
+        cl.put(f"/api/themes/{a['slug']}", json={"instructions": "Answer briefly."})
+        d = cl.get(f"/api/themes/{a['slug']}").json()
+        assert {"path": "project/context/spec.md", "size": 11, "area": "project"} in d["files"]
+        assert d["project"]["title"] == "Drone EKF"
+        assert cl.get(f"/api/themes/{a['slug']}/raw", params={"path": "project/context/spec.md"}).text == "SHARED SPEC"
+        assert cl.get(f"/api/projects/{ps}/raw", params={"path": "context/spec.md"}).text == "SHARED SPEC"
+        listed = cl.get("/api/projects").json()
+        assert listed[0]["slug"] == ps and sorted(listed[0]["chats"]) == sorted([a["slug"], b["slug"]])
+        # the prompt carries the shared file (pinned by the project) and both sets of instructions
+        th = T.load_theme(a["slug"])
+        prompt = build_turn_prompt(th, T.theme_dir(a["slug"]), th["participants"][0], [], 1, "", [], None)
+        assert "SHARED SPEC" in prompt and prompt.index("Use SI units.") < prompt.index("Answer briefly.")
+        # a turn's copy of the chat contains the shared files
+        import app.sandbox as SB
+        monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+        monkeypatch.setattr(SB.os, "chown", lambda *x: None)
+        stage, _ = SB.prepare_stage(T.theme_dir(a["slug"]), "readonly", "t-proj")
+        assert (stage / "project" / "context" / "spec.md").read_text() == "SHARED SPEC"
+        # a chat pin of a project file goes away when the chat leaves the project
+        cl.put(f"/api/themes/{b['slug']}", json={"pinned": ["project/context/spec.md"]})
+        out = cl.put(f"/api/themes/{b['slug']}/project", json={"project": None}).json()
+        assert "project" not in out and out["pinned"] == [] and not (T.theme_dir(b["slug"]) / "project").exists()
+        assert "/project" in (T.theme_dir(a["slug"]) / ".gitignore").read_text()
+        # deleting the project ungroups its chats and keeps them
+        assert cl.delete(f"/api/projects/{ps}").json() == {"ungrouped": [a["slug"]]}
+        assert cl.get(f"/api/themes/{a['slug']}").json()["project"] is None
+        assert cl.get("/api/projects").json() == [] and any((tmp_themes / ".trash" / "projects").iterdir())
+        assert cl.get(f"/api/projects/{ps}/raw", params={"path": "../../x"}).status_code == 404

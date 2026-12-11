@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .roles import ROLES
-from .themes import cut_off, file_block, list_files, read_text_for_prompt
+from .themes import cut_off, file_block, list_files, project_pins, read_text_for_prompt, standing_instructions
 
 ACCESS_TEXT = {
     "readonly": (
@@ -76,7 +76,7 @@ def pasted_files(theme: dict, theme_path: Path) -> tuple[list[str], bool]:
     """Files whose full text goes into the prompt: pinned ones, plus all files when they are small.
     Returns (paths, everything_pasted)."""
     files = [f["path"] for f in list_files(theme["slug"])]
-    pinned = [f for f in theme.get("pinned", []) if (theme_path / f).is_file()]
+    pinned = [f for f in dict.fromkeys([*project_pins(theme), *theme.get("pinned", [])]) if (theme_path / f).is_file()]
     limit = savers(theme)["auto_paste_kb"] * 1024
     rest = [f for f in files if f not in pinned]
     if limit and rest:
@@ -224,7 +224,7 @@ def build_turn_prompt(theme: dict, theme_path: Path, participant: dict, rounds: 
             ". Take them into account."
 
     hist = transcript(rounds, digest, theme.get("digest_upto", 0), round_n, current_turns or None)
-    instr = (theme.get("instructions") or "").strip()
+    instr = standing_instructions(theme)
 
     # Order matters for prompt caching: what is the same for every participant (topic,
     # instructions, files, the discussion so far) comes first, so turns can share a cached
@@ -273,7 +273,7 @@ You are acting as a neutral rapporteur for the human moderator.
 
 ## Original topic / question
 {theme.get('brief') or '(see context)'}
-{('## Standing instructions the moderator gave the participants' + chr(10) + theme['instructions'].strip() + chr(10)) if (theme.get('instructions') or '').strip() else ''}
+{('## Standing instructions the moderator gave the participants' + chr(10) + standing_instructions(theme) + chr(10)) if standing_instructions(theme) else ''}
 ## Context
 {ACCESS_TEXT['paste'] if theme['access'] == 'paste' else ACCESS_TEXT['readonly']}
 

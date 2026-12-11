@@ -110,29 +110,163 @@ async function boot() {
   $("#themes-dir").textContent = `Chats folder: ${S.catalog.themes_dir}`;
   await loadThemes();
   const h = decodeURIComponent(location.hash.slice(1));
-  if (h && S.themes.some((t) => t.slug === h)) openTheme(h);
+  if (h.startsWith("project/") && S.projects.some((p) => p.slug === h.slice(8))) openProject(h.slice(8));
+  else if (h && S.themes.some((t) => t.slug === h)) openTheme(h);
   else if (S.themes[0]) openTheme(S.themes[0].slug);
 }
 
+// Collapsed projects in the sidebar (remembered).
+const closedProjects = () => { try { return new Set(JSON.parse(localStorage.getItem("ld.projClosed") || "[]")); } catch { return new Set(); } };
 async function loadThemes() {
-  S.themes = await api("GET", "/api/themes");
-  $("#theme-list").innerHTML = S.themes.map((t) => `
-    <a href="#${esc(t.slug)}" data-slug="${esc(t.slug)}" class="${t.slug === S.slug ? "active" : ""}">
+  [S.themes, S.projects] = await Promise.all([api("GET", "/api/themes"), api("GET", "/api/projects")]);
+  const chat = (t, inProj) => `
+    <a href="#${esc(t.slug)}" data-slug="${esc(t.slug)}" class="${t.slug === S.slug ? "active" : ""} ${inProj ? "in-proj" : ""}">
       <div class="t">${esc(t.title)}</div>
       <div class="s"><span class="dot ${t.status}"></span>${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</div>
-    </a>`).join("") || `<div class="muted" style="padding:8px">No chats yet.</div>`;
+    </a>`;
+  const closed = closedProjects(), known = new Set(S.projects.map((p) => p.slug));
+  const projects = S.projects.map((p) => {
+    const chats = S.themes.filter((t) => t.project === p.slug), open = !closed.has(p.slug);
+    return `<div class="proj">
+      <div class="proj-head ${p.slug === S.pslug ? "active" : ""}">
+        <button class="caret" data-toggle="${esc(p.slug)}" title="${open ? "Collapse" : "Expand"}">${open ? "▾" : "▸"}</button>
+        <a href="#project/${esc(p.slug)}" data-project="${esc(p.slug)}"><span class="t">📁 ${esc(p.title)}</span> <span class="muted">${chats.length}</span></a>
+      </div>
+      ${open ? chats.map((t) => chat(t, true)).join("") || `<div class="muted in-proj" style="padding:4px 10px">No chats yet.</div>` : ""}
+    </div>`;
+  }).join("");
+  const loose = S.themes.filter((t) => !t.project || !known.has(t.project));
+  $("#theme-list").innerHTML = (projects + (S.projects.length && loose.length ? `<div class="side-label">Chats</div>` : "") +
+    loose.map((t) => chat(t, false)).join("")) || `<div class="muted" style="padding:8px">No chats yet.</div>`;
 }
 
 $("#theme-list").addEventListener("click", (e) => {
+  const tg = e.target.closest("[data-toggle]");
+  if (tg) {
+    const c = closedProjects(); c.has(tg.dataset.toggle) ? c.delete(tg.dataset.toggle) : c.add(tg.dataset.toggle);
+    try { localStorage.setItem("ld.projClosed", JSON.stringify([...c])); } catch {}
+    loadThemes(); return;
+  }
+  const pa = e.target.closest("a[data-project]");
+  if (pa) { e.preventDefault(); openProject(pa.dataset.project); return; }
   const a = e.target.closest("a[data-slug]");
   if (a) { e.preventDefault(); openTheme(a.dataset.slug); }
 });
 
-$("#new-theme").onclick = () => { $("#new-form").reset(); $("#new-dialog").showModal(); };
+// ---------- projects ----------
+$("#new-project").onclick = () => { $("#project-form").reset(); $("#project-dialog").showModal(); };
+$("#project-dialog").addEventListener("close", async () => {
+  if ($("#project-dialog").returnValue !== "ok") return;
+  const f = new FormData($("#project-form"));
+  const p = await api("POST", "/api/projects", { title: f.get("title"), instructions: f.get("instructions") || "" });
+  await loadThemes();
+  openProject(p.slug);
+});
+
+async function openProject(pslug) {
+  if (S.es) { S.es.close(); S.es = null; }
+  S.slug = null; S.d = null; S.pslug = pslug;
+  history.replaceState(null, "", `#project/${encodeURIComponent(pslug)}`);
+  S.pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
+  $("#empty").hidden = true; $("#theme").hidden = true; $("#project").hidden = false;
+  renderProject();
+  loadThemes();
+}
+const projectApi = (path = "") => `/api/projects/${encodeURIComponent(S.pslug)}${path}`;
+function saveProject(patch) {
+  clearTimeout(S.psaveT);
+  S.psaveT = setTimeout(async () => { S.pd.project = await api("PUT", projectApi(), patch); if (patch.title) loadThemes(); }, 400);
+}
+function renderProject() {
+  const { project: p, files, chats } = S.pd;
+  const loose = S.themes.filter((t) => !t.project);
+  $("#project").innerHTML = `
+  <header class="proj-header">
+    <input id="ptitle" class="title-input" value="${esc(p.title)}" aria-label="Project title">
+    <span class="pill">Project · ${chats.length} chat${chats.length === 1 ? "" : "s"}</span>
+    <span class="sp"></span>
+    <button id="pdelete" class="link danger" title="Delete this project (its chats are kept)">🗑 Delete project</button>
+  </header>
+  <div class="proj-body"><div class="setup-grid">
+    <div class="card">
+      <h2>Project instructions</h2>
+      <textarea id="pinstr" rows="8" placeholder="Rules and background for every chat in this project, e.g. 'SI units. Target hardware: …'">${esc(p.instructions || "")}</textarea>
+      <p class="muted">Sent with every turn of every chat in this project, before the chat's own instructions.</p>
+    </div>
+    <div class="card">
+      <h2>Shared files</h2>
+      <div class="drop" id="pdrop">Drop files here or click to add<input type="file" id="pfile-in" multiple hidden></div>
+      <div class="files">${files.map((f) => `
+        <div class="file">
+          <input type="checkbox" data-ppin="${esc(f.path)}" ${(p.pinned || []).includes(f.path) ? "checked" : ""} title="Pin for every chat: paste into every prompt">
+          <a class="name" href="${projectApi(`/raw?path=${encodeURIComponent(f.path)}`)}" target="_blank">${esc(f.path)}</a>
+          <span class="muted">${fmtSize(f.size)}</span>
+          <button class="link" data-pdel="${esc(f.path)}" title="Delete">✕</button>
+        </div>`).join("") || `<div class="muted">No shared files yet.</div>`}</div>
+      <p class="muted">Every chat in the project sees these as <span class="mono">project/context/…</span>. ☑ = pinned for all of them: the full text goes into every prompt.</p>
+    </div>
+    <div class="card span2">
+      <div class="row" style="gap:8px;align-items:center"><h2 class="grow" style="margin:0">Chats</h2>
+        ${loose.length ? `<select id="padd-chat"><option value="">Add an existing chat…</option>${loose.map((t) => `<option value="${esc(t.slug)}">${esc(t.title)}</option>`).join("")}</select>` : ""}
+        <button id="pnew-chat" class="primary">+ New chat in this project</button></div>
+      <div class="proj-chats">${chats.map((t) => `
+        <a href="#${esc(t.slug)}" data-open="${esc(t.slug)}"><span class="dot ${t.status}"></span><b>${esc(t.title)}</b>
+          <span class="muted">${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</span></a>`).join("") ||
+        `<p class="muted">No chats yet. Each chat has its own topic, participants and discussion, and shares this project's files and instructions.</p>`}</div>
+      <p class="muted">Folder: <span class="mono">${esc(S.pd.path)}</span></p>
+    </div>
+  </div></div>`;
+  $("#ptitle").onchange = (e) => { const v = e.target.value.trim(); if (v) saveProject({ title: v }); };
+  $("#pinstr").oninput = (e) => saveProject({ instructions: e.target.value });
+  const drop = $("#pdrop"), fin = $("#pfile-in");
+  const up = async (fl) => {
+    if (!fl?.length) return;
+    const fd = new FormData(); for (const f of fl) fd.append("files", f);
+    await api("POST", projectApi("/files"), fd);
+    S.pd = await api("GET", projectApi()); renderProject();
+  };
+  drop.onclick = () => fin.click(); fin.onchange = () => up(fin.files);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); up(e.dataTransfer.files); };
+  document.querySelectorAll("[data-ppin]").forEach((c) => c.onchange = async () => {
+    const pinned = new Set(S.pd.project.pinned || []); c.checked ? pinned.add(c.dataset.ppin) : pinned.delete(c.dataset.ppin);
+    S.pd.project = await api("PUT", projectApi(), { pinned: [...pinned] });
+  });
+  document.querySelectorAll("[data-pdel]").forEach((b) => b.onclick = async () => {
+    if (!confirm(`Delete ${b.dataset.pdel} from the project? Every chat in it loses this file.`)) return;
+    await api("DELETE", projectApi(`/files?path=${encodeURIComponent(b.dataset.pdel)}`));
+    S.pd = await api("GET", projectApi()); renderProject();
+  });
+  document.querySelectorAll("[data-open]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openTheme(a.dataset.open); });
+  $("#pnew-chat").onclick = () => newChatDialog(S.pslug);
+  if ($("#padd-chat")) $("#padd-chat").onchange = async (e) => {
+    if (!e.target.value) return;
+    await api("PUT", `/api/themes/${encodeURIComponent(e.target.value)}/project`, { project: S.pslug });
+    S.pd = await api("GET", projectApi()); await loadThemes(); renderProject();
+  };
+  $("#pdelete").onclick = async () => {
+    if (!confirm(`Delete the project "${p.title}"? Its ${chats.length} chat(s) are kept and become ungrouped, but they lose the shared files and instructions. The project folder goes to chats/.trash.`)) return;
+    await api("DELETE", projectApi());
+    S.pslug = null; await loadThemes();
+    if (chats[0]) openTheme(chats[0].slug); else if (S.themes[0]) openTheme(S.themes[0].slug);
+    else { $("#project").hidden = true; $("#empty").hidden = false; }
+  };
+}
+
+function newChatDialog(project) {
+  $("#new-form").reset();
+  $("#new-project-sel").innerHTML = `<option value="">No project</option>` +
+    S.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === project ? "selected" : ""}>${esc(p.title)}</option>`).join("");
+  $("#new-project-sel").closest("label").hidden = !S.projects.length;
+  $("#new-dialog").showModal();
+}
+// a new chat goes into the project you are looking at (or the open chat's project)
+$("#new-theme").onclick = () => newChatDialog(S.pslug || S.d?.theme.project || "");
 $("#new-dialog").addEventListener("close", async () => {
   if ($("#new-dialog").returnValue !== "ok") return;
   const f = new FormData($("#new-form"));
-  const t = await api("POST", "/api/themes", { title: f.get("title"), brief: f.get("brief") });
+  const t = await api("POST", "/api/themes", { title: f.get("title"), brief: f.get("brief"), project: f.get("project") || null });
   await loadThemes();
   S.tab = "setup";
   openTheme(t.slug);
@@ -140,6 +274,7 @@ $("#new-dialog").addEventListener("close", async () => {
 
 async function openTheme(slug) {
   if (S.es) { S.es.close(); S.es = null; }
+  S.pslug = null; $("#project").hidden = true;
   S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
   history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
   await refresh();
@@ -234,6 +369,10 @@ function renderAll() {
   $("#empty").hidden = !!S.d; $("#theme").hidden = !S.d;
   if (!S.d) return;
   const t = S.d.theme;
+  const pr = S.d.project;
+  $("#crumb").hidden = !pr;
+  $("#crumb").innerHTML = pr ? `📁 <a href="#project/${esc(t.project)}" data-crumb="${esc(t.project)}">${esc(pr.title)}</a> ›` : "";
+  if (pr) $("#crumb a").onclick = (e) => { e.preventDefault(); openProject(t.project); };
   if (document.activeElement !== $("#title")) $("#title").value = t.title;
   const st = S.d.busy ? "running" : t.status;
   $("#status-pill").className = `pill ${st}`;
@@ -251,6 +390,14 @@ $("#title").addEventListener("change", (e) => save({ title: e.target.value.trim(
 function renderSetup() {
   const t = S.d.theme, busy = S.d.busy;
   const ctx = S.d.files.filter((f) => f.area === "context"), work = S.d.files.filter((f) => f.area === "work");
+  const shared = S.d.files.filter((f) => f.area === "project"), pr = S.d.project;
+  const prPins = new Set((pr?.pinned || []).map((x) => `project/${x}`));
+  const sharedRow = (f) => `
+    <div class="file">
+      <input type="checkbox" data-pin="${esc(f.path)}" ${prPins.has(f.path) || t.pinned.includes(f.path) ? "checked" : ""} ${prPins.has(f.path) ? `disabled title="Pinned by the project for all its chats"` : `title="Pin in this chat only"`}>
+      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
+      <span class="muted">${fmtSize(f.size)}</span>
+    </div>`;
   const fileRow = (f) => `
     <div class="file">
       <input type="checkbox" data-pin="${esc(f.path)}" ${t.pinned.includes(f.path) ? "checked" : ""} title="Pin: paste into every prompt">
@@ -264,17 +411,22 @@ function renderSetup() {
       <h2>Topic / question</h2>
       <textarea id="brief" rows="8" placeholder="What should the models discuss or decide?">${esc(t.brief)}</textarea>
       <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span></p>
+      <label class="inline" style="color:var(--text)">Project
+        <select id="chat-project" ${busy ? "disabled" : ""} style="width:auto"><option value="">None</option>${(S.projects || []).map((p) => `<option value="${esc(p.slug)}" ${p.slug === t.project ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select>
+        <span class="muted">shared files and instructions</span></label>
     </div>
     <div class="card">
       <h2>Chat instructions</h2>
       <textarea id="instructions" class="instr-input" rows="8" placeholder="Standing rules for every model, every turn. E.g. 'Answer in Russian. Max 200 words. Cite file names when you use them. Prefer numbers over adjectives.'">${esc(t.instructions || "")}</textarea>
-      <p class="muted">Sent with every turn and to the synthesis. You can also edit them on the Discussion tab between rounds.</p>
+      <p class="muted">Sent with every turn and to the synthesis. You can also edit them on the Discussion tab between rounds.${S.d.project?.instructions?.trim() ? ` The project's instructions are sent first (<a href="#project/${esc(t.project)}" data-goproject>edit them in the project</a>).` : ""}</p>
     </div>
     <div class="card">
       <h2>Context files</h2>
       <div class="drop" id="drop">Drop files here or click to add<input type="file" id="file-in" multiple hidden></div>
       <div class="files">${ctx.map(fileRow).join("") || `<div class="muted">No files yet.</div>`}</div>
       ${work.length ? `<p class="muted" style="margin:10px 0 2px">Written by models (work/):</p><div class="files">${work.map(fileRow).join("")}</div>` : ""}
+      ${pr ? `<p class="muted" style="margin:10px 0 2px">Shared by the project <a href="#project/${esc(t.project)}" data-goproject>${esc(pr.title)}</a>:</p>
+        <div class="files">${shared.map(sharedRow).join("") || `<div class="muted">No shared files.</div>`}</div>` : ""}
       <p class="muted">☑ = pinned: the full text goes into every prompt (PDFs are converted to text).</p>
     </div>
     <div class="card">
@@ -369,6 +521,14 @@ function wireSetup() {
   }));
   $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
+  $("#chat-project").onchange = async (e) => {
+    const to = e.target.value || null;
+    if (t.project && !confirm(to ? "Move this chat to another project? It loses this project's files and instructions (and its pins of them)."
+      : "Take this chat out of its project? It loses the shared files and instructions (and its pins of them).")) { e.target.value = t.project; return; }
+    await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/project`, { project: to });
+    await refresh(); await loadThemes(); renderAll();
+  };
+  document.querySelectorAll("[data-goproject]").forEach((gp) => gp.onclick = (e) => { e.preventDefault(); openProject(t.project); });
   const drop = $("#drop"), fin = $("#file-in");
   drop.onclick = () => fin.click();
   fin.onchange = () => upload(fin.files);
