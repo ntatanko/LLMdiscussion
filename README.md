@@ -104,7 +104,7 @@ Each answer shows the tokens it read (how many came from cache) and wrote, and e
 
 **Roles.** Besides Proposer, Critic, Experts, Debaters, Author, Reviewer and Judge, there are:
 - Fact-checker, Clarifier, Red team, Security reviewer, Cost & performance analyst, Implementer.
-- Two presets that use them: Proposer / Critic / Fact-checker, and Author / Red team / Security / Cost.
+- Presets that use them: Proposer / Critic / Fact-checker; Author / Red team / Security / Cost; and *Code review* (Reviewer ‖ Red team → Fact-checker), which also sets the round plan: the first two answer in parallel, then the Fact-checker checks both. Orchestrator models are listed last in the model picker: they plan and delegate rather than discuss.
 
 A preset sets the number of participants: one per role. Applying it keeps your first participants and their models, adds new ones (alternating Claude and Gemini) or removes extra ones, and puts new participants into the round plan.
 
@@ -115,10 +115,10 @@ A preset sets the number of participants: one per role. Applying it keeps your f
 - the questions the discussion should answer, chat instructions, participants (model, effort, role, adapted role prompt), helpers, a plan for each round with its goal, how many rounds to run before pausing, file access, pinned files and token savers;
 - a short reason for each part, a rough cost note and which synthesis to write at the end.
 
-The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Every part starts unticked, so you take only what you choose (text in your files could steer the advisor). Parts that replace your own settings say so and show your current value next to the suggested one; switching to Full agent asks first. Role prompts are shown under each participant. The check warns when a helper gets an expensive model or effort. If a round plan names participants you don't have, the card warns before you apply, and a plan that matches nobody is not applied. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. Small file sets (up to about 60k characters) are pasted into the advisor's prompt; larger ones it reads with read-only tools.
+The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Every part starts unticked, so you take only what you choose (text in your files could steer the advisor). Parts that replace your own settings say so and show your current value next to the suggested one; switching to Full agent asks first. Role prompts are shown under each participant. The check warns when a helper gets an expensive model or effort. If a round plan names participants you don't have, the card warns before you apply, and a plan that matches nobody is not applied. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. File sets up to about 170k characters are pasted into the advisor's prompt (about 1× their tokens); larger ones it reads with read-only tools, which costs several times more.
 
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
-- *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
+- *Scout (code / context reader):* before round 1, reads large context once and writes `context/brief.md`. Up to about 170 KB of text the files are pasted into its prompt (one call, about 1× their tokens); above that it reads them with tools (about 18×), which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
   - *Use only the brief* runs read-only chats without file tools, which is cheapest. In testing, Gemini's input fell from about 49k to 16k tokens per turn.
 - *Round reviewer:* one call after each round.
   - *Facilitator:* lists agreements, open points and 2–3 questions; these become the next round's note.
@@ -144,13 +144,23 @@ The answer is marked *via agy*. For the rest of that run, the participant goes s
 - *Full agent:* the models may also write to `work/`.
 
 The **decision bar** offers:
-- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input. It also lists the Claude calls by model and effort (e.g. "6 × Opus 5.5 high"), since the Claude limit is the one you're most likely to hit. *Run* asks first when a run makes more than 20 calls or shows a warning. It also warns when a Gemini participant's prompt is over agy's 120 KB command-line limit (agy then reads it from a file, about 6× the tokens: pin fewer files for Gemini), and when pinned files total more than 150 KB, since they go into every call. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
+- Run N more rounds, with a round plan and a moderator note. *Files left out* (next to the number of rounds) sends only the topic and the discussion so far, with no files: much cheaper for rounds that debate what was already said. It applies to that run only. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input. It also lists the Claude calls by model and effort (e.g. "6 × Opus 5.5 high"), since the Claude limit is the one you're most likely to hit. *Run* asks first when a run makes more than 20 calls or shows a warning. It also warns when a Gemini participant's prompt is over agy's 120 KB command-line limit (agy then reads it from a file, about 6× the tokens: pin fewer files for Gemini), and when pinned files total more than 150 KB, since they go into every call. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
 - Add files.
 - Edit participants.
 - Edit or drop any turn (edit/drop links on each card).
 - Delete the last round to re-run it.
 - Compress rounds 1–N into a digest.
 - Synthesize and finish: a chosen model writes a summary, decision record or action items.
+
+## Running a review cheaply
+
+Measured on this app's own reviews: review 2 (read-only, Scout reading all files with tools) cost about 2.6M input tokens; review 3 (everything pasted) about 2.0M, of which 1.25M was one Gemini participant reading an oversized prompt from a file.
+- **Paste, don't tool-read.** Pasting costs the files' tokens once per call; reading them with tools costs several times more, because every tool call re-sends the conversation. Paste only (or pinned files) is the cheapest mode that still shows the code.
+- **Keep Gemini prompts under 120 KB.** agy takes its prompt on the command line; above that it reads it from a file in parts (about 6× the tokens). Give Gemini participants only the files they need, or leave the files out in later rounds. The estimate and the answer card both flag it.
+- **Use the Scout only for context that doesn't fit.** Below ~170 KB it pastes; above that it reads with tools (about 18×).
+- **Leave the files out of later rounds** when the participants only need to answer each other.
+- **Keep the round reviewer off** unless you want early stopping; it adds a call per round.
+- **Prompt order helps caching:** the topic, instructions, files and transcript come first and are the same for every participant, so turns of the same model can reuse a cached prefix. Whether cache reads count less against subscription limits is not documented.
 
 ## Notes
 

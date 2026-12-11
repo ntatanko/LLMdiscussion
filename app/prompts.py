@@ -196,9 +196,10 @@ def context_section(theme: dict, theme_path: Path, round_n: int = 0) -> str:
 
 def build_turn_prompt(theme: dict, theme_path: Path, participant: dict, rounds: list[dict],
                       round_n: int, note: str, current_turns: list[dict], digest: str | None,
-                      peers: list[str] | tuple = ()) -> str:
+                      peers: list[str] | tuple = (), files: str = "all") -> str:
     """current_turns: answers from earlier steps of this round (visible to this participant).
-    peers: names answering in the same step, at the same time (not visible)."""
+    peers: names answering in the same step, at the same time (not visible).
+    files: "all", or "none" to leave the context files out of this round (transcript only)."""
     others = [p for p in theme["participants"] if p["id"] != participant["id"]]
     others_txt = "\n".join(f"- **{p['name']}** — {role_label(p)}" for p in others) or "- (none)"
     prev = next((r for r in rounds if r["n"] == round_n - 1), None)
@@ -225,26 +226,35 @@ def build_turn_prompt(theme: dict, theme_path: Path, participant: dict, rounds: 
     hist = transcript(rounds, digest, theme.get("digest_upto", 0), round_n, current_turns or None)
     instr = (theme.get("instructions") or "").strip()
 
+    # Order matters for prompt caching: what is the same for every participant (topic,
+    # instructions, files, the discussion so far) comes first, so turns can share a cached
+    # prefix; who you are and what to do now come last.
+    if files == "none":
+        ctx = ("The moderator left the files out of this round to save tokens. Work from the topic and "
+               "the discussion so far; say so if you need a file to settle a point.")
+    else:
+        ctx = f"{ACCESS_TEXT[effective_access(theme, theme_path)]}\n\n{context_section(theme, theme_path, round_n)}"
     return f"""# Moderated discussion: {theme['title']}
 
-You are **{participant['name']}**, one participant in a structured, multi-model discussion run by a human moderator. The moderator reads every round and decides what happens next.
-
-## Your role
-{participant.get('role_prompt') or ROLES.get(participant.get('role', ''), {}).get('prompt', '')}
-{('## Standing instructions from the moderator (apply to every turn)' + chr(10) + instr + chr(10)) if instr else ''}
-## Other participants
-{others_txt}
+This is a structured, multi-model discussion run by a human moderator, who reads every round and decides what happens next. Your own name and role are given at the end, after the shared material.
 
 ## Topic / question from the moderator
 {theme.get('brief') or '(no brief given; infer the topic from the context files)'}
-
+{(chr(10) + '## Standing instructions from the moderator (apply to every turn)' + chr(10) + instr + chr(10)) if instr else ''}
 ## Context
-{ACCESS_TEXT[effective_access(theme, theme_path)]}
-
-{context_section(theme, theme_path, round_n)}
+{ctx}
 
 ## Discussion so far
 {hist or '(nothing yet)'}
+
+## You
+You are **{participant['name']}**, one participant in this discussion.
+
+### Your role
+{participant.get('role_prompt') or ROLES.get(participant.get('role', ''), {}).get('prompt', '')}
+
+### Other participants
+{others_txt}
 
 ## Your turn
 {task}

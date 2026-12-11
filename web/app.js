@@ -53,7 +53,9 @@ const modelLabel = (be, m) => models(be).find((x) => x.id === m)?.label || m;
 const modelInfo = (be, m) => models(be).find((x) => x.id === m)?.info || null;
 const dots = (n) => "●".repeat(n) + "○".repeat(5 - n);
 // model options with their token-use level, e.g. "Claude Opus 5.5 · tokens: high"
-const modelOpts = (be) => models(be).map((m) => ({ id: m.id, label: m.info ? `${m.label} · tokens: ${m.info.tokens_label}` : m.label }));
+// Orchestrator models plan and delegate rather than discuss: listed last, marked
+const modelOpts = (be) => [...models(be)].sort((a, b) => a.id.includes("orchestrator") - b.id.includes("orchestrator"))
+  .map((m) => ({ id: m.id, label: (m.info ? `${m.label} · tokens: ${m.info.tokens_label}` : m.label) + (m.id.includes("orchestrator") ? " (orchestrator: not for discussion)" : "") }));
 function infoBox(be, model, effort) {
   const i = modelInfo(be, model), e = S.catalog.effort_info?.[effort];
   if (!i && !e) return "";
@@ -427,6 +429,11 @@ function wireSetup() {
       Object.assign(ps[i], { role, role_prompt: S.catalog.roles[role].prompt }, auto ? { name: label } : {});
     });
     ps.forEach((p, i) => { if (ps.some((q, j) => j < i && q.name === p.name)) p.name = `${p.name} ${i + 1}`; });
+    if (pr.plan) {  // the preset also sets who speaks when, e.g. two in parallel, then a checker
+      S.plan = null;
+      save({ participants: ps, round_plan: pr.plan.map((st) => st.map((i) => ps[i].id)) }).then(() => { renderSetup(); renderDecision(); });
+      return;
+    }
     saveParticipants(ps);
   };
   document.querySelectorAll(".pcard").forEach((card) => {
@@ -768,6 +775,7 @@ function renderDiscussion() {
       <div class="round-head"><h3>Round ${r.n}</h3><span class="badge" title="Steps run in order; ‖ = in parallel">${esc(roundLabel(r))}</span>
         ${roundTotals(r)}
         ${r.n <= digestUpto ? `<span class="badge" title="Later prompts use the digest instead of this round">in digest</span>` : ""}
+        ${r.files === "none" ? `<span class="badge" title="This round got only the topic and the discussion, no files">files left out</span>` : ""}
         <span class="sp"></span>
         ${r.n === rounds[rounds.length - 1].n && !S.d.busy ? `<button class="link" data-delround="${r.n}" title="Delete this round so you can re-run it">delete round</button>` : ""}
       </div>
@@ -811,13 +819,14 @@ function turnCard(r, t) {
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
     <div class="turn-head">${head(p)}<span class="sp"></span>
       ${t.fallback ? `<span class="badge fallback" title="${esc(t.fallback.reason || "")}">via agy · ${esc(t.fallback.model)}</span>` : ""}
+      ${t.prompt_via_file ? `<span class="badge" title="The prompt was over agy's 120 KB command-line limit, so agy read it from a file in parts: several times the input tokens. Pin fewer files for Gemini.">prompt via file</span>` : ""}
       ${t.text && t.error && !t.edited ? `<span class="badge cutoff" title="The answer stopped part-way: ${esc(t.error)}. Later prompts mark it as cut off.">cut off</span>` : ""}
       ${t.edited ? `<span class="badge" title="Edited by you">edited</span>` : ""}
       ${t.dropped ? `<span class="badge">dropped</span>` : ""}
     </div>
     ${t.tools?.length ? `<div class="tools" title="${esc(t.tools.join("\n"))}">⚙ ${t.tools.length} tool call${t.tools.length > 1 ? "s" : ""}</div>` : ""}
     ${t.error ? `<div class="err">⚠ ${t.text && !t.edited ? "Cut off: " : ""}${esc(t.error)}</div>` : ""}
-    ${fc}${fcx}${t.work_not_merged ? `<div class="warnline">This turn failed, so its changes to work/ were not kept.</div>` : ""}
+    ${fc}${fcx}${t.work_not_merged ? `<div class="warnline">This turn failed, so its changes to work/ were not kept.</div>` : ""}${t.files_too_big?.length ? `<div class="warnline">Not copied back (over 50 MB): ${esc(t.files_too_big.join(", "))}</div>` : ""}
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
       <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}
@@ -932,6 +941,9 @@ function renderDecision() {
         <button class="primary big" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
         <input type="number" class="num" id="nrounds" min="1" max="20" value="${S.dec.rounds}" title="Rounds to run before pausing again">
         <span class="muted">round(s)</span>
+        <select id="dec-files" title="Leaving the files out sends only the topic and the discussion so far: much cheaper for rounds that debate what was already said">
+          <option value="all" ${S.dec.files !== "none" ? "selected" : ""}>with the files</option>
+          <option value="none" ${S.dec.files === "none" ? "selected" : ""}>files left out</option></select>
         <span class="grow"></span>
         <button id="attach" title="Add files to context/ for the next round">📎 Add files</button>
         <label class="inline" title="Pinned files are pasted into every prompt"><input type="checkbox" id="attach-pin" ${S.dec.pin ? "checked" : ""}> pin</label>
@@ -959,6 +971,7 @@ function renderDecision() {
   </div>`;
   $("#note").oninput = (e) => { S.dec.note = e.target.value; S.dec.noteTouched = true; };
   $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); loadEstimate(); };
+  $("#dec-files").onchange = (e) => { S.dec.files = e.target.value; loadEstimate(); };
   loadEstimate();
   $("#attach-pin").onchange = (e) => { S.dec.pin = e.target.checked; };
   $("#attach").onclick = () => $("#attach-in").click();
@@ -994,6 +1007,7 @@ function renderDecision() {
 const RUN_CONFIRM_CALLS = 20;
 async function runNow() {
   const e = S.est?.data;
+  if (!e && !confirm("The estimate for this run isn't ready yet, so its size is unknown. Run anyway?")) return;
   if (e && (e.calls > RUN_CONFIRM_CALLS || e.warnings.length)) {
     const cl = claudeCallsText(e);
     const lines = [`This run makes ${e.calls} model calls (~${Math.round(e.input_tokens / 1000)}k input tokens).`];
@@ -1002,8 +1016,8 @@ async function runNow() {
     if (!confirm(msg)) return;
   }
   await flushSave();
-  await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
-  S.dec.note = ""; S.dec.noteTouched = false;
+  await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note, files: S.dec.files || "all" });
+  S.dec.note = ""; S.dec.noteTouched = false; S.dec.files = "all";  // files are left out per run, on purpose
   S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
 }
 
@@ -1020,7 +1034,7 @@ const claudeCallsText = (e) => (e.claude_calls || []).map((c) => `${c.calls} × 
 // Pre-run estimate under the round plan: calls, rough input tokens, Antigravity quota warnings.
 function loadEstimate() {
   const t = S.d.theme, steps = planSteps();
-  const body = { rounds: S.dec.rounds, plan: steps };
+  const body = { rounds: S.dec.rounds, plan: steps, files: S.dec.files || "all" };
   // everything the server-side estimate depends on: a stale number is worse than none
   const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers,
     t.claude_fallback, t.fallback_max_used, t.pinned, t.brief, t.instructions, t.digest_upto,
@@ -1042,7 +1056,8 @@ function loadEstimate() {
     const parts = Object.entries(e.by_backend).filter(([, v]) => v).map(([b, v]) => `${b === "agy" ? "agy" : "Claude"} ~${k(v)}`);
     const tip = e.per_participant.map((p) => `${p.name}: ~${k(p.tokens)}`).join("\n") + `\nAverage answer so far: ~${e.avg_answer_tokens} tokens`;
     const extra = [e.helpers.length ? `incl. ${e.helpers.join(", ")}` : "",
-      e.read_tokens ? `~${k(e.read_tokens)} of it reading files with tools (rough)` : ""].filter(Boolean).join(" · ");
+      e.read_tokens ? `~${k(e.read_tokens)} of it reading files with tools (rough)` : "",
+      !e.quota_ok && (e.by_backend.agy || S.d.theme.claude_fallback !== false) ? "Antigravity quota unknown" : ""].filter(Boolean).join(" · ");
     const cl = claudeCallsText(e);
     S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"}${cl ? ` (Claude: ${esc(cl)})` : ""} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
       e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("");

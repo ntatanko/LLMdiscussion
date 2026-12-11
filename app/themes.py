@@ -215,7 +215,7 @@ def load_rounds(slug: str) -> list[dict]:
     return [json.loads((d / "rounds" / f"round-{n:02d}.json").read_text()) for n in list_round_numbers(d)]
 
 
-BACKUPS_KEPT = 30
+BACKUPS_KEPT = 10  # per round
 
 
 def backup_round(slug: str, n: int, why: str) -> Path | None:
@@ -228,7 +228,8 @@ def backup_round(slug: str, n: int, why: str) -> Path | None:
     bak.mkdir(exist_ok=True)
     dst = bak / f"round-{n:02d}.{time.strftime('%Y%m%d-%H%M%S')}.{uuid.uuid4().hex[:4]}.{why}.json"
     dst.write_bytes(src.read_bytes())
-    for old in sorted(bak.glob("round-*.json"), key=lambda f: f.stat().st_mtime)[:-BACKUPS_KEPT]:
+    # per round, so a round you edit often can't push out the only backup of another
+    for old in sorted(bak.glob(f"round-{n:02d}.*.json"), key=lambda f: f.stat().st_mtime)[:-BACKUPS_KEPT]:
         old.unlink()
     return dst
 
@@ -298,6 +299,7 @@ def list_files(slug: str) -> list[dict]:
 
 _TEXT_CACHE: dict[tuple, str] = {}
 _TEXT_CACHE_MAX = 128
+_TEXT_CACHE_LOCK = threading.Lock()
 
 
 def read_text_for_prompt(path: Path, limit: int = 400_000) -> str:
@@ -308,11 +310,15 @@ def read_text_for_prompt(path: Path, limit: int = 400_000) -> str:
     except OSError:
         return _read_text(path, limit)
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns, limit)
-    if key not in _TEXT_CACHE:
+    with _TEXT_CACHE_LOCK:
+        if key in _TEXT_CACHE:
+            return _TEXT_CACHE[key]
+    text = _read_text(path, limit)  # slow for PDFs: outside the lock
+    with _TEXT_CACHE_LOCK:
         if len(_TEXT_CACHE) >= _TEXT_CACHE_MAX:
             _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))
-        _TEXT_CACHE[key] = _read_text(path, limit)
-    return _TEXT_CACHE[key]
+        _TEXT_CACHE[key] = text
+    return text
 
 
 def _read_text(path: Path, limit: int) -> str:

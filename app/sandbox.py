@@ -182,6 +182,16 @@ def prepare_stage(src: Path, access: str, turn_id: str) -> tuple[Path, dict[str,
             p = os.path.join(root, f)
             os.chown(p, 0, 0)
             os.chmod(p, 0o644)
+    if (src / "rounds" / "digest.md").is_file():
+        # after a digest the prompt carries only a summary of the early rounds: give the model the
+        # rounds' Markdown files (read-only) so it can check the original wording
+        (stage / "rounds").mkdir()
+        for f in sorted((src / "rounds").glob("round-*.md")):
+            shutil.copyfile(f, stage / "rounds" / f.name)
+            os.chown(stage / "rounds" / f.name, 0, 0)
+            os.chmod(stage / "rounds" / f.name, 0o644)
+        os.chown(stage / "rounds", 0, 0)
+        os.chmod(stage / "rounds", 0o755)
     work = stage / "work"
     work.mkdir(exist_ok=True)
     baseline = _work_hashes(work)
@@ -196,6 +206,13 @@ def prepare_stage(src: Path, access: str, turn_id: str) -> tuple[Path, dict[str,
                 os.chown(os.path.join(root, f), 0, gid)
                 os.chmod(os.path.join(root, f), 0o664)
     return stage, baseline
+
+
+def clear_stages() -> None:
+    """Startup: remove turn folders a crash or restart left behind (no turn can be running)."""
+    if SANDBOX and STAGE_ROOT.is_dir():
+        for p in STAGE_ROOT.iterdir():
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def empty_stage(turn_id: str) -> tuple[Path, dict[str, str]]:
@@ -213,6 +230,9 @@ def _who(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower() or "model"
 
 
+MERGE_MAX_BYTES = 50 * 1024 * 1024  # larger drafts are not copied back from a turn
+
+
 def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> dict:
     """Three-way merge of one turn's work/ into the chat's work/, against the state at turn start.
 
@@ -221,11 +241,14 @@ def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> di
     - A file this turn deleted is deleted only if nobody else changed it meanwhile.
     So parallel turns can't silently overwrite each other's drafts.
     """
-    report: dict = {"written": [], "deleted": [], "conflicts": []}
+    report: dict = {"written": [], "deleted": [], "conflicts": [], "too_big": []}
     now = _work_hashes(work)
     for rel, h in sorted(now.items()):
         if baseline.get(rel) == h:
             continue  # untouched by this turn
+        if (work / rel).stat().st_size > MERGE_MAX_BYTES:
+            report["too_big"].append(f"work/{rel}")  # a runaway draft must not fill the disk
+            continue
         target = real / rel
         cur = _hash(target) if target.is_file() else None
         if cur == h:

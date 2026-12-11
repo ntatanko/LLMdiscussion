@@ -13,7 +13,8 @@ from .backends.base import MAX_ARG_PROMPT, Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
                       effective_access, pasted_files, prompt_sections, role_label, savers, system_prompt, transcript)
-from .helpers import BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review, scout_needed
+from .helpers import (BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review,
+                      scout_access, scout_needed)
 from .roles import SYNTH_TEMPLATES
 from .sandbox import SANDBOX, empty_stage, finish_stage, prepare_stage
 
@@ -153,6 +154,8 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
     """One CLI run; fills turn text/error/usage and streams events to the UI."""
     streamed: list[str] = []
     turn["text"], turn["error"], turn["usage"] = "", None, {}
+    if backend == "agy" and len(req.prompt.encode()) > MAX_ARG_PROMPT:
+        turn["prompt_via_file"] = True  # read from a file in parts: several times the tokens (shown on the card)
     try:
         async for ev in BACKENDS[backend].stream(req, h.procs):
             if ev.kind == "text":
@@ -173,6 +176,20 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
     except Exception as e:  # noqa: BLE001
         turn["error"] = f"{type(e).__name__}: {e}"
         turn["text"] = "".join(streamed).strip()
+    # never keep a secret in a transcript, even if a model or CLI echoed it
+    for k in ("text", "error"):
+        if turn.get(k):
+            turn[k] = scrub_secrets(turn[k])
+
+
+def scrub_secrets(text: str) -> str:
+    import os
+
+    for var in ("CLAUDE_CODE_OAUTH_TOKEN",):
+        val = os.environ.get(var)
+        if val and len(val) >= 16 and val in text:
+            text = text.replace(val, f"[{var} removed]")
+    return text
 
 
 def _save_prompt(chat_dir, round_n: int, p: dict, tid: str, prompt: str, access: str) -> dict:
@@ -258,6 +275,8 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
             if merged["conflicts"]:
                 # another turn in this step changed the same file: this turn's version was kept beside it
                 turn["file_conflicts"] = merged["conflicts"]
+            if merged.get("too_big"):
+                turn["files_too_big"] = merged["too_big"]
     if h.cancelled and not turn["error"] and not turn["text"]:
         turn["error"] = "Cancelled"
     turn["usage"].setdefault("duration_s", round(time.time() - started, 1))
@@ -292,7 +311,7 @@ def plan_order(plan: list[list[str]]) -> str:
     return "sequential" if all(len(s) == 1 for s in plan) else "mixed"
 
 
-async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
+async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all") -> None:
     h = hub(slug)
     theme = T.load_theme(slug)
     if await asyncio.to_thread(scout_needed, theme, T.theme_dir(slug)):
@@ -315,13 +334,15 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
                "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
         if next_note and note_source != "moderator":
             rnd["note_source"] = note_source
+        if files == "none":
+            rnd["files"] = "none"
         next_note, note_source = "", "moderator"
         T.save_round(slug, rnd)
         h.publish({"type": "round_start", "round": rnd})
         await asyncio.to_thread(snapshot, slug, f"Before round {n}")
         d = T.theme_dir(slug)
         # read-only chats with all files pasted run without tools (reads file text: off the event loop)
-        access = await asyncio.to_thread(effective_access, theme, d)
+        access = "paste" if files == "none" else await asyncio.to_thread(effective_access, theme, d)
         digest = _digest(slug, theme)
         by_id = {p["id"]: p for p in theme["participants"]}
 
@@ -333,7 +354,7 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
             visible = [t for t in rnd["turns"] if not t.get("dropped")]
             prompts = await asyncio.to_thread(lambda: [
                 build_turn_prompt(theme, d, p, rounds, n, rnd["note"], visible, digest,
-                                  peers=[m["name"] for m in members if m["id"] != p["id"]])
+                                  peers=[m["name"] for m in members if m["id"] != p["id"]], files=files)
                 for p in members
             ])
             if access == "full" and not SANDBOX and len(members) > 1:
@@ -386,15 +407,17 @@ def _helper_participant(spec: dict, name: str) -> dict:
 
 
 async def _run_scout(slug: str) -> None:
-    """Scout reads the context with tools and writes context/brief.md (pinned for all participants)."""
+    """Scout reads the context (pasted when it fits, else with tools) and writes context/brief.md
+    (pinned for all participants)."""
     h = hub(slug)
     theme = T.load_theme(slug)
     spec = helpers(theme)["scout"]
     h.activity = "Scout is reading the context"
-    t = await run_turn(slug, theme, _helper_participant(spec, "Scout"), 0,
-                       build_scout_prompt(theme, int(spec.get("max_words", 1500))), "readonly",
-                       allow_fallback=False)
-    await asyncio.to_thread(enforce_access, slug, "readonly", "scout")
+    d = T.theme_dir(slug)
+    access = await asyncio.to_thread(scout_access, theme, d)
+    prompt = await asyncio.to_thread(build_scout_prompt, theme, int(spec.get("max_words", 1500)), access)
+    t = await run_turn(slug, theme, _helper_participant(spec, "Scout"), 0, prompt, access, allow_fallback=False)
+    await asyncio.to_thread(enforce_access, slug, access, "scout")
     _require_ok(h, t, "Scout brief")
     d = T.theme_dir(slug)
     (d / BRIEF).write_text(t["text"].strip() + "\n")
@@ -467,9 +490,10 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     # like the other helpers: never spend Antigravity quota on a Claude limit
     t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access, allow_fallback=False)
     await asyncio.to_thread(enforce_access, slug, access, "advisor")
+    if t["text"]:  # keep what was paid for, even if the call then failed
+        (d / A.RAW_ANSWER).parent.mkdir(exist_ok=True)
+        (d / A.RAW_ANSWER).write_text(t["text"])
     _require_ok(h, t, "Setup suggestion")
-    (d / A.RAW_ANSWER).parent.mkdir(exist_ok=True)
-    (d / A.RAW_ANSWER).write_text(t["text"])
     try:
         raw = A.parse_json(t["text"])
         sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)])
@@ -519,13 +543,13 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         h.publish({"type": "status", "status": end})
 
 
-def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
+def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all") -> None:
     h = hub(slug)
     if h.busy:
         raise Busy()
     h.cancelled = False
     h.task = asyncio.create_task(
-        _job(slug, lambda: _run_batch(slug, n_rounds, plan, note), "awaiting_decision"))
+        _job(slug, lambda: _run_batch(slug, n_rounds, plan, note, files), "awaiting_decision"))
 
 
 def _pick(theme: dict, spec: dict) -> dict:
@@ -658,7 +682,7 @@ def _tool_read_tokens(theme: dict, d, pasted: list[str]) -> int:
     return tok
 
 
-def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") -> dict:
+def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", files: str = "all") -> dict:
     """Rough input tokens and model calls for the next run, plus Antigravity quota warnings.
 
     The first round's prompts are built for real; later answers are assumed to be as
@@ -670,9 +694,9 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     rounds = T.load_rounds(slug)
     steps = normalize_plan(theme, plan)
     by_id = {p["id"]: p for p in theme["participants"]}
-    access = effective_access(theme, d)
+    access = "paste" if files == "none" else effective_access(theme, d)
     hs = helpers(theme)
-    need_scout = scout_needed(theme, d)
+    need_scout = files != "none" and scout_needed(theme, d)
     if need_scout and access == "readonly" and hs["scout"].get("brief_only"):
         access = "paste"  # the Scout writes its brief first; participants then use only that
     pasted = pasted_files(theme, d)[0]
@@ -702,7 +726,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
                 p = by_id[pid]
                 if pid not in per:  # build the real prompt once (round 1 of this run, no answers yet this round)
                     peers = [by_id[q]["name"] for q in step if q != pid]
-                    text = build_turn_prompt(theme, d, p, rounds, n, note, [], digest, peers=peers)
+                    text = build_turn_prompt(theme, d, p, rounds, n, note, [], digest, peers=peers, files=files)
                     per[pid] = {"name": p["name"], "backend": p["backend"], "model": p["model"],
                                 "base": approx_tokens(text), "bytes": len(text.encode()), "tokens": 0}
                 over = OVERHEAD["agy"] if p["backend"] == "agy" else OVERHEAD["claude_lean" if lean else "claude_full"]
@@ -729,9 +753,12 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     if need_scout:
         calls += 1
         sc = hs["scout"]
-        s_tok = round(file_tok * SCOUT_READ) + (OVERHEAD["agy"] if sc["backend"] == "agy"
-                                                else OVERHEAD["claude_lean" if lean else "claude_full"])
-        reads += round(file_tok * SCOUT_READ)
+        pasted_scout = scout_access(theme, d) == "paste"
+        s_read = file_tok if pasted_scout else round(file_tok * SCOUT_READ)  # pasted once vs tool reads
+        s_tok = s_read + (OVERHEAD["agy"] if sc["backend"] == "agy"
+                          else OVERHEAD["claude_lean" if lean else "claude_full"])
+        if not pasted_scout:
+            reads += s_read
         per["_scout"] = {"name": "Scout", "backend": sc["backend"], "model": sc["model"], "tokens": s_tok}
         by_backend[sc["backend"]] = by_backend.get(sc["backend"], 0) + s_tok
         extra.append("Scout brief")
@@ -749,6 +776,13 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     if auto_digest_upto(theme, rounds, digest):
         calls += 1
         extra.append("digest")
+        try:
+            dp = _pick(theme, savers(theme)["digest_model"])
+        except (KeyError, StopIteration):
+            dp = None
+        if dp and dp["backend"] == "claude":
+            ck = f"{dp['model']}|{dp['effort']}"
+            claude_calls[ck] = claude_calls.get(ck, 0) + 1
     # quota of every Antigravity model this run may use (agy participants, and Claude fallback)
     from .backends.agy_cli import agy_usage_cached, family_used_pct
 

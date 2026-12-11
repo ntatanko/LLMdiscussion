@@ -23,7 +23,7 @@ from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
-from .sandbox import PAID_API_VARS, SANDBOX, ensure_homes
+from .sandbox import PAID_API_VARS, SANDBOX, clear_stages, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 from . import advisor as ADV
@@ -34,6 +34,7 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_homes()
+    clear_stages()  # turn folders left by a crash or restart
     print(f"Open {login_url()} once in this browser to sign in "
           f"(the token is also in chats/{SECRET_FILE}).", flush=True)
     paid = [v for v in PAID_API_VARS if os.environ.get(v)]
@@ -209,6 +210,7 @@ class ThemeUpdate(BaseModel):
     participants: list[Participant] | None = Field(default=None, min_length=2, max_length=6)
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
     instructions: str | None = Field(default=None, max_length=50_000)
+    round_plan: list[list[str]] | None = None  # default plan for the bottom bar (a preset can set it)
     claude_fallback: bool | None = None
     fallback_max_used: int | None = Field(default=None, ge=0, le=100)
     token_savers: TokenSavers | None = None
@@ -354,6 +356,7 @@ class RunBody(BaseModel):
     order: Literal["sequential", "parallel"] = "sequential"  # used only when plan is empty
     plan: list[list[str]] = Field(default_factory=list)  # steps in order; ids in a step run in parallel
     note: str = ""
+    files: Literal["all", "none"] = "all"  # "none": leave the context files out (transcript only)
 
 
 @app.post("/api/themes/{slug}/run")
@@ -366,7 +369,7 @@ async def run(slug: str, body: RunBody):
         raise HTTPException(400, "the round plan has no participants")
     T.update_theme(slug, lambda th: th.update(round_plan=plan))  # remembered as the default for the next run
     try:
-        runner.start_rounds(slug, body.rounds, plan, body.note.strip())
+        runner.start_rounds(slug, body.rounds, plan, body.note.strip(), body.files)
     except runner.Busy:
         raise HTTPException(409, "already running")
     return {"ok": True}
@@ -376,7 +379,7 @@ async def run(slug: str, body: RunBody):
 async def estimate(slug: str, body: RunBody):
     """Rough tokens and calls for running this plan, plus Antigravity quota warnings."""
     theme = _theme_or_404(slug)
-    return await asyncio.to_thread(runner.estimate, theme, body.rounds, body.plan, body.note.strip())
+    return await asyncio.to_thread(runner.estimate, theme, body.rounds, body.plan, body.note.strip(), body.files)
 
 
 class SynthBody(BaseModel):
@@ -390,13 +393,20 @@ class SynthBody(BaseModel):
 
 @app.post("/api/themes/{slug}/synthesize")
 async def synthesize(slug: str, body: SynthBody):
-    _theme_or_404(slug)
+    theme = _theme_or_404(slug)
+    if body.participant_id:
+        if not any(p["id"] == body.participant_id for p in theme["participants"]):
+            raise HTTPException(400, "unknown participant")
+    elif not body.backend or not body.model:
+        raise HTTPException(400, "pick a participant, or a backend and a model")
+    elif body.backend == "claude" and body.model not in {m["id"] for m in CLAUDE_MODELS}:
+        raise HTTPException(400, f"unknown claude model {body.model!r}")
+    elif body.backend == "agy" and body.model not in {m["id"] for m in list_agy_families()}:
+        raise HTTPException(400, f"unknown agy model {body.model!r}")
     try:
         runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip())
     except runner.Busy:
         raise HTTPException(409, "already running")
-    except StopIteration:
-        raise HTTPException(400, "unknown participant")
     return {"ok": True}
 
 
@@ -619,12 +629,16 @@ def _hostname(netloc: str) -> str:
     return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
 
 
-def request_refusal(method: str, headers) -> str | None:
+def request_refusal(method: str, headers, path: str = "/api/") -> str | None:
     """Why this request must be refused, or None. headers: a case-insensitive mapping."""
     host = headers.get("host", "")
     if _hostname(host) not in ALLOWED_HOSTS:
         return f"Host {host!r} not allowed (set LLMD_ALLOWED_HOSTS to add one)"
     if method.upper() in SAFE_METHODS:
+        # reads too: a page on another local port counts as "same-site" and would get the
+        # SameSite=Strict cookie, so API reads from anywhere but this app are refused
+        if path.startswith("/api/") and headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+            return "Cross-site request refused"
         return None
     origin = headers.get("origin")
     if origin is not None:
@@ -674,7 +688,7 @@ def _authorized(request: Request) -> bool:
 async def local_only(request: Request, call_next):
     import hmac
 
-    why = request_refusal(request.method, request.headers)
+    why = request_refusal(request.method, request.headers, request.url.path)
     if why:
         return JSONResponse({"detail": why}, status_code=403)
     token = request.query_params.get("token")

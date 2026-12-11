@@ -128,6 +128,9 @@ PRESETS: dict[str, dict] = {
     "proposal_checked": {"label": "Proposer / Critic / Fact-checker", "roles": ["proposer", "critic", "fact_checker"]},
     "author_reviewer_judge": {"label": "Author / Reviewer / Judge", "roles": ["author", "reviewer", "judge"]},
     "design_review": {"label": "Author / Red team / Security / Cost", "roles": ["author", "red_team", "security", "cost_perf"]},
+    # the setup used for the app's own code reviews: two independent passes, then a check of both
+    "code_review": {"label": "Code review: Reviewer ‖ Red team → Fact-checker",
+                    "roles": ["reviewer", "red_team", "fact_checker"], "plan": [[0, 1], [2]]},
 }
 
 SYNTH_TEMPLATES: dict[str, dict] = {

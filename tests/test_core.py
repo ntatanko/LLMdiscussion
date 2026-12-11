@@ -443,7 +443,7 @@ def test_merge_work_keeps_parallel_drafts(tmp_path):
     (a / "plan.md").write_text("A's plan"); (a / "old.md").unlink()
     (b / "plan.md").write_text("B's plan"); (b / "keep.md").unlink(); (b / "new.md").write_text("B new")
     ra = merge_work(a, real, base, "Claude")
-    assert ra == {"written": ["work/plan.md"], "deleted": ["work/old.md"], "conflicts": []}
+    assert ra == {"written": ["work/plan.md"], "deleted": ["work/old.md"], "conflicts": [], "too_big": []}
     (real / "keep.md").write_text("edited meanwhile")  # someone else changed it: B's delete must not apply
     rb = merge_work(b, real, base, "Gemini 2")
     assert (real / "plan.md").read_text() == "A's plan" and (real / "plan.gemini-2.md").read_text() == "B's plan"
@@ -511,7 +511,7 @@ def test_parallel_step_survives_one_failure(monkeypatch):
     # both prompts were saved, with their sections
     for x in rnd["turns"]:
         f = T.theme_dir(t["slug"]) / x["prompt"]["file"]
-        assert f.exists() and "Your role" in x["prompt"]["sections"] and x["prompt"]["approx_tokens"] > 0
+        assert f.exists() and "You" in x["prompt"]["sections"] and x["prompt"]["approx_tokens"] > 0
 
 
 def test_paste_turn_gets_an_empty_folder(monkeypatch, tmp_path):
@@ -996,3 +996,84 @@ def test_pasted_files_cant_close_their_frame():
     m = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, [])
     w = A.normalize({"helpers": {"scout": {"enabled": True, "model": "claude-opus-5-5", "effort": "high"}}}, m, [])["warnings"]
     assert any("Scout helper uses claude-opus-5-5" in x for x in w)
+
+
+def test_prompt_puts_shared_parts_first_and_can_leave_files_out(monkeypatch):
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
+    t = T.create_theme("order", "Pick a DB")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "spec.md").write_text("SPEC TEXT")
+    a, b = t["participants"]
+    pa = build_turn_prompt(t, d, a, [], 1, "", [], None)
+    pb = build_turn_prompt(t, d, b, [], 1, "", [], None)
+    # everything up to "## You" is the same for both participants: a shared, cacheable prefix
+    assert pa.split("## You\n")[0] == pb.split("## You\n")[0] and "SPEC TEXT" in pa.split("## You\n")[0]
+    assert pa.index("## Discussion so far") < pa.index(f"You are **{a['name']}**")
+    none = build_turn_prompt(t, d, a, [], 1, "", [], None, files="none")
+    assert "SPEC TEXT" not in none and "left the files out" in none
+    e_all = runner.estimate(t, 1, [[a["id"]], [b["id"]]])
+    e_none = runner.estimate(t, 1, [[a["id"]], [b["id"]]], files="none")
+    assert e_none["input_tokens"] <= e_all["input_tokens"]
+
+
+def test_scout_pastes_files_that_fit(monkeypatch):
+    from app.helpers import SCOUT_PASTE_KB, build_scout_prompt, scout_access
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
+    t = T.create_theme("scout-paste")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "mid.txt").write_text("fact " * 20_000)  # 100 KB: over auto-paste, under the Scout's paste limit
+    t["access"] = "readonly"
+    t["helpers"] = {"scout": {"enabled": True}}
+    assert scout_access(t, d) == "paste"
+    pr = build_scout_prompt(t, 500, "paste")
+    assert '<file path="context/mid.txt">' in pr and "don't need tools" in pr
+    e = runner.estimate(t, 1, [[p["id"]] for p in t["participants"]])
+    sc = next(p for p in e["per_participant"] if p["name"] == "Scout")
+    assert sc["tokens"] < 2 * 25_000 + 20_000  # ~1x the files, not 18x
+    (d / "context" / "more.txt").write_text("fact " * (SCOUT_PASTE_KB * 205))
+    assert scout_access(t, d) == "readonly"
+
+
+def test_p4_cleanups(monkeypatch, tmp_path):
+    from app.main import app, request_refusal
+    # reads from another site or local port are refused (they would carry the Strict cookie)
+    ok = {"host": "localhost:8765"}
+    assert request_refusal("GET", ok | {"sec-fetch-site": "same-site"}, "/api/themes")
+    assert request_refusal("GET", ok | {"sec-fetch-site": "same-site"}, "/") is None
+    assert request_refusal("GET", ok | {"sec-fetch-site": "same-origin"}, "/api/themes") is None
+    # synthesis checks its spec before starting
+    t = T.create_theme("p4")
+    with signed_in(app) as cl:
+        base = f"/api/themes/{t['slug']}/synthesize"
+        assert cl.post(base, json={"participant_id": "nope"}).status_code == 400
+        assert cl.post(base, json={"backend": "claude", "model": "gpt-9"}).status_code == 400
+        assert cl.post(base, json={}).status_code == 400
+    # a secret echoed by a model never reaches the transcript
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-" + "x" * 30)
+    assert "sk-ant" not in runner.scrub_secrets("token is sk-ant-oat01-" + "x" * 30)
+    # backups are capped per round, so one busy round can't push out another's
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+    T.save_round(t["slug"], {"n": 2, "order": "sequential", "turns": [turn("A", "2")]})
+    T.backup_round(t["slug"], 1, "edit")
+    for _ in range(T.BACKUPS_KEPT + 3):
+        T.backup_round(t["slug"], 2, "edit")
+    bak = T.theme_dir(t["slug"]) / "rounds" / ".bak"
+    assert len(list(bak.glob("round-01.*"))) == 1 and len(list(bak.glob("round-02.*"))) == T.BACKUPS_KEPT
+    # after a digest, a turn's folder holds the rounds' Markdown (read-only) but still no JSON
+    import app.sandbox as SB
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    d = T.theme_dir(t["slug"])
+    (d / "rounds" / "digest.md").write_text("digest")
+    stage, _ = SB.prepare_stage(d, "readonly", "t-digest")
+    assert sorted(f.name for f in (stage / "rounds").iterdir()) == ["round-01.md", "round-02.md"]
+    # leftover turn folders are removed at startup
+    monkeypatch.setattr(SB, "SANDBOX", True)
+    SB.clear_stages()
+    assert not any((tmp_path / "turns").iterdir())
+
+
+def test_code_review_preset_sets_the_plan():
+    from app.roles import PRESETS
+    pr = PRESETS["code_review"]
+    assert pr["roles"] == ["reviewer", "red_team", "fact_checker"] and pr["plan"] == [[0, 1], [2]]
