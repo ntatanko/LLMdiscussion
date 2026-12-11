@@ -141,9 +141,11 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .waiting { color: var(--muted); padding: 10px 16px; font-style: italic; }
 
 /* decision bar */
-#decision { overflow-y: hidden; scrollbar-gutter: stable; border-top: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); background: var(--dock); padding: 16px 32px 18px; box-shadow: var(--dock-shadow); position: relative; z-index: 1; }
+/* the bottom bar is a card like the answers above it: rounded, bordered, accent edge on top */
+#decision { overflow-y: hidden; scrollbar-gutter: stable; background: var(--bg); padding: 8px 32px 14px; position: relative; z-index: 1; }
+.dec, .dec-min { background: var(--dock); border: 1px solid var(--border); border-top: 3px solid color-mix(in srgb, var(--accent) 70%, transparent); border-radius: var(--radius); box-shadow: var(--dock-shadow); }
 #decision:empty { display: none; }
-.dec { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 0; max-width: 1320px; margin: 0 auto; position: relative; }
+.dec { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 0; max-width: 1320px; margin: 0 auto; position: relative; padding: 16px 20px 18px; box-sizing: border-box; }
 .dec > div:first-child { padding-right: 28px; }
 .dec > div + div { border-left: 1px solid var(--border); padding-left: 28px; }
 .dec h4 { margin: 0 0 12px; font-size: 15px; font-weight: 650; color: var(--text); }
@@ -169,7 +171,7 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
   #sidebar { border-right: 0; border-bottom: 1px solid var(--border); max-height: 34vh; }
   .setup-grid, .dec { grid-template-columns: 1fr; }
   .tab-body { padding: 12px 16px; }
-  #decision { padding: 12px 16px; }
+  #decision { padding: 6px 16px 10px; }
   .dec > div:first-child { padding-right: 0; }
   .dec > div + div { border-left: 0; padding-left: 0; border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
 }
@@ -250,10 +252,10 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 
 /* minimize / expand the decision bar */
 .dec-toggle { font-size: 12.5px; }
-.dec-toggle.corner { position: absolute; top: 0; right: 0; }
-#decision.min { padding-top: 8px; padding-bottom: 8px; }
+.dec-toggle.corner { position: absolute; top: 10px; right: 14px; }
+#decision.min { padding-top: 6px; padding-bottom: 10px; }
 .dec-min .dec-toggle { white-space: nowrap; }
-.dec-min { display: flex; align-items: center; gap: 12px; max-width: 1320px; margin: 0 auto; min-width: 0; }
+.dec-min { display: flex; align-items: center; gap: 12px; max-width: 1320px; margin: 0 auto; min-width: 0; padding: 8px 14px; box-sizing: border-box; }
 .dec-min .plan-preview { margin-top: 0; flex-wrap: nowrap; overflow: hidden; }
 .dec-min .estimate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .dec-min .estimate .warnline { display: inline; margin-left: 8px; }
