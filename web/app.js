@@ -93,6 +93,19 @@ function opts(list, sel) {
   }).join("");
 }
 
+// ---------- theme ----------
+// "system" follows macOS; "light"/"dark" set data-theme on <html> (see the top of style.css).
+function setTheme(t) {
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem("ld.theme", t); } catch {}
+  document.querySelectorAll("[data-theme-set]").forEach((b) => {
+    const on = b.dataset.themeSet === t; b.classList.toggle("on", on); b.setAttribute("aria-checked", on);
+  });
+}
+document.querySelectorAll("[data-theme-set]").forEach((b) => b.onclick = () => setTheme(b.dataset.themeSet));
+setTheme((() => { try { return localStorage.getItem("ld.theme") || "system"; } catch { return "system"; } })());
+
 // ---------- boot ----------
 async function boot() {
   // the server may still be starting (e.g. right after `docker compose up`): retry quietly

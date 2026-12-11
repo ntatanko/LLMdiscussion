@@ -171,6 +171,7 @@ Measured on this app's own reviews: review 2 (read-only, Scout reading all files
 
 ## Notes
 
+- **Theme:** the switch at the bottom of the sidebar picks System (follows macOS appearance), Light or Dark; the choice is remembered per browser.
 - Claude in read-only mode gets only `Read, Grep, Glob`. agy runs in `--mode plan` in read-only and paste chats: it reads files and answers but doesn't run shell commands (tested; without a mode, headless agy does run them). Plan mode is agy's own rule, not an OS limit, and it may still fetch web pages. **Outside Docker, read-only for agy is not enforced by the OS**: it relies on plan mode, the prompt and a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
 - Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
 - Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.

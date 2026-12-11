@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LLM Discussion</title>
-  <link rel="stylesheet" href="style.css?v=17">
+  <script>/* apply the saved theme before the page paints (no flash) */try{const t=localStorage.getItem("ld.theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="style.css?v=18">
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
 </head>
@@ -14,6 +15,11 @@
     <div class="row side-new"><button id="new-theme" class="primary grow">+ New chat</button><button id="new-project" title="A project groups chats that share files and instructions">+ Project</button></div>
     <nav id="theme-list"></nav>
     <section id="quota" class="quota" aria-label="Antigravity quota"></section>
+    <div class="theme-switch" role="radiogroup" aria-label="Theme">
+      <button data-theme-set="system" role="radio" title="Follow the system appearance">◐ System</button>
+      <button data-theme-set="light" role="radio" title="Always light">☀ Light</button>
+      <button data-theme-set="dark" role="radio" title="Always dark">☾ Dark</button>
+    </div>
     <div class="side-foot" id="themes-dir"></div>
   </aside>
   <main id="main">
@@ -92,6 +98,6 @@
     </form>
   </dialog>
 
-  <script src="app.js?v=17"></script>
+  <script src="app.js?v=18"></script>
 </body>
 </html>

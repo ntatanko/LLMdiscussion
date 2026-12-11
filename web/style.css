@@ -7,13 +7,21 @@
   --dock: color-mix(in srgb, var(--accent) 6%, var(--panel)); --dock-shadow: 0 -6px 18px rgba(0,0,0,.08);
   color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
+/* Theme: follows the system unless the sidebar switch sets data-theme="light" or "dark" on <html>. */
+:root[data-theme="dark"] {
     --bg: #161615; --panel: #1f1f1d; --panel-2: #272725; --text: #ecece8; --muted: #9a9a93;
     --border: #34342f; --accent: #8593ff; --accent-text: #10122a; --danger: #ff7a6b; --ok: #6fd39a;
     --warn: #f0b85a; --claude: #e88a66; --agy: #7aa6ff; --code: #2a2a27; color-scheme: dark;
     --side: #0f0f0e; --side-border: #2e2e2a;
     --dock: color-mix(in srgb, var(--accent) 9%, #232321); --dock-shadow: 0 -8px 24px rgba(0,0,0,.45);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+      --bg: #161615; --panel: #1f1f1d; --panel-2: #272725; --text: #ecece8; --muted: #9a9a93;
+      --border: #34342f; --accent: #8593ff; --accent-text: #10122a; --danger: #ff7a6b; --ok: #6fd39a;
+      --warn: #f0b85a; --claude: #e88a66; --agy: #7aa6ff; --code: #2a2a27; color-scheme: dark;
+      --side: #0f0f0e; --side-border: #2e2e2a;
+      --dock: color-mix(in srgb, var(--accent) 9%, #232321); --dock-shadow: 0 -8px 24px rgba(0,0,0,.45);
   }
 }
 * { box-sizing: border-box; }
@@ -314,3 +322,8 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 #padd-chat { width: auto; max-width: 320px; }
 #theme-list .proj-head a { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .proj-head .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* theme switch (sidebar) */
+.theme-switch { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--side-border); border-radius: 8px; background: var(--panel-2); }
+.theme-switch button { flex: 1; border: 0; background: none; padding: 4px 6px; border-radius: 6px; font-size: 12px; color: var(--muted); cursor: pointer; width: auto; }
+.theme-switch button.on { background: var(--panel); color: var(--text); box-shadow: var(--shadow); }
