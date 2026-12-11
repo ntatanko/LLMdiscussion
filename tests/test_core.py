@@ -336,3 +336,22 @@ def test_reviewer_feeds_questions_and_stops_early(monkeypatch):
     assert rounds[1]["stopped_early"] == 3 and rounds[1]["review"]["converged"] is True
     assert any("Q1?" in p for p in be.calls if not p.startswith("# Round review"))  # participants saw it
     runner.hub(t["slug"]).claude_limited.clear()
+
+
+def test_user_presets_api(monkeypatch):
+    monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
+    from app.main import app
+    seat = {"name": "Claude", "backend": "claude", "model": "claude-sonnet-5-5", "effort": "high",
+            "role": "critic", "role_prompt": "Be harsh."}
+    with TestClient(app) as cl:
+        assert cl.get("/api/presets").json() == {}
+        assert cl.post("/api/presets", json={"label": "Mine", "participants": [seat]}).status_code == 422  # < 2 seats
+        r = cl.post("/api/presets", json={"label": "My review", "participants": [seat, {**seat, "name": "G", "backend": "agy"}]}).json()
+        assert r["id"] == "u-my-review" and len(r["participants"]) == 2 and "id" not in r["participants"][0]
+        # same name (any case) overwrites instead of adding
+        cl.post("/api/presets", json={"label": "my REVIEW", "participants": [seat, seat, seat]})
+        ps = cl.get("/api/catalog").json()["user_presets"]
+        assert list(ps) == ["u-my-review"] and len(ps["u-my-review"]["participants"]) == 3
+        assert cl.delete("/api/presets/u-my-review").json() == {"ok": True}
+        assert cl.delete("/api/presets/u-my-review").status_code == 404
+        assert cl.get("/api/themes").json() == []  # the presets file is not a chat

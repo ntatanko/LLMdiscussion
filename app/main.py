@@ -22,6 +22,7 @@ from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
+from . import user_presets as UP
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -78,9 +79,41 @@ async def catalog(refresh: bool = False):
         "helper_defaults": DEFAULT_HELPERS,
         "roles": ROLES,
         "presets": PRESETS,
+        "user_presets": UP.list_presets(),
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
         "themes_dir": T.display_path(T.THEMES_DIR),
     }
+
+
+class PresetSeat(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    backend: Literal["claude", "agy"]
+    model: str
+    effort: str
+    role: str
+    role_prompt: str = ""
+
+
+class NewPreset(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    participants: list[PresetSeat] = Field(min_length=2, max_length=6)
+
+
+@app.get("/api/presets")
+def get_presets():
+    return UP.list_presets()
+
+
+@app.post("/api/presets")
+def add_preset(body: NewPreset):
+    """Save the given lineup as a preset; a preset with the same name is overwritten."""
+    return UP.save_preset(body.label, [p.model_dump() for p in body.participants])
+
+
+@app.delete("/api/presets/{pid}")
+def remove_preset(pid: str):
+    UP.delete_preset(pid)
+    return {"ok": True}
 
 
 _quota: dict = {"at": 0.0, "data": None}

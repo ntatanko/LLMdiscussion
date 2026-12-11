@@ -91,6 +91,8 @@ Each answer shows the tokens it read (how many came from cache) and wrote, and e
 
 A preset sets the number of participants: one per role. Applying it keeps your first participants and their models, adds new ones (alternating Claude and Gemini) or removes extra ones, and puts new participants into the round plan.
 
+**Save as preset** (next to the preset dropdown) saves the current participants, with their names, roles, role prompts, CLI, model and effort, under a name you choose. Saved presets appear under "My presets" in the same dropdown for every chat and are stored in `chats/.presets.json`. Applying one recreates the whole lineup. Saving under an existing name asks to overwrite it, and "Delete preset" removes the saved preset that is currently shown (chats are not changed). The dropdown shows a preset's name while the participants still match it, and "Custom" otherwise.
+
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
 - *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
   - *Use only the brief* runs read-only chats without file tools, which is cheapest. In testing, Gemini's input fell from about 49k to 16k tokens per turn.

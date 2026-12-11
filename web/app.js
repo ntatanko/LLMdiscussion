@@ -45,10 +45,24 @@ function infoBox(be, model, effort) {
     ${e ? `<div class="mi-effort"><b>Effort ${esc(effort)}:</b> ${esc(e)}</div>` : ""}
   </div>`;
 }
-// the preset whose roles match the participants exactly (in order), so the bar keeps showing it
+// the preset that matches the participants, so the bar keeps showing it:
+// a saved preset matches the whole lineup (CLI, model, effort, role, prompt), a built-in one the roles
+const SEAT_KEYS = ["backend", "model", "effort", "role", "role_prompt"];
 function presetOf(ps) {
+  const seat = (p) => SEAT_KEYS.map((k) => p[k] || "").join("\u0001");
+  const lineup = ps.map(seat).join("\u0002");
+  const mine = Object.entries(S.catalog.user_presets || {}).find(([, v]) => v.participants.map(seat).join("\u0002") === lineup);
+  if (mine) return mine[0];
   const roles = ps.map((p) => p.role).join(",");
   return Object.entries(S.catalog.presets).find(([, v]) => v.roles.join(",") === roles)?.[0] || "";
+}
+
+function presetSelect(t, busy) {
+  const cur = presetOf(t.participants), mine = Object.entries(S.catalog.user_presets || {});
+  const builtIn = opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: `${v.label} (${v.roles.length} participants)` })), cur);
+  const saved = opts(mine.map(([k, v]) => ({ id: k, label: `${v.label} (${v.participants.length} participants)` })), cur);
+  return `<select id="preset" ${busy ? "disabled" : ""}><option value="">${cur ? "Apply…" : "Custom"}</option>
+    <optgroup label="Built-in">${builtIn}</optgroup>${mine.length ? `<optgroup label="My presets">${saved}</optgroup>` : ""}</select>`;
 }
 
 function opts(list, sel) {
@@ -251,10 +265,13 @@ function renderSetup() {
     ${saversCard(t)}
     ${helpersCard(t)}
     <div class="card span2">
-      <div class="row" style="margin-bottom:10px">
-        <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
-        <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400">Role preset
-          <select id="preset" ${busy ? "disabled" : ""}><option value="">${presetOf(t.participants) ? "Apply…" : "Custom"}</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: `${v.label} (${v.roles.length} participants)` })), presetOf(t.participants))}</select></label>
+      <div class="row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <h2 class="grow" style="margin:0;white-space:nowrap">Participants (${t.participants.length}/${MAXP})</h2>
+        <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400;white-space:nowrap">Role preset
+          ${presetSelect(t, busy)}</label>
+        ${S.catalog.user_presets?.[presetOf(t.participants)] ? `<button id="del-preset" class="danger" title="Delete this saved preset (chats are not affected)" ${busy ? "disabled" : ""}>Delete preset</button>` : ""}
+        <span id="save-preset-box" class="row" style="gap:6px;display:none"><input id="preset-name" placeholder="Preset name" maxlength="80" style="width:180px"><button id="save-preset-ok" class="primary">Save</button><button id="save-preset-cancel">Cancel</button></span>
+        <button id="save-preset" title="Save these participants (names, roles, prompts, CLI, model, effort) as a preset for all chats">Save as preset</button>
         <button id="add-p" ${t.participants.length >= MAXP || busy ? "disabled" : ""}>+ Add participant</button>
       </div>
       <div class="participants">${t.participants.map(pCard).join("")}</div>
@@ -335,7 +352,34 @@ function wireSetup() {
     ps.push(newParticipant(ps, "judge"));
     saveParticipants(ps);
   };
+  const box = $("#save-preset-box"), nameIn = $("#preset-name");
+  $("#save-preset").onclick = () => {
+    const cur = S.catalog.user_presets?.[presetOf(t.participants)];
+    nameIn.value = cur ? cur.label : ""; box.style.display = "flex"; $("#save-preset").style.display = "none"; nameIn.focus();
+  };
+  $("#save-preset-cancel").onclick = () => { box.style.display = "none"; $("#save-preset").style.display = ""; };
+  const doSave = async () => {
+    const label = nameIn.value.trim(); if (!label) { nameIn.focus(); return; }
+    const exists = Object.values(S.catalog.user_presets || {}).some((v) => v.label.toLowerCase() === label.toLowerCase());
+    if (exists && $("#save-preset-ok").textContent !== "Overwrite?") { $("#save-preset-ok").textContent = "Overwrite?"; return; }
+    await api("POST", "/api/presets", { label, participants: t.participants.map(({ id, ...seat }) => seat) });
+    S.catalog.user_presets = await api("GET", "/api/presets"); renderSetup();
+  };
+  $("#save-preset-ok").onclick = doSave;
+  nameIn.oninput = () => { $("#save-preset-ok").textContent = "Save"; };
+  nameIn.onkeydown = (e) => { if (e.key === "Enter") doSave(); if (e.key === "Escape") $("#save-preset-cancel").onclick(); };
+  if ($("#del-preset")) $("#del-preset").onclick = async (e) => {
+    if (e.target.textContent !== "Really delete?") { e.target.textContent = "Really delete?"; return; }
+    await api("DELETE", `/api/presets/${encodeURIComponent(presetOf(t.participants))}`);
+    S.catalog.user_presets = await api("GET", "/api/presets"); renderSetup();
+  };
   $("#preset").onchange = (e) => {
+    const mine = S.catalog.user_presets?.[e.target.value];
+    if (mine) {
+      // a saved lineup replaces every seat; the first seats keep their ids so the round plan stays
+      const ps = mine.participants.map((seat, i) => ({ ...seat, id: t.participants[i]?.id || Math.random().toString(16).slice(2, 10) }));
+      saveParticipants(ps); return;
+    }
     const pr = S.catalog.presets[e.target.value]; if (!pr) return;
     // one participant per role: keep the first ones (and their models), add or remove the rest
     const ps = structuredClone(t.participants).slice(0, pr.roles.length);
