@@ -69,8 +69,10 @@ class Backend:
                 pfile.write_text(req.prompt)
                 pfile.chmod(0o644)  # the CLI runs as its own user
                 cmd, stdin_bytes = self.build_cmd(req, (
-                    f"Your full instructions are in the file {pfile}. Read the whole file "
-                    "first (it is long; read it in parts if needed), then follow it exactly."))
+                    f"Your full instructions are in the file {pfile}. Read the whole file first, "
+                    "with as few tool calls as you can (all of it at once if your tool allows), then "
+                    "follow it exactly. Reading this one file is allowed even where the instructions "
+                    "say not to use tools."))
             proc = await asyncio.create_subprocess_exec(
                 *wrap_cmd(cmd, self.name),
                 cwd=str(req.cwd),

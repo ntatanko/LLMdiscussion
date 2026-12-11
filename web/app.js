@@ -538,8 +538,9 @@ function paintAdvisor() {
   const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor"); if (!l) return;
   el.innerHTML = `${l.tools.slice(-3).map((x) => `<div>⚙ ${esc(x)}</div>`).join("")}<div>${l.text ? `Writing the suggestion… ${l.text.length.toLocaleString()} characters` : "Thinking…"}</div>`;
 }
-// Parts that overwrite something you set yourself: unticked until you tick them.
-const ADV_OPT_IN = new Set(["instructions", "access", "pinned"]);
+// Every part starts unticked: you pick what to take (text in your files could steer the advisor).
+// These replace what you set yourself, so they say so.
+const ADV_REPLACES = new Set(["instructions", "participants", "helpers", "token_savers", "access", "pinned"]);
 // Round-plan names that won't match a participant after applying (participants ticked or not).
 function roundNameWarn(sug, t, withParticipants) {
   const names = new Set(((withParticipants ? sug.participants : t.participants) || []).map((p) => p.name.toLowerCase()));
@@ -564,9 +565,9 @@ function advisorCard(t) {
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
   const applied = new Set(sug.applied || []);
-  // parts that overwrite your own choices start unticked: tick them on purpose
+  // nothing starts ticked: tick what you want to take
   const box = (part, body, whyKey) => `<div class="adv-sec">
-      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${applied.has(part) || ADV_OPT_IN.has(part) ? "" : "checked"}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_OPT_IN.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
+      <label class="inline adv-part"><input type="checkbox" data-part="${part}"><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
       ${body}${whyKey ? why(whyKey) : ""}</div>`;
   const cur = (html) => `<p class="adv-cur"><span class="muted">Now:</span> ${html}</p>`;
   const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
@@ -582,7 +583,7 @@ function advisorCard(t) {
   if (ps.length) secs.push(box("participants", `<table class="adv-table"><tr><th>Name</th><th>Model · effort</th><th>Role</th><th>Why</th></tr>
       ${ps.map((p) => `<tr><td class="${p.backend}"><b>${esc(p.name)}</b></td><td>${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)}</td>
         <td>${esc(S.catalog.roles[p.role]?.label || p.role)}${p.role === "custom" || p.role_prompt !== S.catalog.roles[p.role]?.prompt ? " <span class=muted>(adapted)</span>" : ""}
-          <details><summary class="muted">role prompt</summary><div class="adv-role">${esc(p.role_prompt)}</div></details></td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
+          <div class="adv-role">${esc(p.role_prompt)}</div></td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
       ${cur(t.participants.map((p) => `${esc(p.name)} <span class="muted">(${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)})</span>`).join(", ") || "none")}
       <p class="muted">Replaces the current participants.</p>`, "panel"));
   if ((sug.rounds || []).length) secs.push(box("rounds", `<ol class="adv-list">${sug.rounds.map((r) => `<li>${r.steps.map((st) => st.map(pname).join(" ‖ ")).join(" → ")}${r.goal ? ` <span class="muted">— ${esc(r.goal)}</span>` : ""}</li>`).join("")}</ol>

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from . import themes as T
 from .backends.agy_cli import AgyBackend
-from .backends.base import Backend, TurnRequest, kill_proc
+from .backends.base import MAX_ARG_PROMPT, Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
                       effective_access, pasted_files, prompt_sections, role_label, savers, system_prompt, transcript)
@@ -55,10 +55,9 @@ def recover_interrupted() -> None:
     """A server restart kills running jobs; reopen those chats for a decision."""
     for t in T.list_themes():
         if t["status"] == "running":
-            th = T.load_theme(t["slug"])
-            th["status"] = "awaiting_decision"
-            th["notice"] = "The server restarted while a round was running; the unfinished turn was lost."
-            T.save_theme(th)
+            T.update_theme(t["slug"], lambda th: th.update(
+                status="awaiting_decision",
+                notice="The server restarted while a round was running; the unfinished turn was lost."))
 
 
 # ---------- git protection ----------
@@ -234,6 +233,12 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
             h.live[tid]["text"] = ""
             h.publish({"type": "reset", "turn_id": tid, "text": note})
             turn["tools"].append(note)
+            if stage_dir and not skip_claude:
+                # Claude may have half-written drafts before hitting its limit: agy starts from a fresh copy
+                old_stage = stage_dir
+                stage_dir, baseline = await (asyncio.to_thread(empty_stage, f"{tid}-fb") if access == "paste"
+                                             else asyncio.to_thread(prepare_stage, chat_dir, access, f"{tid}-fb"))
+                await asyncio.to_thread(finish_stage, old_stage, chat_dir, "paste")  # removes it, merges nothing
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=fb_model, effort=p["effort"],
                               access=access, timeout_s=timeout, system_prompt=sysp)
             await _attempt(h, tid, "agy", req, turn)
@@ -393,12 +398,15 @@ async def _run_scout(slug: str) -> None:
     _require_ok(h, t, "Scout brief")
     d = T.theme_dir(slug)
     (d / BRIEF).write_text(t["text"].strip() + "\n")
-    theme = T.load_theme(slug)
-    theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), BRIEF]))
-    theme["brief_sig"] = files_signature(theme)
-    theme.setdefault("scout_log", []).append({"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
-                                              "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
-    T.save_theme(theme)
+    sig = files_signature(T.load_theme(slug))  # hashes files: outside the lock
+
+    def note_brief(theme):
+        theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), BRIEF]))
+        theme["brief_sig"] = sig
+        theme.setdefault("scout_log", []).append({"by": f"{spec['backend']}/{spec['model']}",
+                                                  "usage": t.get("usage", {}),
+                                                  "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    T.update_theme(slug, note_brief)
     await asyncio.to_thread(snapshot, slug, "Scout brief")
     h.publish({"type": "output", "file": BRIEF})
 
@@ -488,10 +496,10 @@ def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None) -> N
 
 async def _job(slug: str, coro_factory, final_status: str) -> None:
     h = hub(slug)
-    theme = T.load_theme(slug)
-    theme["status"] = "running"
-    theme.pop("notice", None)
-    T.save_theme(theme)
+    def start(theme):
+        theme["status"] = "running"
+        theme.pop("notice", None)
+    T.update_theme(slug, start)
     h.publish({"type": "status", "status": "running"})
     status = final_status
     try:
@@ -502,14 +510,13 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         h.publish({"type": "error", "message": f"{type(e).__name__}: {e}"})
         status = "awaiting_decision"
     finally:
-        theme = T.load_theme(slug)
-        theme["status"] = "awaiting_decision" if h.cancelled and status == "finished" else status
-        T.save_theme(theme)
+        end = "awaiting_decision" if h.cancelled and status == "finished" else status
+        T.update_theme(slug, lambda theme: theme.update(status=end))
         h.cancelled = False
         h.activity = ""
         h.live.clear()
         h.claude_limited.clear()
-        h.publish({"type": "status", "status": theme["status"]})
+        h.publish({"type": "status", "status": end})
 
 
 def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
@@ -549,11 +556,11 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         header = (f"<!-- written by {p['name']} ({p['backend']}/{p['model']}/{p['effort']}) "
                   f"on {time.strftime('%Y-%m-%d %H:%M')} -->\n\n")
         (T.theme_dir(slug) / tpl["file"]).write_text(header + t["text"] + "\n")
-        theme = T.load_theme(slug)
-        theme.setdefault("outputs", [])
-        if tpl["file"] not in theme["outputs"]:
-            theme["outputs"].append(tpl["file"])
-        T.save_theme(theme)
+        def note_output(theme):
+            theme.setdefault("outputs", [])
+            if tpl["file"] not in theme["outputs"]:
+                theme["outputs"].append(tpl["file"])
+        T.update_theme(slug, note_output)
         h.publish({"type": "output", "file": tpl["file"]})
 
     h.task = asyncio.create_task(_job(slug, go, "finished"))
@@ -581,12 +588,12 @@ async def _digest_to(slug: str, spec: dict, upto: int) -> None:
     await asyncio.to_thread(enforce_access, slug, "paste", "digest")
     _require_ok(h, t, "Digest")
     (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")
-    theme = T.load_theme(slug)
-    theme["digest_upto"] = upto
-    theme.setdefault("digest_log", []).append({"upto": upto, "by": f"{p['backend']}/{p['model']}",
-                                               "usage": t.get("usage", {}),
-                                               "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
-    T.save_theme(theme)
+    def note_digest(theme):
+        theme["digest_upto"] = upto
+        theme.setdefault("digest_log", []).append({"upto": upto, "by": f"{p['backend']}/{p['model']}",
+                                                   "usage": t.get("usage", {}),
+                                                   "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    T.update_theme(slug, note_digest)
     h.publish({"type": "output", "file": "rounds/digest.md"})
 
 
@@ -633,6 +640,11 @@ QUOTA_WARN_PCT = 80
 # costs a multiple of the files' size. Measured in review 2 (~65k tokens of files): ~220-290k
 # input per participant in its first round, ~60-80k later, and ~1.2M for the Scout.
 READ_FIRST, READ_LATER, SCOUT_READ = 3.5, 0.5, 18.0
+# agy gets its prompt as one command-line argument; above base.MAX_ARG_PROMPT bytes it has to read
+# it from a file in parts instead. Measured in review 3: ~6x the prompt's tokens (85-100k-token
+# prompts cost 476k and 775k input). Pinned files above PIN_WARN_KB are pasted into every call.
+OVERFLOW_READ = 6.0
+PIN_WARN_KB = 150
 
 
 def _tool_read_tokens(theme: dict, d, pasted: list[str]) -> int:
@@ -681,6 +693,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     by_backend = {"claude": 0, "agy": 0}
     calls = 0
     claude_calls: dict[str, int] = {}
+    overflow: set[str] = set()
     per_round = sum(len(s) for s in steps)
     for i in range(n_rounds):
         seen_before = 0
@@ -689,10 +702,16 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
                 p = by_id[pid]
                 if pid not in per:  # build the real prompt once (round 1 of this run, no answers yet this round)
                     peers = [by_id[q]["name"] for q in step if q != pid]
-                    base = approx_tokens(build_turn_prompt(theme, d, p, rounds, n, note, [], digest, peers=peers))
-                    per[pid] = {"name": p["name"], "backend": p["backend"], "model": p["model"], "base": base, "tokens": 0}
+                    text = build_turn_prompt(theme, d, p, rounds, n, note, [], digest, peers=peers)
+                    per[pid] = {"name": p["name"], "backend": p["backend"], "model": p["model"],
+                                "base": approx_tokens(text), "bytes": len(text.encode()), "tokens": 0}
                 over = OVERHEAD["agy"] if p["backend"] == "agy" else OVERHEAD["claude_lean" if lean else "claude_full"]
                 tok = per[pid]["base"] + over + avg * (seen_before + i * per_round)
+                if p["backend"] == "agy" and per[pid]["bytes"] + 4 * avg * (seen_before + i * per_round) > MAX_ARG_PROMPT:
+                    extra_read = round(tok * (OVERFLOW_READ - 1))  # read from a file in parts
+                    tok += extra_read
+                    reads += extra_read
+                    overflow.add(p["name"])
                 if pid in measured:  # real input last time (CLI overhead and tool reads included) + what's new since
                     tok = max(tok, measured[pid] + avg * (per_round + i * per_round))
                 elif access in ("readonly", "full") and file_tok:
@@ -742,6 +761,12 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
         fb_fams = set()
     fb_max = int(theme.get("fallback_max_used", 80))
     quota, warnings = [], []
+    if overflow:
+        warnings.append(f"{', '.join(sorted(overflow))}: prompt over agy's {MAX_ARG_PROMPT // 1000} KB command-line limit, "
+                        f"so agy reads it from a file (~{OVERFLOW_READ:g}x the tokens). Pin fewer files for Gemini.")
+    pin_kb = sum((d / f).stat().st_size for f in theme.get("pinned", []) if (d / f).is_file()) // 1024
+    if pin_kb > PIN_WARN_KB:
+        warnings.append(f"Pinned files total {pin_kb} KB, pasted into every call: pin only what each round needs.")
     for fam in sorted(fams | fb_fams):
         used = family_used_pct(usage, fam)
         if used is None:
@@ -754,7 +779,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
             warnings.append(f"Antigravity quota for {fam} is {used}% used: at your {fb_max}% limit, "
                             "so a Claude limit will stop the run instead of falling back")
     return {"calls": calls, "input_tokens": sum(by_backend.values()), "by_backend": by_backend,
-            "per_participant": [{k: v for k, v in p.items() if k != "base"} for p in per.values()],
+            "per_participant": [{k: v for k, v in p.items() if k not in ("base", "bytes")} for p in per.values()],
             "helpers": extra, "avg_answer_tokens": avg, "tool_reads": access == "readonly",
             "read_tokens": reads,
             "claude_calls": [{"model": k.split("|")[0], "effort": k.split("|")[1], "calls": v}

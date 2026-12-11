@@ -19,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -155,11 +156,33 @@ def load_theme(slug: str) -> dict:
     return json.loads((theme_dir(slug) / META).read_text())
 
 
+# chat.json is written by API routes (thread pool) and by running jobs (event loop). Each
+# write uses its own temp file, and changes are made under a per-chat lock on a freshly
+# loaded copy (update_theme), so one writer can't wipe out another's change.
+_THEME_LOCKS: dict[str, threading.RLock] = {}
+_THEME_LOCKS_GUARD = threading.Lock()
+
+
+def theme_lock(slug: str) -> threading.RLock:
+    with _THEME_LOCKS_GUARD:
+        return _THEME_LOCKS.setdefault(slug, threading.RLock())
+
+
 def save_theme(theme: dict) -> None:
     d = THEMES_DIR / theme["slug"]
-    tmp = d / (META + ".tmp")
-    tmp.write_text(json.dumps(theme, indent=2, ensure_ascii=False))
-    tmp.replace(d / META)
+    with theme_lock(theme["slug"]):
+        tmp = d / f".{META}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(json.dumps(theme, indent=2, ensure_ascii=False))
+        tmp.replace(d / META)
+
+
+def update_theme(slug: str, change) -> dict:
+    """Load chat.json, apply change(theme) and save it, all under the chat's lock. Returns the theme."""
+    with theme_lock(slug):
+        theme = load_theme(slug)
+        change(theme)
+        save_theme(theme)
+        return theme
 
 
 def list_themes() -> list[dict]:
@@ -213,10 +236,17 @@ def backup_round(slug: str, n: int, why: str) -> Path | None:
 def save_round(slug: str, rnd: dict, theme: dict | None = None) -> None:
     d = theme_dir(slug)
     f = d / "rounds" / f"round-{rnd['n']:02d}.json"
-    tmp = f.with_suffix(".tmp")
+    tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(rnd, indent=2, ensure_ascii=False))
     tmp.replace(f)
     (d / "rounds" / f"round-{rnd['n']:02d}.md").write_text(render_round_md(rnd))
+
+
+def file_block(rel: str, text: str) -> str:
+    """A pasted file, framed so its text can't close the frame early and pass as our instructions:
+    a '</file' inside the file is broken up. Prompts say text inside <file> tags is data."""
+    safe = re.sub(r"</(file)", r"<\\/\1", text, flags=re.I)
+    return f"<file path=\"{rel}\">\n{safe}\n</file>"
 
 
 def cut_off(t: dict) -> bool:

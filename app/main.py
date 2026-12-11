@@ -58,6 +58,18 @@ async def no_theme(request: Request, exc: KeyError):
     return JSONResponse({"detail": f"not found: {exc}"}, status_code=404)
 
 
+def locked(route):
+    """Run a sync route that changes chat.json under the chat's lock, from load to save,
+    so a running job's update can't be overwritten with a stale copy (and vice versa)."""
+    import functools
+
+    @functools.wraps(route)
+    def wrapper(*args, **kwargs):
+        with T.theme_lock(kwargs["slug"]):
+            return route(*args, **kwargs)
+    return wrapper
+
+
 def _theme_or_404(slug: str) -> dict:
     try:
         return T.load_theme(slug)
@@ -241,6 +253,7 @@ def delete_theme(slug: str):
 
 
 @app.put("/api/themes/{slug}")
+@locked
 def put_theme(slug: str, body: ThemeUpdate):
     theme = _theme_or_404(slug)
     upd = body.model_dump(exclude_none=True)
@@ -272,17 +285,19 @@ async def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
             shutil.copyfileobj(f.file, out)
         saved.append(f"context/{name}")
     rounds = T.load_rounds(slug)
-    if rounds:
-        next_round = rounds[-1]["n"] + 1
-        theme.setdefault("file_added", {}).update({p: next_round for p in saved})
-    if pin:
-        theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), *saved]))
-    T.save_theme(theme)
+
+    def note_files(theme):
+        if rounds:
+            theme.setdefault("file_added", {}).update({p: rounds[-1]["n"] + 1 for p in saved})
+        if pin:
+            theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), *saved]))
+    T.update_theme(slug, note_files)
     runner.snapshot(slug, f"Add {', '.join(saved)}")
     return {"saved": saved}
 
 
 @app.delete("/api/themes/{slug}/files")
+@locked
 def delete_file(slug: str, path: str):
     theme = _theme_or_404(slug)
     _not_busy(slug)
@@ -349,8 +364,7 @@ async def run(slug: str, body: RunBody):
     plan = runner.normalize_plan(theme, body.plan, body.order)
     if not plan:
         raise HTTPException(400, "the round plan has no participants")
-    theme["round_plan"] = plan  # remembered as the default for the next run
-    T.save_theme(theme)
+    T.update_theme(slug, lambda th: th.update(round_plan=plan))  # remembered as the default for the next run
     try:
         runner.start_rounds(slug, body.rounds, plan, body.note.strip())
     except runner.Busy:
@@ -424,6 +438,7 @@ def pdf(slug: str, name: str = "summary.md"):
 
 
 @app.delete("/api/themes/{slug}/digest")
+@locked
 def drop_digest(slug: str):
     theme = _theme_or_404(slug)
     theme["digest_upto"] = 0
@@ -481,6 +496,7 @@ class ApplyBody(BaseModel):
 
 
 @app.post("/api/themes/{slug}/suggestion/apply")
+@locked
 def apply_suggestion(slug: str, body: ApplyBody):
     """Write the chosen parts of the saved suggestion into the chat settings."""
     theme = _theme_or_404(slug)
@@ -508,6 +524,7 @@ async def cancel(slug: str):
 
 
 @app.post("/api/themes/{slug}/reopen")
+@locked
 def reopen(slug: str):
     theme = _theme_or_404(slug)
     _not_busy(slug)
@@ -522,6 +539,7 @@ class TurnEdit(BaseModel):
 
 
 @app.put("/api/themes/{slug}/rounds/{n}/turns/{tid}")
+@locked
 def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
     _theme_or_404(slug)
     _not_busy(slug)
@@ -541,6 +559,7 @@ def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
 
 
 @app.delete("/api/themes/{slug}/rounds/{n}")
+@locked
 def delete_round(slug: str, n: int):
     """Only the last round can be deleted (to re-run it)."""
     _theme_or_404(slug)

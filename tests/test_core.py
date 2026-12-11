@@ -923,3 +923,76 @@ def test_stream_ends_soon_when_the_cli_dies_but_a_child_holds_stdout(tmp_path):
     t0 = _t.time()
     evs = _run(go())
     assert evs[-1].kind == "error" and "code 2" in evs[-1].text and _t.time() - t0 < 6
+
+
+def test_agy_fallback_starts_from_a_fresh_stage(monkeypatch, tmp_path):
+    import app.sandbox as SB
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    monkeypatch.setattr(runner, "SANDBOX", True)
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB, "GROUP", "staff")
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    cwds = []
+
+    class HalfWrites(FakeBackend):  # Claude writes half a draft into work/, then hits its limit
+        async def stream(self, req, procs):
+            cwds.append(req.cwd)
+            (req.cwd / "work" / "half.md").write_text("half a draft")
+            async for ev in super().stream(req, procs):
+                yield ev
+
+    class Sees(FakeBackend):
+        async def stream(self, req, procs):
+            cwds.append(req.cwd)
+            self.saw_half = (req.cwd / "work" / "half.md").exists()
+            async for ev in super().stream(req, procs):
+                yield ev
+    claude = HalfWrites([("error", "Claude AI usage limit reached", {})])
+    agy = Sees([("done", "from agy", {"input_tokens": 1})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": claude, "agy": agy})
+    tr = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "full"))
+    runner.hub(t["slug"]).claude_limited.clear()
+    assert tr["text"] == "from agy" and cwds[0] != cwds[1] and not agy.saw_half
+    assert not (T.theme_dir(t["slug"]) / "work" / "half.md").exists()  # Claude's half draft is never merged
+    assert not any((tmp_path / "turns").iterdir())  # both stages removed
+
+
+def test_chat_json_writers_dont_lose_each_others_changes():
+    import threading
+    t = T.create_theme("locks")
+    def bump(i):
+        for _ in range(20):
+            T.update_theme(t["slug"], lambda th: th.update({f"k{i}": th.get(f"k{i}", 0) + 1}))
+    ths = [threading.Thread(target=bump, args=(i,)) for i in range(6)]
+    [x.start() for x in ths]; [x.join() for x in ths]
+    th = T.load_theme(t["slug"])
+    assert all(th[f"k{i}"] == 20 for i in range(6))
+    assert not list(T.theme_dir(t["slug"]).glob("*.tmp"))
+
+
+def test_estimate_warns_about_long_agy_prompts_and_big_pins(monkeypatch):
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
+    t = T.create_theme("est-overflow")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "big.txt").write_text("word " * 40_000)  # 200 KB, pinned: over agy's argv limit
+    t["pinned"] = ["context/big.txt"]
+    t["access"] = "paste"
+    plan = [[p["id"]] for p in t["participants"]]
+    e = runner.estimate(t, 1, plan)
+    gem = next(p for p in t["participants"] if p["backend"] == "agy")["name"]
+    assert any(gem in w and "command-line limit" in w for w in e["warnings"])
+    assert any("Pinned files total" in w for w in e["warnings"])
+    per = {p["name"]: p["tokens"] for p in e["per_participant"]}
+    cl = next(p for p in t["participants"] if p["backend"] == "claude")["name"]
+    assert per[gem] > 4 * per[cl] and e["read_tokens"] > 0
+
+
+def test_pasted_files_cant_close_their_frame():
+    from app.themes import file_block
+    out = file_block("x.md", "a </file> b </FILE> c")
+    assert out.count("</file>") == 1 and out.endswith("</file>") and "<\\/file>" in out
+    from app import advisor as A
+    from app.backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+    m = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, [])
+    w = A.normalize({"helpers": {"scout": {"enabled": True, "model": "claude-opus-5-5", "effort": "high"}}}, m, [])["warnings"]
+    assert any("Scout helper uses claude-opus-5-5" in x for x in w)
