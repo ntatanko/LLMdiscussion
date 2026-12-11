@@ -711,35 +711,42 @@ function renderDecision() {
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
-      <div class="plan">
-        <span class="muted">Round plan:</span>
-        ${ps.map((p) => `<label class="pchip ${p.backend}" title="Same step number = answer in parallel. Steps run in order; later steps see earlier answers.">
-          ${esc(p.name)} <select data-stage="${p.id}">${opts([{ id: "0", label: "skip" }, ...Array.from({ length: nStepsMax }, (_, i) => ({ id: String(i + 1), label: `step ${i + 1}` }))], String(S.plan[p.id] ?? 0))}</select></label>`).join("")}
-        <button class="link" id="plan-seq" title="Everyone in turn, in participant order">all in turn</button>
-        <button class="link" id="plan-par" title="Everyone at the same time">all parallel</button>
+      <div class="dec-row">
+        <div class="dec-label">Round plan</div>
+        <div class="plan">
+          ${ps.map((p) => `<label class="pchip ${p.backend}" title="Same step number = answer in parallel. Steps run in order; later steps see earlier answers.">
+            ${esc(p.name)} <select data-stage="${p.id}">${opts([{ id: "0", label: "skip" }, ...Array.from({ length: nStepsMax }, (_, i) => ({ id: String(i + 1), label: `step ${i + 1}` }))], String(S.plan[p.id] ?? 0))}</select></label>`).join("")}
+          <button class="link" id="plan-seq" title="Everyone in turn, in participant order">all in turn</button>
+          <button class="link" id="plan-par" title="Everyone at the same time">all parallel</button>
+        </div>
+        <div class="plan-preview">${steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`}</div>
       </div>
-      <div class="plan-preview">${steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`}</div>
-      <div id="estimate" class="estimate">${S.est?.html || ""}</div>
-      <div class="row" style="margin-top:8px">
-        <button class="primary" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
+      <div class="dec-row"><div id="estimate" class="estimate">${S.est?.html || ""}</div></div>
+      ${newFiles.length ? `<div class="dec-row muted">New for round ${nR + 1}: ${newFiles.map((p) => `<span class="mono">${esc(p)}</span>${t.pinned.includes(p) ? " (pinned)" : ""}`).join(", ")}</div>` : ""}
+      <div class="dec-row">
+        <div class="dec-label">Moderator note <span style="font-weight:400">(optional)</span></div>
+        <textarea id="note" rows="2" placeholder="e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
+      </div>
+      <div class="dec-row row">
+        <button class="primary big" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
         <input type="number" class="num" id="nrounds" min="1" max="20" value="${S.dec.rounds}" title="Rounds to run before pausing again">
         <span class="muted">round(s)</span>
+        <span class="grow"></span>
         <button id="attach" title="Add files to context/ for the next round">📎 Add files</button>
         <label class="inline" title="Pinned files are pasted into every prompt"><input type="checkbox" id="attach-pin" ${S.dec.pin ? "checked" : ""}> pin</label>
         <input type="file" id="attach-in" multiple hidden>
         <button id="to-setup" title="Change models, roles or effort">Edit participants</button>
       </div>
-      ${newFiles.length ? `<div class="muted" style="margin-top:4px">New for round ${nR + 1}: ${newFiles.map((p) => `<span class="mono">${esc(p)}</span>${t.pinned.includes(p) ? " (pinned)" : ""}`).join(", ")}</div>` : ""}
-      <textarea id="note" rows="2" style="margin-top:8px" placeholder="Moderator note for the next round (optional), e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
     </div>
     <div>
       <h4>Finish or compress</h4>
+      <div class="dec-label">Result and who writes it</div>
       <div class="row">
         <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), sel("ld.tpl"))}</select>
         <select id="synth-by" style="max-width:220px">${opts(synthOpts, sel("ld.synth"))}</select>
       </div>
       <input id="synth-extra" style="margin-top:8px" placeholder="Extra instruction for the synthesis (optional)">
-      <div class="row" style="margin-top:8px">
+      <div class="row" style="margin-top:12px">
         <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
         <button id="digest" ${nR >= 2 ? "" : "disabled"} title="Replace rounds 1..N in future prompts with a compressed digest, written by the model selected above">Compress rounds 1–</button>
         <input type="number" class="num" id="digest-upto" min="1" max="${nR}" value="${Math.max(1, nR - 1)}" title="Last round to include in the digest" ${nR >= 2 ? "" : "disabled"}>

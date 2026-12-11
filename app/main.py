@@ -500,4 +500,13 @@ async def events(slug: str, request: Request):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+@app.middleware("http")
+async def no_stale_ui(request: Request, call_next):
+    """Browsers may reuse app.js/style.css or API answers from their cache after an
+    update; make them always revalidate (ETags keep unchanged files cheap)."""
+    resp = await call_next(request)
+    resp.headers.setdefault("Cache-Control", "no-cache")
+    return resp
+
+
 app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
