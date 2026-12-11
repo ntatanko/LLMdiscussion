@@ -34,6 +34,8 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_homes()
+    print(f"Open {login_url()} once in this browser to sign in "
+          f"(the token is also in chats/{SECRET_FILE}).", flush=True)
     paid = [v for v in PAID_API_VARS if os.environ.get(v)]
     if paid:
         print(f"note: {', '.join(paid)} set but not passed to the CLIs (they use your subscriptions)", flush=True)
@@ -585,8 +587,8 @@ async def events(slug: str, request: Request):
 # Only a browser on this machine may talk to the app. The Host check stops DNS rebinding
 # (a web page whose domain is re-pointed at 127.0.0.1); the Origin check on writes stops
 # other sites, and other local servers on another port, from posting to the API.
-ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("LLMD_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
-                 if h.strip()}
+ALLOWED_HOSTS = {"localhost", "127.0.0.1", "[::1]"} | {
+    h.strip().lower() for h in os.environ.get("LLMD_ALLOWED_HOSTS", "").split(",") if h.strip()}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -614,11 +616,59 @@ def request_refusal(method: str, headers) -> str | None:
     return None
 
 
+# The Host/Origin checks can't tell your browser from a process inside the container: an agy
+# turn can run shell commands and reach the server on 127.0.0.1. So every API call also needs
+# a secret cookie. The secret lives in chats/.app-secret (root-only in the container, mode 600);
+# you get the cookie once by opening the link the server prints at startup.
+SESSION_COOKIE = "ld_session"
+SECRET_FILE = ".app-secret"
+NO_AUTH = os.environ.get("LLMD_NO_AUTH") == "1"  # local development only
+
+
+def app_secret() -> str:
+    import secrets
+
+    f = T.THEMES_DIR / SECRET_FILE
+    try:
+        return f.read_text().strip()
+    except FileNotFoundError:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as out:
+            out.write(secrets.token_urlsafe(32))
+        return f.read_text().strip()
+
+
+def login_url() -> str:
+    return f"http://localhost:{os.environ.get('LLMD_PORT', '8765')}/?token={app_secret()}"
+
+
+def _authorized(request: Request) -> bool:
+    import hmac
+
+    if NO_AUTH:
+        return True
+    return hmac.compare_digest(request.cookies.get(SESSION_COOKIE, ""), app_secret())
+
+
 @app.middleware("http")
 async def local_only(request: Request, call_next):
+    import hmac
+
     why = request_refusal(request.method, request.headers)
     if why:
         return JSONResponse({"detail": why}, status_code=403)
+    token = request.query_params.get("token")
+    if token is not None and request.url.path == "/" and request.method == "GET":
+        if not hmac.compare_digest(token, app_secret()):
+            return JSONResponse({"detail": "Wrong token"}, status_code=403)
+        from fastapi.responses import RedirectResponse
+
+        resp = RedirectResponse("/", status_code=303)  # drop the token from the address bar
+        resp.set_cookie(SESSION_COOKIE, token, max_age=400 * 86400, httponly=True, samesite="strict", path="/")
+        return resp
+    if request.url.path.startswith("/api/") and not _authorized(request):
+        return JSONResponse({"detail": "not signed in", "login": True}, status_code=401)
     return await call_next(request)
 
 

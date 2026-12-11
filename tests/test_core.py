@@ -14,6 +14,12 @@ def tmp_themes(tmp_path, monkeypatch):
     yield tmp_path / "chats"
 
 
+def signed_in(app):
+    """A test client with the session cookie (the API refuses requests without it)."""
+    from app.main import SESSION_COOKIE, app_secret
+    return TestClient(app, base_url="http://localhost", cookies={SESSION_COOKIE: app_secret()})
+
+
 def turn(name, text, **kw):
     return {"id": name.lower(), "participant": {"id": name.lower(), "name": name, "backend": "claude",
             "model": "m", "effort": "high", "role": "critic", "role_label": "Critic"}, "text": text, **kw}
@@ -114,7 +120,7 @@ def test_api_edit_drop_and_files(monkeypatch):
     monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
     from app.main import app
 
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         slug = cl.post("/api/themes", json={"title": "api"}).json()["slug"]
         r = cl.post(f"/api/themes/{slug}/files", files=[("files", ("a.md", b"hello"))])
         assert r.json()["saved"] == ["context/a.md"]
@@ -267,7 +273,7 @@ def test_delete_moves_chat_to_trash(monkeypatch, tmp_themes):
     monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
     from app.main import app
 
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         slug = cl.post("/api/themes", json={"title": "to delete"}).json()["slug"]
         r = cl.delete(f"/api/themes/{slug}")
         assert r.status_code == 200
@@ -346,7 +352,7 @@ def test_user_presets_api(monkeypatch):
     from app.main import app
     seat = {"name": "Claude", "backend": "claude", "model": "claude-sonnet-5-5", "effort": "high",
             "role": "critic", "role_prompt": "Be harsh."}
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         assert cl.get("/api/presets").json() == {}
         assert cl.post("/api/presets", json={"label": "Mine", "participants": [seat]}).status_code == 422  # < 2 seats
         r = cl.post("/api/presets", json={"label": "My review", "participants": [seat, {**seat, "name": "G", "backend": "agy"}]}).json()
@@ -576,7 +582,7 @@ def test_advisor_checks_and_applies_a_suggestion(monkeypatch):
     sug["answers"] = [{"q": "Old question?", "a": "Old answer"}, {"q": "Skipped?", "a": ""}]  # from before a revision
     (d / A.SUGGESTION).write_text(__import__("json").dumps(sug))
     from app.main import app
-    c = TestClient(app, base_url="http://localhost")
+    c = signed_in(app)
     assert c.get(f"/api/themes/{t['slug']}/suggestion").json()["summary"] == "Choose a DB."
     r = c.post(f"/api/themes/{t['slug']}/suggestion/apply",
                json={"parts": ["brief", "participants", "rounds", "helpers", "pinned"],
@@ -622,7 +628,7 @@ def test_only_local_pages_may_use_the_api():
     assert request_refusal("POST", ok) is None  # curl, scripts: no browser headers
     with TestClient(app, base_url="http://evil.example") as cl:
         assert cl.get("/api/themes").status_code == 403
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         assert cl.post("/api/themes", json={"title": "x"}, headers={"origin": "https://evil.example"}).status_code == 403
 
 
@@ -746,7 +752,7 @@ def test_raw_files_that_could_run_are_not_served_as_pages():
     d = T.theme_dir(t["slug"]) / "context"
     for name in ("x.html", "x.svg", "x.bin", "x.png", "x.md"):
         (d / name).write_bytes(b"<script>alert(1)</script>")
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         get = lambda n: cl.get(f"/api/themes/{t['slug']}/raw", params={"path": f"context/{n}"})
         for n in ("x.html", "x.svg", "x.md"):
             r = get(n)
@@ -760,7 +766,7 @@ def test_round_backups_before_edit_and_delete():
     from app.main import app
     t = T.create_theme("bak")
     T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("Claude", "orig")]})
-    with TestClient(app, base_url="http://localhost") as cl:
+    with signed_in(app) as cl:
         base = f"/api/themes/{t['slug']}/rounds/1"
         assert cl.put(f"{base}/turns/claude", json={"text": "new"}).status_code == 200
         assert cl.delete(base).json() == {"ok": True}
@@ -822,3 +828,98 @@ def test_long_argv_prompt_goes_to_a_file(tmp_path):
     _run(go("x" * (MAX_ARG_PROMPT + 1)))  # over Linux's 128 KiB per-argument cap
     assert len(seen[2]) < 500 and ".prompt-overflow-" in seen[2] and seen[3] == [True]
     assert not list((tmp_path / "rounds").glob(".prompt-overflow-*"))  # removed after the call
+
+
+def test_api_needs_the_session_cookie(tmp_themes):
+    from app.main import SESSION_COOKIE, app, app_secret
+    with TestClient(app, base_url="http://localhost") as cl:
+        r = cl.get("/api/themes")  # e.g. curl from an agy turn inside the container
+        assert r.status_code == 401 and r.json()["login"]
+        cl.cookies.set(SESSION_COOKIE, "guess")
+        assert cl.get("/api/themes").status_code == 401
+        cl.cookies.clear()
+        assert cl.get("/", params={"token": "guess"}).status_code == 403
+        r = cl.get("/", params={"token": app_secret()}, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/"
+        ck = r.headers["set-cookie"].lower()
+        assert "httponly" in ck and "samesite=strict" in ck
+        cl.cookies.set(SESSION_COOKIE, app_secret())
+        assert cl.get("/api/themes").status_code == 200
+    f = tmp_themes / ".app-secret"
+    assert (f.stat().st_mode & 0o777) == 0o600 and app_secret() == f.read_text().strip()  # stable across restarts
+
+
+def test_agy_never_runs_without_a_mode():
+    from app.backends.base import TurnRequest
+    from pathlib import Path as _P
+    mode = lambda access: (lambda c: c[c.index("--mode") + 1])(
+        AgyBackend().build_cmd(TurnRequest("p", _P("/tmp"), "gemini-4-neon", "low", access), "p")[0])
+    assert mode("readonly") == "plan" and mode("paste") == "plan" and mode("full") == "accept-edits"
+
+
+def test_leftover_processes_die_when_the_user_is_idle(monkeypatch, tmp_path):
+    import getpass
+    import subprocess
+    import app.sandbox as SB
+    killed = []
+    monkeypatch.setattr(SB, "SANDBOX", True)
+    monkeypatch.setattr(SB, "kill_user_processes", lambda user: killed.append(user) or 0)
+    with SB.agent_session("agy"):
+        with SB.agent_session("agy"):  # a parallel turn of the same CLI
+            pass
+        assert killed == []  # the other turn still runs: don't kill its processes
+    assert killed == [SB.USERS["agy"]]
+    monkeypatch.undo()
+    # the real sweep, on a fake /proc that lists one live child of ours
+    child = subprocess.Popen(["sleep", "30"])
+    (tmp_path / str(child.pid)).mkdir()
+    (tmp_path / "self").mkdir()
+    assert SB.kill_user_processes(getpass.getuser(), str(tmp_path)) == 1
+    assert child.wait(5) == -9
+
+
+def test_stream_survives_early_exit_and_a_child_holding_stderr(tmp_path):
+    import time as _t
+    from app.backends.base import Backend, TurnRequest
+
+    class Sh(Backend):
+        name = "claude"
+        def __init__(self, script, stdin=None):
+            self.script, self.stdin = script, stdin
+        def build_cmd(self, req, prompt_arg):
+            return ["sh", "-c", self.script], self.stdin
+        def parse_line(self, obj):
+            return [Event("done", obj.get("t", ""))] if "t" in obj else []
+    from app.backends.base import Event
+    async def go(be, timeout=10):
+        procs = set()
+        req = TurnRequest(prompt="p", cwd=tmp_path, model="m", effort="low", access="paste", timeout_s=timeout)
+        evs = [e async for e in be.stream(req, procs)]
+        return evs, procs
+    # the CLI exits before reading a big prompt on stdin: an error event, no exception, nothing left
+    evs, procs = _run(go(Sh("exit 3", stdin=b"x" * 5_000_000)))
+    assert evs[-1].kind == "error" and "code 3" in evs[-1].text and not procs
+    # a child that leaves the process group and keeps stderr open must not hang the turn
+    script = ('python3 -c "import os,time; os.setsid(); time.sleep(8)" & '
+              'echo \'{"t": "answer"}\'')
+    t0 = _t.time()
+    evs, procs = _run(go(Sh(script)))
+    assert [e.text for e in evs] == ["answer"] and _t.time() - t0 < 6 and not procs
+
+
+def test_stream_ends_soon_when_the_cli_dies_but_a_child_holds_stdout(tmp_path):
+    import time as _t
+    from app.backends.base import Backend, Event, TurnRequest
+
+    class Dies(Backend):
+        name = "claude"
+        def build_cmd(self, req, prompt_arg):  # no final event, exit 2, child keeps the pipes for 8 s
+            return ["sh", "-c", 'python3 -c "import os,time; os.setsid(); time.sleep(8)" & exit 2'], None
+        def parse_line(self, obj):
+            return []
+    async def go():
+        req = TurnRequest(prompt="p", cwd=tmp_path, model="m", effort="low", access="paste", timeout_s=60)
+        return [e async for e in Dies().stream(req, set())]
+    t0 = _t.time()
+    evs = _run(go())
+    assert evs[-1].kind == "error" and "code 2" in evs[-1].text and _t.time() - t0 < 6

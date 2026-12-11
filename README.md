@@ -12,7 +12,7 @@ cd ~/projects/LLMdiscussion
 uv run uvicorn app.main:app --port 8765
 ```
 
-Then open http://localhost:8765.
+Then open the sign-in link it prints (`http://localhost:8765/?token=…`; the token is in `chats/.app-secret`). For local development you can turn sign-in off with `LLMD_NO_AUTH=1`.
 
 ## Run isolated (Docker)
 
@@ -22,9 +22,11 @@ The container sees only `./chats`. Your home folder, SSH keys, other projects an
 - **Opening files:** text, code, HTML and SVG open as plain text; images and PDFs open in the browser; anything else downloads. Nothing from a chat runs on the app's own page.
 - **Credentials:** each CLI gets a minimal environment with an exact list of variables (`BACKEND_ENV` in `app/sandbox.py`). `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`. API keys such as `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` are never passed on, even if they are in `.env`, so turns always use your subscriptions; the app logs a note at startup when one is set.
 - **Failed turns:** in Full agent, a turn that times out, is cancelled or fails keeps none of its `work/` changes. The answer says so.
+- **Processes inside the container can't use the app:** every API call needs a secret session cookie (see sign-in below), so a Gemini turn that reaches the server on `127.0.0.1` gets 401. agy runs in plan mode outside Full agent, so it doesn't run shell commands there.
+- **No leftover processes:** after each call the CLI's process group is ended, and when a CLI user has no call running, every remaining process of that user is killed (e.g. something a model started with `nohup`). A turn also ends as soon as the CLI sends its final answer, even if a stray child still holds its output open.
 - **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
 
-The UI is published on `127.0.0.1` only. The app also refuses requests whose `Host` isn't `localhost`, `127.0.0.1` or `[::1]` (this stops DNS rebinding from a web page), and changes whose `Origin` is another site or another local port. To reach it under another name, set `LLMD_ALLOWED_HOSTS` (comma-separated) in `.env`.
+The UI is published on `127.0.0.1` only. The app also refuses requests whose `Host` isn't `localhost`, `127.0.0.1` or `[::1]` (this stops DNS rebinding from a web page), and changes whose `Origin` is another site or another local port. To reach it under another name, add it to `LLMD_ALLOWED_HOSTS` (comma-separated) in `.env`; the three local names always stay allowed.
 
 One-time setup:
 
@@ -41,7 +43,13 @@ One-time setup:
    docker compose exec -u agent app agy login --no-browser
    ```
 
-Then open http://localhost:8765. To stop the container:
+Then sign in once per browser: the server prints a link with a secret token at startup.
+
+   ```bash
+   docker compose logs app | grep token
+   ```
+
+Open that link (`http://localhost:8765/?token=…`). It sets a cookie for about a year and takes you to the app. The token is also in `chats/.app-secret` (mode 600; delete the file and restart to get a new one). If you open the app without the cookie, it shows where to find the link. To stop the container:
 
 ```bash
 docker compose down
@@ -145,7 +153,7 @@ The **decision bar** offers:
 
 ## Notes
 
-- Claude in read-only mode gets only `Read, Grep, Glob`. `agy` has no hard tool switch in print mode, so **outside Docker, read-only for agy is not enforced**: it relies on the prompt plus a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
+- Claude in read-only mode gets only `Read, Grep, Glob`. agy runs in `--mode plan` in read-only and paste chats: it reads files and answers but doesn't run shell commands (tested; without a mode, headless agy does run them). Plan mode is agy's own rule, not an OS limit, and it may still fetch web pages. **Outside Docker, read-only for agy is not enforced by the OS**: it relies on plan mode, the prompt and a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
 - Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
 - Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.
 - *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest) or the setup advisor, and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.

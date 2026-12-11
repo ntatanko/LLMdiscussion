@@ -19,8 +19,10 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import stat
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 SANDBOX = os.environ.get("LLMD_SANDBOX") == "1"
@@ -269,3 +271,50 @@ def finish_stage(stage: Path, dst: Path, access: str, baseline: dict[str, str] |
             return merge_work(stage / "work", dst / "work", baseline or {}, who)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+# ---------- leftover processes ----------
+# A CLI's own process group is killed after each call (base.kill_proc), but a command a
+# model starts with nohup or setsid leaves that group and would live on, e.g. polling the
+# API between turns. So when a backend user has no call running any more, every process
+# of that user is killed. Counted per user: parallel turns of the same CLI share a uid.
+_ACTIVE: dict[str, int] = {}
+_ACTIVE_LOCK = threading.Lock()
+
+
+def kill_user_processes(user: str, proc_root: str = "/proc") -> int:
+    """SIGKILL every process owned by `user`. Returns how many were killed."""
+    import pwd
+
+    uid = pwd.getpwnam(user).pw_uid
+    n = 0
+    for name in os.listdir(proc_root):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            if os.stat(os.path.join(proc_root, name)).st_uid != uid:
+                continue
+            os.kill(int(name), signal.SIGKILL)
+            n += 1
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return n
+
+
+@contextmanager
+def agent_session(backend: str):
+    """Wrap every run of a CLI as its backend user (turns, `agy models`, `agy usage`)."""
+    if not SANDBOX:
+        yield
+        return
+    with _ACTIVE_LOCK:
+        _ACTIVE[backend] = _ACTIVE.get(backend, 0) + 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_LOCK:  # held while killing: no new call of this user can start meanwhile
+            _ACTIVE[backend] -= 1
+            if _ACTIVE[backend] == 0:
+                n = kill_user_processes(USERS[backend])
+                if n:
+                    print(f"killed {n} leftover {backend} process(es) of user {USERS[backend]}", flush=True)

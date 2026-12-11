@@ -14,11 +14,29 @@ const ACCESS = {
   full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the chat's git repo."],
 };
 
+// The API needs a session cookie (see main.py:local_only). Without it, explain how to get one.
+function showSignIn() {
+  if (document.getElementById("signin")) return;
+  document.body.innerHTML = `<div id="signin" class="signin">
+    <h1>Sign in to LLM Discussion</h1>
+    <p>The app needs its sign-in link once per browser. It keeps processes inside the container (such as a Gemini turn running shell commands) away from your chats.</p>
+    <p>Get the link from the server log, in the project folder:</p>
+    <pre>docker compose logs app | grep token</pre>
+    <p>or paste the token from <span class="mono">chats/.app-secret</span>:</p>
+    <form id="signin-form" class="row" style="gap:8px"><input id="signin-token" placeholder="token" autocomplete="off" style="flex:1"><button class="primary">Sign in</button></form>
+  </div>`;
+  document.getElementById("signin-form").onsubmit = (e) => {
+    e.preventDefault();
+    const t = document.getElementById("signin-token").value.trim();
+    if (t) location.href = `/?token=${encodeURIComponent(t)}`;
+  };
+}
 async function api(method, url, body) {
   const opt = { method, headers: {} };
   if (body instanceof FormData) opt.body = body;
   else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
   const r = await fetch(url, opt);
+  if (r.status === 401) { showSignIn(); throw new Error("not signed in"); }
   if (!r.ok) {
     let msg = r.statusText;
     try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
@@ -77,7 +95,11 @@ function opts(list, sel) {
 async function boot() {
   // the server may still be starting (e.g. right after `docker compose up`): retry quietly
   for (let i = 0; ; i++) {
-    try { const r = await fetch("/api/catalog"); if (r.ok) { S.catalog = await r.json(); break; } } catch {}
+    try {
+      const r = await fetch("/api/catalog");
+      if (r.status === 401) return showSignIn();
+      if (r.ok) { S.catalog = await r.json(); break; }
+    } catch {}
     if (i === 30) { $("#empty").innerHTML = "<h1>Server not reachable</h1><p>Start it with <code>docker compose up -d</code>, then reload this page.</p>"; return; }
     if (i === 1) $("#empty").innerHTML = "<h1>Connecting to the server…</h1>";
     await new Promise((r) => setTimeout(r, 2000));

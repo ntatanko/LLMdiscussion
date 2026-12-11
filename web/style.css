@@ -285,3 +285,6 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 @media (max-width: 900px) { .adv-grid { grid-template-columns: 1fr; } }
 .advisor > .row select { width: auto; flex: 0 0 auto; }
 .advisor > .row h2 { min-width: 200px; }
+
+.signin { grid-column: 1 / -1; justify-self: center; width: min(560px, 90vw); margin-top: 12vh; padding: 24px; box-sizing: border-box; }
+.signin pre { background: var(--panel-2); padding: 8px 10px; border-radius: 6px; }

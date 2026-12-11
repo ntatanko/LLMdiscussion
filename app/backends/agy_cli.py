@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 
-from ..sandbox import cli_kwargs, wrap_cmd
+from ..sandbox import agent_session, cli_kwargs, wrap_cmd
 from .base import Backend, Event, TurnRequest
 
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
@@ -17,7 +17,9 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
     if _cache is not None and not refresh:
         return _cache
     try:
-        out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60, **cli_kwargs("agy")).stdout
+        with agent_session("agy"):
+            out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60,
+                                 **cli_kwargs("agy")).stdout
     except (OSError, subprocess.TimeoutExpired):
         out = ""
     fams: dict[str, dict] = {}
@@ -62,10 +64,9 @@ class AgyBackend(Backend):
             "--disable-slash-commands",
             "--add-dir", str(req.cwd),
         ]
-        if req.access == "full":
-            cmd += ["--mode", "accept-edits"]
-        # readonly/paste: agy has no hard tool switch here; the runner reverts any
-        # file change in the theme folder after the turn (git), and the prompt forbids it.
+        # Without a mode, headless agy runs shell commands (tested). Plan mode still reads files
+        # and answers, but doesn't run commands: use it whenever the chat isn't Full agent.
+        cmd += ["--mode", "accept-edits" if req.access == "full" else "plan"]
         return cmd, None
 
     def parse_line(self, obj: dict) -> list[Event]:
@@ -104,8 +105,9 @@ def agy_usage() -> dict:
     import json
 
     try:
-        out = subprocess.run(wrap_cmd(["agy", "usage", "--json"]), capture_output=True, text=True,
-                             timeout=60, **cli_kwargs("agy")).stdout
+        with agent_session("agy"):
+            out = subprocess.run(wrap_cmd(["agy", "usage", "--json"]), capture_output=True, text=True,
+                                 timeout=60, **cli_kwargs("agy")).stdout
         data = json.loads(out)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         return {"ok": False, "error": f"agy usage failed: {e}", "groups": []}
