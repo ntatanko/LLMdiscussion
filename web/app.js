@@ -45,6 +45,12 @@ function infoBox(be, model, effort) {
     ${e ? `<div class="mi-effort"><b>Effort ${esc(effort)}:</b> ${esc(e)}</div>` : ""}
   </div>`;
 }
+// the preset whose roles match the participants exactly (in order), so the bar keeps showing it
+function presetOf(ps) {
+  const roles = ps.map((p) => p.role).join(",");
+  return Object.entries(S.catalog.presets).find(([, v]) => v.roles.join(",") === roles)?.[0] || "";
+}
+
 function opts(list, sel) {
   return list.map((o) => {
     const [v, l] = typeof o === "string" ? [o, o] : [o.id, o.label];
@@ -248,7 +254,7 @@ function renderSetup() {
       <div class="row" style="margin-bottom:10px">
         <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
         <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400">Role preset
-          <select id="preset" ${busy ? "disabled" : ""}><option value="">Apply…</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: `${v.label} (${v.roles.length} participants)` })))}</select></label>
+          <select id="preset" ${busy ? "disabled" : ""}><option value="">${presetOf(t.participants) ? "Apply…" : "Custom"}</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: `${v.label} (${v.roles.length} participants)` })), presetOf(t.participants))}</select></label>
         <button id="add-p" ${t.participants.length >= MAXP || busy ? "disabled" : ""}>+ Add participant</button>
       </div>
       <div class="participants">${t.participants.map(pCard).join("")}</div>
