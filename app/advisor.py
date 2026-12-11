@@ -18,6 +18,7 @@ from .roles import ROLES, SYNTH_TEMPLATES
 from .themes import list_files, read_text_for_prompt, theme_dir
 
 SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
+RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came, kept so a paid-for call is never lost
 PASTE_LIMIT = 60_000  # chars of file text pasted into the advisor prompt; above this it reads with tools
 DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-opus-5-5", "effort": "high"}
 ACCESS_MODES = {
@@ -166,8 +167,19 @@ def parse_json(text: str) -> dict:
             continue
     i, j = text.find("{"), text.rfind("}")
     if i >= 0 and j > i:
-        return json.loads(text[i:j + 1])
+        obj = json.loads(text[i:j + 1])
+        if isinstance(obj, dict):
+            return obj
     raise ValueError("no JSON object in the answer")
+
+
+def _list(v) -> list:
+    """A model may answer {"1": {...}} or a single item where a list belongs: take what fits."""
+    if isinstance(v, list):
+        return v
+    if isinstance(v, dict):
+        return list(v.values())
+    return []
 
 
 def _effort(want: str, efs: list[str]) -> str:
@@ -228,7 +240,7 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
         warn.append("Dropped pinned files that don't exist: " + ", ".join(p for p in pins if p not in file_paths))
 
     ps, names = [], set()
-    for i, p in enumerate(raw.get("participants") or []):
+    for i, p in enumerate(_list(raw.get("participants"))):
         if not isinstance(p, dict):
             continue
         name = (str(p.get("name") or "").strip() or f"Participant {i + 1}")[:100]
@@ -257,11 +269,11 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
 
     lookup = {p["name"].lower(): p["name"] for p in out["participants"]}
     rounds = []
-    for r in (raw.get("rounds") or [])[:20]:
+    for r in _list(raw.get("rounds"))[:20]:
         if not isinstance(r, dict):
             continue
         steps = []
-        for step in r.get("steps") or []:
+        for step in _list(r.get("steps")):
             step = step if isinstance(step, list) else [step]
             got = [lookup[str(n).strip().lower()] for n in step if str(n).strip().lower() in lookup]
             if got:

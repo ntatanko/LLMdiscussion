@@ -192,6 +192,24 @@ def load_rounds(slug: str) -> list[dict]:
     return [json.loads((d / "rounds" / f"round-{n:02d}.json").read_text()) for n in list_round_numbers(d)]
 
 
+BACKUPS_KEPT = 30
+
+
+def backup_round(slug: str, n: int, why: str) -> Path | None:
+    """Copy round n's JSON to rounds/.bak/ before an edit or delete (rounds/ is not in git).
+    Keeps the newest BACKUPS_KEPT copies."""
+    src = theme_dir(slug) / "rounds" / f"round-{n:02d}.json"
+    if not src.exists():
+        return None
+    bak = src.parent / ".bak"
+    bak.mkdir(exist_ok=True)
+    dst = bak / f"round-{n:02d}.{time.strftime('%Y%m%d-%H%M%S')}.{uuid.uuid4().hex[:4]}.{why}.json"
+    dst.write_bytes(src.read_bytes())
+    for old in sorted(bak.glob("round-*.json"), key=lambda f: f.stat().st_mtime)[:-BACKUPS_KEPT]:
+        old.unlink()
+    return dst
+
+
 def save_round(slug: str, rnd: dict, theme: dict | None = None) -> None:
     d = theme_dir(slug)
     f = d / "rounds" / f"round-{rnd['n']:02d}.json"
@@ -248,7 +266,26 @@ def list_files(slug: str) -> list[dict]:
     return out
 
 
+_TEXT_CACHE: dict[tuple, str] = {}
+_TEXT_CACHE_MAX = 128
+
+
 def read_text_for_prompt(path: Path, limit: int = 400_000) -> str:
+    """File text for prompts. Cached by path, size and mtime: PDF extraction is slow and this
+    runs on every chat load, estimate and round."""
+    try:
+        st = path.stat()
+    except OSError:
+        return _read_text(path, limit)
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns, limit)
+    if key not in _TEXT_CACHE:
+        if len(_TEXT_CACHE) >= _TEXT_CACHE_MAX:
+            _TEXT_CACHE.pop(next(iter(_TEXT_CACHE)))
+        _TEXT_CACHE[key] = _read_text(path, limit)
+    return _TEXT_CACHE[key]
+
+
+def _read_text(path: Path, limit: int) -> str:
     if path.suffix.lower() == ".pdf":
         try:
             from pypdf import PdfReader

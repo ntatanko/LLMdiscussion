@@ -100,7 +100,9 @@ def participant_snapshot(p: dict) -> dict:
 
 
 LIMIT_PATTERNS = re.compile(
-    r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|\b429\b|quota exceeded|"
+    # 429 only as an HTTP status, not any "429" (e.g. "line 429" in a stack trace)
+    r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|"
+    r"(?:status|http|error|code)[\s:=\"']{0,4}429\b|\b429 too many|quota exceeded|"
     r"credit balance|out of (?:extra )?usage|weekly limit|5-hour limit|session limit",
     re.I,
 )
@@ -288,7 +290,7 @@ def plan_order(plan: list[list[str]]) -> str:
 async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str) -> None:
     h = hub(slug)
     theme = T.load_theme(slug)
-    if scout_needed(theme, T.theme_dir(slug)):
+    if await asyncio.to_thread(scout_needed, theme, T.theme_dir(slug)):
         try:
             await _run_scout(slug)
         except Exception as e:  # noqa: BLE001 - the discussion can go on without a brief
@@ -313,7 +315,8 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
         h.publish({"type": "round_start", "round": rnd})
         await asyncio.to_thread(snapshot, slug, f"Before round {n}")
         d = T.theme_dir(slug)
-        access = effective_access(theme, d)  # read-only chats with all files pasted run without tools
+        # read-only chats with all files pasted run without tools (reads file text: off the event loop)
+        access = await asyncio.to_thread(effective_access, theme, d)
         digest = _digest(slug, theme)
         by_id = {p["id"]: p for p in theme["participants"]}
 
@@ -409,8 +412,8 @@ async def _review_round(slug: str, rnd: dict) -> dict | None:
     h = hub(slug)
     h.activity = f"Reviewing round {rnd['n']}"
     try:
-        prompt = build_review_prompt(theme, T.theme_dir(slug), T.load_rounds(slug), _digest(slug, theme),
-                                     spec["facilitator"], spec["judge"])
+        prompt = await asyncio.to_thread(build_review_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
+                                         _digest(slug, theme), spec["facilitator"], spec["judge"])
         t = await run_turn(slug, theme, _helper_participant(spec, "Reviewer"), 0, prompt, "paste",
                            allow_fallback=False)
         await asyncio.to_thread(enforce_access, slug, "paste", "review")
@@ -457,11 +460,14 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access, allow_fallback=False)
     await asyncio.to_thread(enforce_access, slug, access, "advisor")
     _require_ok(h, t, "Setup suggestion")
+    (d / A.RAW_ANSWER).parent.mkdir(exist_ok=True)
+    (d / A.RAW_ANSWER).write_text(t["text"])
     try:
         raw = A.parse_json(t["text"])
-    except (ValueError, json.JSONDecodeError) as e:
-        raise RuntimeError(f"Setup suggestion not usable: {e}") from e
-    sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)])
+        sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)])
+    except Exception as e:  # noqa: BLE001 - any odd shape: keep the answer, report, don't crash
+        raise RuntimeError(f"Setup suggestion not usable ({type(e).__name__}: {e}). "
+                           f"The answer is saved in {A.RAW_ANSWER}.") from e
     sug |= {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
             "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "answers": answers or []}
@@ -533,8 +539,8 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         theme = T.load_theme(slug)
         p = _pick(theme, spec) | {"name": f"{_pick(theme, spec)['name']} — synthesis"}
         tpl = SYNTH_TEMPLATES[template]
-        prompt = build_synthesis_prompt(theme, T.theme_dir(slug), T.load_rounds(slug), tpl["prompt"],
-                                        extra, _digest(slug, theme))
+        prompt = await asyncio.to_thread(build_synthesis_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
+                                         tpl["prompt"], extra, _digest(slug, theme))
         h.activity = f"Writing {tpl['file']}"
         access = "paste" if theme["access"] == "paste" else "readonly"
         t = await run_turn(slug, theme, p, 0, prompt, access)
@@ -674,6 +680,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     per: dict[str, dict] = {}
     by_backend = {"claude": 0, "agy": 0}
     calls = 0
+    claude_calls: dict[str, int] = {}
     per_round = sum(len(s) for s in steps)
     for i in range(n_rounds):
         seen_before = 0
@@ -695,6 +702,9 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
                 per[pid]["tokens"] += tok
                 by_backend[p["backend"]] += tok
                 calls += 1
+                if p["backend"] == "claude":  # the Claude limit is the one most likely to bite
+                    ck = f"{p['model']}|{p['effort']}"
+                    claude_calls[ck] = claude_calls.get(ck, 0) + 1
             seen_before += len(step)
     extra = []
     if need_scout:
@@ -706,6 +716,14 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
         per["_scout"] = {"name": "Scout", "backend": sc["backend"], "model": sc["model"], "tokens": s_tok}
         by_backend[sc["backend"]] = by_backend.get(sc["backend"], 0) + s_tok
         extra.append("Scout brief")
+        if sc["backend"] == "claude":
+            ck = f"{sc['model']}|{sc['effort']}"
+            claude_calls[ck] = claude_calls.get(ck, 0) + 1
+    if hs["review"]["facilitator"] or hs["review"]["judge"]:
+        rv = hs["review"]
+        if rv["backend"] == "claude":
+            ck = f"{rv['model']}|{rv['effort']}"
+            claude_calls[ck] = claude_calls.get(ck, 0) + n_rounds
     if hs["review"]["facilitator"] or hs["review"]["judge"]:
         calls += n_rounds
         extra.append(f"round review ×{n_rounds}")
@@ -739,5 +757,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
             "per_participant": [{k: v for k, v in p.items() if k != "base"} for p in per.values()],
             "helpers": extra, "avg_answer_tokens": avg, "tool_reads": access == "readonly",
             "read_tokens": reads,
+            "claude_calls": [{"model": k.split("|")[0], "effort": k.split("|")[1], "calls": v}
+                             for k, v in sorted(claude_calls.items(), key=lambda kv: -kv[1])],
             "measured": bool(measured),
             "quota": quota, "warnings": warnings, "quota_ok": usage.get("ok", False)}

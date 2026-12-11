@@ -967,7 +967,17 @@ function renderDecision() {
   if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
 }
 
+// Ask before a big run (more than RUN_CONFIRM_CALLS model calls) or one with a quota warning.
+const RUN_CONFIRM_CALLS = 20;
 async function runNow() {
+  const e = S.est?.data;
+  if (e && (e.calls > RUN_CONFIRM_CALLS || e.warnings.length)) {
+    const cl = claudeCallsText(e);
+    const lines = [`This run makes ${e.calls} model calls (~${Math.round(e.input_tokens / 1000)}k input tokens).`];
+    if (cl) lines.push(`Claude: ${cl}.`);
+    const msg = [...lines, ...e.warnings.map((w) => `⚠ ${w}`), "", "Run it?"].join("\n");
+    if (!confirm(msg)) return;
+  }
   await flushSave();
   await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
   S.dec.note = ""; S.dec.noteTouched = false;
@@ -980,6 +990,9 @@ function setDecMin(v) {
   try { localStorage.setItem("ld.decMin", v ? "1" : ""); } catch {}
   renderDecision();
 }
+
+// "6 × Opus 5.5 high, 2 × Haiku 5.5 medium": the Claude calls a run makes, by model and effort.
+const claudeCallsText = (e) => (e.claude_calls || []).map((c) => `${c.calls} × ${modelLabel("claude", c.model).replace(/^Claude /, "")} ${c.effort}`).join(", ");
 
 // Pre-run estimate under the round plan: calls, rough input tokens, Antigravity quota warnings.
 function loadEstimate() {
@@ -1001,12 +1014,14 @@ function loadEstimate() {
       if (!r.ok) return fail(); e = await r.json();
     } catch { return fail(); }
     if (S.est.key !== key) return;  // plan changed meanwhile
+    S.est.data = e;
     const k = (n) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
     const parts = Object.entries(e.by_backend).filter(([, v]) => v).map(([b, v]) => `${b === "agy" ? "agy" : "Claude"} ~${k(v)}`);
     const tip = e.per_participant.map((p) => `${p.name}: ~${k(p.tokens)}`).join("\n") + `\nAverage answer so far: ~${e.avg_answer_tokens} tokens`;
     const extra = [e.helpers.length ? `incl. ${e.helpers.join(", ")}` : "",
       e.read_tokens ? `~${k(e.read_tokens)} of it reading files with tools (rough)` : ""].filter(Boolean).join(" · ");
-    S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
+    const cl = claudeCallsText(e);
+    S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"}${cl ? ` (Claude: ${esc(cl)})` : ""} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
       e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("");
     const el = $("#estimate"); if (el) el.innerHTML = S.est.html;
   }, 300);

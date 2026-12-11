@@ -295,15 +295,28 @@ def delete_file(slug: str, path: str):
     return {"ok": True}
 
 
+TEXT_VIEW = {".md", ".txt", ".json", ".csv", ".log", ".py", ".js", ".ts", ".yaml", ".yml", ".toml", ".sh", ".html",
+             ".htm", ".svg", ".xml", ".css"}  # markup too: shown as source text, so it can't run
+IMAGE_VIEW = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+
+
 @app.get("/api/themes/{slug}/raw")
 def raw_file(slug: str, path: str):
     d = T.theme_dir(slug).resolve()
     p = (d / path).resolve()
     if d not in p.parents or not p.is_file() or ".git" in p.parts:
         raise HTTPException(404)
-    if p.suffix.lower() in (".md", ".txt", ".json", ".csv", ".log"):  # show in the browser, don't download
-        return FileResponse(p, media_type="text/plain; charset=utf-8")
-    return FileResponse(p)
+    # Files can come from models or the web. Anything the browser could run (HTML, SVG, ...)
+    # is downloaded, never shown on the app's origin, where it could call the API.
+    safe = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'"}
+    ext = p.suffix.lower()
+    if ext in TEXT_VIEW:  # show in the browser as plain text
+        return FileResponse(p, media_type="text/plain; charset=utf-8", headers=safe)
+    if ext in IMAGE_VIEW:
+        return FileResponse(p, media_type=IMAGE_VIEW[ext], headers=safe | {"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'"})
+    if ext == ".pdf":  # the browser's PDF viewer runs apart from the page; CSP sandbox would block it
+        return FileResponse(p, media_type="application/pdf", headers={"X-Content-Type-Options": "nosniff"})
+    return FileResponse(p, media_type="application/octet-stream", filename=p.name, headers=safe)
 
 
 @app.get("/api/themes/{slug}/outputs/{name:path}")
@@ -520,6 +533,7 @@ def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
         turn["edited"] = body.text != turn["original_text"]
     if body.dropped is not None:
         turn["dropped"] = body.dropped
+    T.backup_round(slug, n, "edit")
     T.save_round(slug, rnd)
     return turn
 
@@ -533,6 +547,7 @@ def delete_round(slug: str, n: int):
     if not rounds or rounds[-1]["n"] != n:
         raise HTTPException(400, "only the last round can be deleted")
     d = T.theme_dir(slug) / "rounds"
+    T.backup_round(slug, n, "deleted")  # rounds/ isn't in git: keep a copy in rounds/.bak/
     (d / f"round-{n:02d}.json").unlink(missing_ok=True)
     (d / f"round-{n:02d}.md").unlink(missing_ok=True)
     for f in (d / "prompts").glob(f"round-{n:02d}-*.md"):

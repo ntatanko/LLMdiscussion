@@ -19,6 +19,8 @@ import hashlib
 import os
 import re
 import shutil
+import stat
+import threading
 from pathlib import Path
 
 SANDBOX = os.environ.get("LLMD_SANDBOX") == "1"
@@ -106,6 +108,39 @@ def ensure_homes() -> None:
                     os.lchown(name, uid, gid)
 
 
+def _open_nofollow(base: Path, rel: str) -> int:
+    """Open base/rel for reading without following a symlink anywhere below base: each folder
+    is opened with O_NOFOLLOW relative to the previous one. The stage is writable by the
+    model, so a file swapped for a link after hashing can't make us copy a root-only file."""
+    parts = Path(rel).parts
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        ffd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(ffd).st_mode):
+        os.close(ffd)
+        raise OSError(f"not a regular file: {rel}")
+    return ffd
+
+
+def _copy_from_stage(work: Path, rel: str, target: Path) -> str:
+    """Copy one draft out of the stage safely; returns the hash of what was copied."""
+    h = hashlib.sha1()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.merge-tmp")
+    with os.fdopen(_open_nofollow(work, rel), "rb") as src, tmp.open("wb") as dst:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            h.update(chunk)
+            dst.write(chunk)
+    tmp.replace(target)
+    return h.hexdigest()
+
+
 def _hash(p: Path) -> str:
     h = hashlib.sha1()
     with p.open("rb") as f:
@@ -120,12 +155,24 @@ def _work_hashes(work: Path) -> dict[str, str]:
     return {str(p.relative_to(work)): _hash(p) for p in work.rglob("*") if p.is_file() and not p.is_symlink()}
 
 
+# Not copied into a turn's folder: git history, and the app's own records. The transcript
+# is already in the prompt; rounds/ would grow every round and show agy the saved prompts.
+STAGE_SKIP_TOP = {".git", "rounds", "chat.json"}
+
+
+def _stage_ignore(top: str):
+    def ignore(d: str, names: list[str]) -> set[str]:
+        skip = STAGE_SKIP_TOP if os.path.samefile(d, top) else {".git"}
+        return {n for n in names if n in skip}
+    return ignore
+
+
 def prepare_stage(src: Path, access: str, turn_id: str) -> tuple[Path, dict[str, str]]:
     """Copy the chat for one turn. Returns (stage dir, hashes of work/ files at the start)."""
     stage = STAGE_ROOT / turn_id
     if stage.exists():
         shutil.rmtree(stage)
-    shutil.copytree(src, stage, ignore=shutil.ignore_patterns(".git"), symlinks=False)
+    shutil.copytree(src, stage, ignore=_stage_ignore(str(src)), symlinks=False)
     for root, dirs, files in os.walk(stage):
         os.chown(root, 0, 0)
         os.chmod(root, 0o755)
@@ -182,13 +229,17 @@ def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> di
         if cur == h:
             continue  # the same content is already there
         if cur == baseline.get(rel):  # unchanged since the turn started (or still absent)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(work / rel, target)
+            try:
+                _copy_from_stage(work, rel, target)
+            except OSError:
+                continue  # swapped for a link or removed meanwhile: skip it
             report["written"].append(f"work/{rel}")
         else:
             alt = target.with_name(f"{target.stem}.{_who(who)}{target.suffix}")
-            alt.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(work / rel, alt)
+            try:
+                _copy_from_stage(work, rel, alt)
+            except OSError:
+                continue
             report["conflicts"].append(f"work/{rel} → work/{alt.relative_to(real)}")
     for rel, h0 in sorted(baseline.items()):
         if rel not in now:
@@ -199,12 +250,22 @@ def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> di
     return report
 
 
+_MERGE_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _merge_lock(chat: Path) -> threading.Lock:
+    with _LOCKS_GUARD:
+        return _MERGE_LOCKS.setdefault(str(chat.resolve()), threading.Lock())
+
+
 def finish_stage(stage: Path, dst: Path, access: str, baseline: dict[str, str] | None = None,
                  who: str = "model") -> dict:
     """Full mode: merge this turn's work/ changes back (see merge_work). Then drop the stage."""
     try:
         if access != "full":
             return {"written": [], "deleted": [], "conflicts": []}
-        return merge_work(stage / "work", dst / "work", baseline or {}, who)
+        with _merge_lock(dst):  # parallel turns finishing together: one merge at a time per chat
+            return merge_work(stage / "work", dst / "work", baseline or {}, who)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

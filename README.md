@@ -16,9 +16,10 @@ Then open http://localhost:8765.
 
 ## Run isolated (Docker)
 
-The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat: `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
+The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat (without `.git`, `rounds/` and `chat.json`: the transcript is already in the prompt): `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
 - **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
-- **Full agent:** only `work/` is writable, and new, changed or deleted files there are merged back into the chat after the turn. If two parallel turns change the same file, the first one wins and the other's version is saved beside it as `<name>.<participant>.<ext>`, with a note under that answer. Nothing is silently overwritten.
+- **Full agent:** only `work/` is writable, and new, changed or deleted files there are merged back into the chat after the turn. If two parallel turns change the same file, the first one wins and the other's version is saved beside it as `<name>.<participant>.<ext>`, with a note under that answer. Nothing is silently overwritten: merges of one chat run one at a time, and links in a turn's `work/` are never followed.
+- **Opening files:** text, code, HTML and SVG open as plain text; images and PDFs open in the browser; anything else downloads. Nothing from a chat runs on the app's own page.
 - **Credentials:** each CLI gets a minimal environment with an exact list of variables (`BACKEND_ENV` in `app/sandbox.py`). `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`. API keys such as `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` are never passed on, even if they are in `.env`, so turns always use your subscriptions; the app logs a note at startup when one is set.
 - **Failed turns:** in Full agent, a turn that times out, is cancelled or fails keeps none of its `work/` changes. The answer says so.
 - **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
@@ -66,6 +67,8 @@ Each chat is a folder in `chats/<slug>/`:
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
 | `rounds/setup-suggestion.json` | The last setup suggestion (see *Suggest the setup*) |
+| `rounds/setup-suggestion.raw.md` | The advisor's last answer as it came, kept even when it couldn't be used |
+| `rounds/.bak/` | A copy of a round before you edit a turn or delete the round (newest 30 kept); `rounds/` isn't in git |
 | `rounds/prompts/` | The exact prompt of every turn (also helpers and syntheses). Open it with the *prompt* link on an answer; hovering the link shows its size per section |
 | `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
 | `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
@@ -132,7 +135,7 @@ The answer is marked *via agy*. For the rest of that run, the participant goes s
 - *Full agent:* the models may also write to `work/`.
 
 The **decision bar** offers:
-- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
+- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input. It also lists the Claude calls by model and effort (e.g. "6 × Opus 5.5 high"), since the Claude limit is the one you're most likely to hit. *Run* asks first when a run makes more than 20 calls or shows a quota warning. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
 - Add files.
 - Edit participants.
 - Edit or drop any turn (edit/drop links on each card).

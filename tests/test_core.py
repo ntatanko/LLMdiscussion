@@ -689,3 +689,112 @@ def test_fallback_quota_warning_uses_the_chat_limit(monkeypatch):
     assert runner.estimate(t, 1, plan)["warnings"] == []
     t["fallback_max_used"] = 60
     assert "your 60% limit" in runner.estimate(t, 1, plan)["warnings"][0]
+
+
+def test_stage_skips_app_records_and_merge_refuses_links(tmp_path, monkeypatch):
+    import app.sandbox as SB
+    src = tmp_path / "chat"
+    for rel in ("rounds/round-01.json", "chat.json", "context/rounds/notes.md", "work/a.md"):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text("x")
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    stage, base = SB.prepare_stage(src, "readonly", "t1")
+    assert not (stage / "rounds").exists() and not (stage / "chat.json").exists()
+    assert (stage / "context/rounds/notes.md").exists() and base == {"a.md": SB._hash(src / "work/a.md")}
+    # a draft swapped for a link (or a linked folder) is never followed out of the stage
+    secret = tmp_path / "secret.txt"; secret.write_text("root only")
+    work = stage / "work"
+    (work / "sub").mkdir(); (work / "sub" / "f.md").write_text("draft")
+    report_base = SB._work_hashes(work)
+    (work / "sub" / "f.md").unlink(); (work / "sub" / "f.md").symlink_to(secret)
+    (work / "b.md").symlink_to(secret)
+    real = tmp_path / "real"; real.mkdir()
+    r = SB.merge_work(work, real, {}, "m")
+    assert not (real / "b.md").exists() and not (real / "sub" / "f.md").exists() and "work/a.md" in r["written"]
+    import pytest as _pt
+    with _pt.raises(OSError):
+        SB._open_nofollow(work, "sub/f.md")
+    (work / "sub" / "f.md").unlink(); (work / "sub").rmdir(); (work / "sub").symlink_to(tmp_path)
+    with _pt.raises(OSError):
+        SB._open_nofollow(work, "sub/secret.txt")
+    assert report_base  # (hashes were taken before the swap)
+
+
+def test_merges_of_one_chat_take_turns(tmp_path, monkeypatch):
+    import threading
+    import time as _t
+
+    import app.sandbox as SB
+    inside, peak = [0], [0]
+    def slow_merge(*a):
+        inside[0] += 1; peak[0] = max(peak[0], inside[0]); _t.sleep(0.05); inside[0] -= 1
+        return {"written": [], "deleted": [], "conflicts": []}
+    monkeypatch.setattr(SB, "merge_work", slow_merge)
+    chat = tmp_path / "chat"; chat.mkdir()
+    ths = []
+    for i in range(4):
+        st = tmp_path / f"s{i}"; st.mkdir()
+        ths.append(threading.Thread(target=SB.finish_stage, args=(st, chat, "full", {}, "m")))
+    [t.start() for t in ths]; [t.join() for t in ths]
+    assert peak[0] == 1 and not any((tmp_path / f"s{i}").exists() for i in range(4))
+
+
+def test_raw_files_that_could_run_are_not_served_as_pages():
+    from app.main import app
+    t = T.create_theme("raw")
+    d = T.theme_dir(t["slug"]) / "context"
+    for name in ("x.html", "x.svg", "x.bin", "x.png", "x.md"):
+        (d / name).write_bytes(b"<script>alert(1)</script>")
+    with TestClient(app, base_url="http://localhost") as cl:
+        get = lambda n: cl.get(f"/api/themes/{t['slug']}/raw", params={"path": f"context/{n}"})
+        for n in ("x.html", "x.svg", "x.md"):
+            r = get(n)
+            assert r.headers["content-type"].startswith("text/plain") and "sandbox" in r.headers["content-security-policy"]
+        r = get("x.bin")
+        assert r.headers["content-type"] == "application/octet-stream" and "attachment" in r.headers["content-disposition"]
+        assert get("x.png").headers["content-type"] == "image/png"
+
+
+def test_round_backups_before_edit_and_delete():
+    from app.main import app
+    t = T.create_theme("bak")
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("Claude", "orig")]})
+    with TestClient(app, base_url="http://localhost") as cl:
+        base = f"/api/themes/{t['slug']}/rounds/1"
+        assert cl.put(f"{base}/turns/claude", json={"text": "new"}).status_code == 200
+        assert cl.delete(base).json() == {"ok": True}
+    bak = sorted((T.theme_dir(t["slug"]) / "rounds" / ".bak").glob("*.json"))
+    assert [b.name.split(".")[-2] for b in bak] in (["edit", "deleted"], ["deleted", "edit"])
+    import json as _j
+    texts = sorted(_j.loads(b.read_text())["turns"][0]["text"] for b in bak)
+    assert texts == ["new", "orig"] and T.load_rounds(t["slug"]) == []
+
+
+def test_advisor_survives_odd_json_and_429_needs_http_context():
+    from app import advisor as A
+    from app.backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+    models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, [])
+    for raw in ({"rounds": {"a": {"steps": {"x": ["A"]}}}}, {"rounds": "x", "participants": "y", "helpers": [1], "why": [2]},
+                {"participants": {"1": {"name": "A"}, "2": {"name": "B"}}, "rounds": [{"steps": [["A"], "B"]}]}):
+        A.normalize(raw, models, [])
+    with pytest.raises(ValueError):
+        A.parse_json("[1, 2]")
+    assert not runner.is_limit_error("claude exited with code 1: File x.py, line 429, in run")
+    assert runner.is_limit_error("API Error: 429 Too Many Requests") and runner.is_limit_error("HTTP status 429")
+
+
+def test_text_cache_sees_changes(tmp_path):
+    f = tmp_path / "a.txt"; f.write_text("one")
+    assert T.read_text_for_prompt(f) == "one" and T.read_text_for_prompt(f) == "one"
+    f.write_text("three")
+    assert T.read_text_for_prompt(f) == "three"
+
+
+def test_estimate_lists_claude_calls_by_model(monkeypatch):
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
+    t = T.create_theme("est-calls")
+    plan = [[p["id"]] for p in t["participants"]]
+    e = runner.estimate(t, 3, plan)
+    cl = [p for p in t["participants"] if p["backend"] == "claude"]
+    assert sum(c["calls"] for c in e["claude_calls"]) == 3 * len(cl)

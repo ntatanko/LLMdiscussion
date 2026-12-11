@@ -103,8 +103,8 @@ class Backend:
             got_done = True
         finally:
             procs.discard(proc)
-            if proc.returncode is None:
-                kill_proc(proc)
+            # always end the whole process group: a CLI that exited may leave tool or MCP children behind
+            kill_proc(proc)
             await err_task
         if not got_done:
             err = b"".join(stderr_chunks).decode(errors="replace").strip()
@@ -114,8 +114,19 @@ class Backend:
                 yield Event("error", f"{self.name} exited with code {proc.returncode}: {err[-2000:]}")
 
 
-def kill_proc(proc: asyncio.subprocess.Process) -> None:
+def kill_proc(proc: asyncio.subprocess.Process, grace_s: float = 5.0) -> None:
+    """SIGTERM the CLI's process group, then SIGKILL whatever is still there after grace_s."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
+        return
+
+    def hard_kill():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        asyncio.get_running_loop().call_later(grace_s, hard_kill)
+    except RuntimeError:  # no loop (called from a thread): TERM only
         pass
