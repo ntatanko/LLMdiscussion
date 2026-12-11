@@ -503,7 +503,7 @@ function advisorModelOpts() {
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
 }
 function advisorSpec() {
-  const d = S.catalog.advisor_default || { backend: "claude", model: "claude-opus-5-5", effort: "high" };
+  const d = S.catalog.advisor_default || { backend: "claude", model: "claude-sonnet-5-5", effort: "high" };
   let v = {}; try { v = JSON.parse(localStorage.getItem("ld.advisor") || "{}"); } catch {}
   const sp = { ...d, ...v };
   if (!models(sp.backend).some((m) => m.id === sp.model)) Object.assign(sp, d);

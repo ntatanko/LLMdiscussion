@@ -20,7 +20,7 @@ from .themes import list_files, read_text_for_prompt, theme_dir
 SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
 RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came, kept so a paid-for call is never lost
 PASTE_LIMIT = 60_000  # chars of file text pasted into the advisor prompt; above this it reads with tools
-DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-opus-5-5", "effort": "high"}
+DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "high"}
 ACCESS_MODES = {
     "readonly": "Hybrid: pinned files are pasted; models can open and search the other files with read-only tools.",
     "paste": "Paste only: only pinned files, pasted into the prompt. No tools. Cheapest and most predictable.",

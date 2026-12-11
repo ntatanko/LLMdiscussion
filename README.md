@@ -101,7 +101,7 @@ A preset sets the number of participants: one per role. Applying it keeps your f
 
 **Save as preset** (next to the preset dropdown) saves the current participants, with their names, roles, role prompts, CLI, model and effort, under a name you choose. Saved presets appear under "My presets" in the same dropdown for every chat and are stored in `chats/.presets.json`. Applying one recreates the whole lineup. Saving under an existing name asks to overwrite it, and "Delete preset" removes the saved preset that is currently shown (chats are not changed). The dropdown shows a preset's name while the participants still match it, and "Custom" otherwise.
 
-**Suggest the setup** (Setup tab, below the files): after you write the topic and add files, one model call (Opus 5.5 high by default; any Claude or Gemini model) reads them and proposes the whole setup:
+**Suggest the setup** (Setup tab, below the files): after you write the topic and add files, one model call (Sonnet 5.5 high by default; you can pick any Claude or Gemini model, e.g. Opus for an unusual or high-stakes chat) reads them and proposes the whole setup:
 - questions for you, whose answers would change the setup; answer any and click *Update suggestion with my answers* to get a revised suggestion;
 - the questions the discussion should answer, chat instructions, participants (model, effort, role, adapted role prompt), helpers, a plan for each round with its goal, how many rounds to run before pausing, file access, pinned files and token savers;
 - a short reason for each part, a rough cost note and which synthesis to write at the end.
