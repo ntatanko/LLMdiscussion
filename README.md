@@ -64,6 +64,7 @@ Each chat is a folder in `chats/<slug>/`:
 | `work/` | Drafts the models write in *Full agent* mode |
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
+| `rounds/setup-suggestion.json` | The last setup suggestion (see *Suggest the setup*) |
 | `rounds/prompts/` | The exact prompt of every turn (also helpers and syntheses). Open it with the *prompt* link on an answer; hovering the link shows its size per section |
 | `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
 | `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
@@ -95,6 +96,13 @@ Each answer shows the tokens it read (how many came from cache) and wrote, and e
 A preset sets the number of participants: one per role. Applying it keeps your first participants and their models, adds new ones (alternating Claude and Gemini) or removes extra ones, and puts new participants into the round plan.
 
 **Save as preset** (next to the preset dropdown) saves the current participants, with their names, roles, role prompts, CLI, model and effort, under a name you choose. Saved presets appear under "My presets" in the same dropdown for every chat and are stored in `chats/.presets.json`. Applying one recreates the whole lineup. Saving under an existing name asks to overwrite it, and "Delete preset" removes the saved preset that is currently shown (chats are not changed). The dropdown shows a preset's name while the participants still match it, and "Custom" otherwise.
+
+**Suggest the setup** (Setup tab, below the files): after you write the topic and add files, one model call (Opus 5.5 high by default; any Claude or Gemini model) reads them and proposes the whole setup:
+- questions for you, whose answers would change the setup; answer any and click *Update suggestion with my answers* to get a revised suggestion;
+- the questions the discussion should answer, chat instructions, participants (model, effort, role, adapted role prompt), helpers, a plan for each round with its goal, how many rounds to run before pausing, file access, pinned files and token savers;
+- a short reason for each part, a rough cost note and which synthesis to write at the end.
+
+The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. Small file sets (up to about 60k characters) are pasted into the advisor's prompt; larger ones it reads with read-only tools.
 
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
 - *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.

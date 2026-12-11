@@ -24,6 +24,7 @@ from .prompts import DEFAULT_SAVERS
 from .sandbox import SANDBOX, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
+from . import advisor as ADV
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -85,6 +86,7 @@ async def catalog(refresh: bool = False):
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
         "themes_dir": T.display_path(T.THEMES_DIR),
         "sandbox": SANDBOX,
+        "advisor_default": ADV.DEFAULT_ADVISOR,
     }
 
 
@@ -418,6 +420,63 @@ async def scout(slug: str):
     except runner.Busy:
         raise HTTPException(409, "already running")
     return {"ok": True}
+
+
+class SuggestBody(BaseModel):
+    backend: Literal["claude", "agy"] = "claude"
+    model: str = "claude-opus-5-5"
+    effort: str = "high"
+    answers: list[dict] | None = None  # [{q, a}]: revise the last suggestion with these answers
+
+
+@app.post("/api/themes/{slug}/suggest")
+async def suggest(slug: str, body: SuggestBody):
+    """Ask a model to suggest the whole setup from the topic and files (runs in the background)."""
+    _theme_or_404(slug)
+    answers = [{"q": str(a.get("q", ""))[:2000], "a": str(a.get("a", ""))[:5000]} for a in body.answers or []]
+    try:
+        runner.start_advisor(slug, {"backend": body.backend, "model": body.model, "effort": body.effort}, answers)
+    except runner.Busy:
+        raise HTTPException(409, "already running")
+    return {"ok": True}
+
+
+@app.get("/api/themes/{slug}/suggestion")
+def get_suggestion(slug: str):
+    _theme_or_404(slug)
+    p = T.theme_dir(slug) / ADV.SUGGESTION
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+@app.delete("/api/themes/{slug}/suggestion")
+def drop_suggestion(slug: str):
+    _theme_or_404(slug)
+    (T.theme_dir(slug) / ADV.SUGGESTION).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+class ApplyBody(BaseModel):
+    parts: list[str]
+    answers: list[dict] | None = None
+
+
+@app.post("/api/themes/{slug}/suggestion/apply")
+def apply_suggestion(slug: str, body: ApplyBody):
+    """Write the chosen parts of the saved suggestion into the chat settings."""
+    theme = _theme_or_404(slug)
+    p = T.theme_dir(slug) / ADV.SUGGESTION
+    if not p.exists():
+        raise HTTPException(404, "no suggestion")
+    if {"participants", "access"} & set(body.parts):
+        _not_busy(slug)
+    sug = json.loads(p.read_text())
+    # answers given before a revision belong to questions the new suggestion no longer asks: keep them too
+    answers = {a["q"]: a for a in [*(sug.get("answers") or []), *(body.answers or [])] if str(a.get("a", "")).strip()}
+    theme = ADV.apply(theme, sug, body.parts, list(answers.values()))
+    T.save_theme(theme)
+    sug["applied"] = sorted(set(sug.get("applied", [])) | set(body.parts))
+    p.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
+    return theme
 
 
 @app.post("/api/themes/{slug}/cancel")

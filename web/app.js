@@ -127,7 +127,8 @@ async function openTheme(slug) {
 }
 
 async function refresh() {
-  S.d = await api("GET", `/api/themes/${encodeURIComponent(S.slug)}`);
+  const slug = encodeURIComponent(S.slug);
+  [S.d, S.sug] = await Promise.all([api("GET", `/api/themes/${slug}`), api("GET", `/api/themes/${slug}/suggestion`)]);
   for (const l of S.d.live) S.live[l.turn_id] = l;
 }
 
@@ -148,7 +149,7 @@ function connect() {
         break;
       case "delta": {
         const l = S.live[ev.turn_id]; if (!l) break;
-        l.text += ev.text; paintLive(ev.turn_id);
+        l.text += ev.text; paintLive(ev.turn_id); paintAdvisor();
         break;
       }
       case "reset": {  // e.g. falling back from the claude CLI to agy: clear the partial text
@@ -158,9 +159,12 @@ function connect() {
       }
       case "tool": {
         const l = S.live[ev.turn_id]; if (!l) break;
-        l.tools.push(ev.text); paintLive(ev.turn_id);
+        l.tools.push(ev.text); paintLive(ev.turn_id); paintAdvisor();
         break;
       }
+      case "suggestion":
+        await refresh(); S.advAnswers = null; renderSetup();
+        break;
       case "turn_end":
         delete S.live[ev.turn.id];
         // in a parallel step the round is saved only when the whole step ends: keep the answer visible
@@ -256,6 +260,7 @@ function renderSetup() {
           <span><b>${l}</b><span class="muted">${d}</span></span></label>`).join("")}</div>
       ${!S.catalog.sandbox && t.access !== "paste" && t.participants.some((p) => p.backend === "agy") ? `<p class="warn-note">⚠ Running outside Docker: read-only isn't enforced for agy (Gemini). It could write files outside this chat. Use Docker, or <b>Paste only</b>, for files you don't fully trust.</p>` : ""}
     </div>
+    ${advisorCard(t)}
     <div class="card">
       <h2>Run settings</h2>
       <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
@@ -307,6 +312,7 @@ function pCard(p, i) {
 
 function wireSetup() {
   const t = S.d.theme;
+  wireAdvisor();
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
@@ -487,6 +493,120 @@ function saversCard(t) {
     <label class="inline saver">Digest written by <select data-saver="digest_model">${opts(dmOpts, dm)}</select> <span class="muted">at low effort</span></label>
     ${log ? `<p class="muted">Last digest: rounds 1–${log.upto} by ${esc(log.by)}, ${kt(log.usage?.input_tokens)} in · ${kt(log.usage?.output_tokens)} out.</p>` : ""}
   </div>`;
+}
+
+// ----- setup advisor: a model suggests the whole setup from the topic and files -----
+const PART_LABELS = { brief: "Questions to answer → topic", instructions: "Chat instructions", participants: "Participants",
+  rounds: "Round plan", helpers: "Helpers", token_savers: "Token savers", access: "File access", pinned: "Pinned files" };
+function advisorModelOpts() {
+  return [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
+    ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
+}
+function advisorSpec() {
+  const d = S.catalog.advisor_default || { backend: "claude", model: "claude-opus-5-5", effort: "high" };
+  let v = {}; try { v = JSON.parse(localStorage.getItem("ld.advisor") || "{}"); } catch {}
+  const sp = { ...d, ...v };
+  if (!models(sp.backend).some((m) => m.id === sp.model)) Object.assign(sp, d);
+  const ef = efforts(sp.backend, sp.model); if (!ef.includes(sp.effort)) sp.effort = ef.includes("high") ? "high" : ef[ef.length - 1];
+  return sp;
+}
+const advRunning = () => S.d.busy && /^Advisor/.test(S.d.activity || "");
+function paintAdvisor() {
+  const el = $("#adv-progress"); if (!el) return;
+  const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor"); if (!l) return;
+  el.innerHTML = `${l.tools.slice(-3).map((x) => `<div>⚙ ${esc(x)}</div>`).join("")}<div>${l.text ? `Writing the suggestion… ${l.text.length.toLocaleString()} characters` : "Thinking…"}</div>`;
+}
+function advisorCard(t) {
+  const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
+  const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context");
+  const head = `<div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+      <h2 class="grow" style="margin:0">✨ Suggest the setup</h2>
+      <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${opts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>
+      <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
+      <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? "One call; nothing changes until you apply it" : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
+    </div>`;
+  if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">Starting…</div></div>`;
+  if (!sug) return `<div class="card span2 advisor">${head}
+    <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
+  const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
+  const applied = new Set(sug.applied || []);
+  const box = (part, body, whyKey) => `<div class="adv-sec">
+      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${applied.has(part) ? "" : "checked"}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ""}</label>
+      ${body}${whyKey ? why(whyKey) : ""}</div>`;
+  const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
+  const ps = sug.participants || [];
+  const pname = (n) => esc(n);
+  const H = sug.helpers || {}, sc = H.scout || {}, rv = H.review || {};
+  const u = sug.usage || {};
+  const secs = [];
+  if (sug.discussion_questions.length) secs.push(box("brief", `<ol class="adv-list">${sug.discussion_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>
+      <p class="muted">Added to the topic under “Questions to answer”${sug.questions_for_moderator.length ? ", with your answers to the questions above" : ""}.</p>`));
+  if (sug.instructions) secs.push(box("instructions", `<pre class="adv-pre">${esc(sug.instructions)}</pre><p class="muted">Replaces the current chat instructions.</p>`));
+  if (ps.length) secs.push(box("participants", `<table class="adv-table"><tr><th>Name</th><th>Model · effort</th><th>Role</th><th>Why</th></tr>
+      ${ps.map((p) => `<tr><td class="${p.backend}"><b>${esc(p.name)}</b></td><td>${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)}</td>
+        <td title="${esc(p.role_prompt)}">${esc(S.catalog.roles[p.role]?.label || p.role)}${p.role === "custom" || p.role_prompt !== S.catalog.roles[p.role]?.prompt ? " <span class=muted>(adapted)</span>" : ""}</td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
+      <p class="muted">Replaces the current participants. Hover a role to see its prompt.</p>`, "panel"));
+  if ((sug.rounds || []).length) secs.push(box("rounds", `<ol class="adv-list">${sug.rounds.map((r) => `<li>${r.steps.map((st) => st.map(pname).join(" ‖ ")).join(" → ")}${r.goal ? ` <span class="muted">— ${esc(r.goal)}</span>` : ""}</li>`).join("")}</ol>
+      <p class="muted">Pause for your decision after ${sug.pause_after} round${sug.pause_after > 1 ? "s" : ""}. ‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
+  secs.push(box("helpers", `<ul class="adv-list">
+      <li>Scout: ${sc.enabled ? `on · ${esc(modelLabel(sc.backend, sc.model))} · ${esc(sc.effort)} · ${sc.max_words} words${sc.brief_only ? " · participants use only the brief" : ""}` : "off"}</li>
+      <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`, "helpers"));
+  secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}</p>`, "access"));
+  secs.push(box("pinned", `<p>${sug.pinned.length ? sug.pinned.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none"}</p>`));
+  const ts = sug.token_savers || {};
+  secs.push(box("token_savers", `<p class="muted">lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}</p>`));
+  return `<div class="card span2 advisor">${head}
+    <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
+    ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
+    ${sug.warnings?.length ? `<p class="warn-note">⚠ ${sug.warnings.map(esc).join("<br>")}</p>` : ""}
+    ${sug.questions_for_moderator.length ? `<div class="adv-sec adv-qs"><b>Questions for you</b> <span class="muted">· optional: answer any, then update the suggestion</span>
+      ${sug.questions_for_moderator.map((q, i) => `<label>${i + 1}. ${esc(q)}<textarea data-ans="${i}" rows="1" placeholder="Your answer">${esc(ans[i])}</textarea></label>`).join("")}
+      <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion with my answers</button></div>` : ""}
+    <div class="adv-grid">${secs.join("")}</div>
+    ${why("cost")}
+    ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by ${esc(sug.synthesis.by)}.</p>` : ""}
+    <div class="row" style="gap:8px;margin-top:12px">
+      <button id="adv-apply" class="primary" ${busy ? "disabled" : ""}>Apply selected</button>
+      <button class="link" id="adv-all">select all</button><button class="link" id="adv-none">none</button>
+      <span class="grow"></span>
+      <button id="adv-drop" class="danger">Discard suggestion</button>
+    </div>
+  </div>`;
+}
+function wireAdvisor() {
+  const m = $("#adv-model"); if (!m) return;
+  const store = (sp) => { try { localStorage.setItem("ld.advisor", JSON.stringify(sp)); } catch {} };
+  m.onchange = () => { const [backend, model] = m.value.split(":"); store({ ...advisorSpec(), backend, model }); renderSetup(); };
+  $("#adv-effort").onchange = (e) => { store({ ...advisorSpec(), effort: e.target.value }); };
+  const go = async (answers) => {
+    await flushSave();
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggest`, { ...advisorSpec(), answers });
+    await refresh(); renderSetup(); renderDecision();
+  };
+  const answers = () => (S.sug?.questions_for_moderator || []).map((q, i) => ({ q, a: S.advAnswers?.[i] || "" }));
+  $("#adv-run").onclick = () => go(null);
+  document.querySelectorAll("[data-ans]").forEach((el) => {
+    const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
+    fit(); el.oninput = () => { S.advAnswers[+el.dataset.ans] = el.value; fit(); };
+  });
+  if ($("#adv-update")) $("#adv-update").onclick = () => go(answers());
+  if (!$("#adv-apply")) return;
+  const boxes = () => [...document.querySelectorAll("[data-part]")];
+  $("#adv-all").onclick = () => boxes().forEach((b) => { b.checked = true; });
+  $("#adv-none").onclick = () => boxes().forEach((b) => { b.checked = false; });
+  $("#adv-apply").onclick = async () => {
+    const parts = boxes().filter((b) => b.checked).map((b) => b.dataset.part);
+    if (!parts.length) return;
+    if (parts.includes("participants") && S.d.rounds.length && !confirm("Replace the participants? Earlier rounds keep their answers.")) return;
+    await flushSave();
+    S.d.theme = await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggestion/apply`, { parts, answers: answers() });
+    if (parts.includes("participants") || parts.includes("rounds")) { S.plan = null; delete S.dec.sugFor; }
+    await refresh(); renderSetup(); renderDecision();
+  };
+  $("#adv-drop").onclick = async () => {
+    await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/suggestion`);
+    S.advAnswers = null; await refresh(); renderSetup();
+  };
 }
 
 function helpersCard(t) {
@@ -695,12 +815,23 @@ function renderDecision() {
   const nR = S.d.rounds.length;
   ensurePlan();
   const ps = t.participants, nStepsMax = ps.length;
+  const sr = t.suggested_rounds?.[nR];  // the applied setup suggestion has a plan for this round
+  if (sr && S.dec.sugFor !== nR) {
+    S.plan = {}; ps.forEach((p) => { S.plan[p.id] = 0; });
+    sr.plan.forEach((step, k) => step.forEach((pid) => { if (pid in S.plan) S.plan[pid] = k + 1; }));
+    if (!Object.values(S.plan).some((v) => v > 0)) { S.plan = null; ensurePlan(); }
+    if (nR === 0 && t.suggested_pause) S.dec.rounds = t.suggested_pause;
+  }
   const steps = planSteps();
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
   const lastQ = S.d.rounds[nR - 1]?.review?.questions;
   if (lastQ && !S.dec.noteTouched && !S.dec.note && S.dec.prefilledFor !== nR) {
     S.dec.note = "Facilitator's questions for this round:\n" + lastQ;  // editable suggestion
     S.dec.prefilledFor = nR;
+  }
+  if (sr && S.dec.sugFor !== nR) {
+    S.dec.sugFor = nR;
+    if (sr.note && !S.dec.noteTouched) S.dec.note = `Goal of round ${nR + 1}: ${sr.note}` + (S.dec.note ? `\n\n${S.dec.note}` : "");
   }
   const synthOpts = [
     ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),

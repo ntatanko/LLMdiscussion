@@ -533,3 +533,62 @@ def test_estimate_counts_calls_and_warns(monkeypatch):
     # later turns cost more: round 2 carries round 1's answers
     one = runner.estimate(t, 1, [[a["id"]], [b["id"]]])
     assert e["input_tokens"] > 2 * one["input_tokens"]
+
+
+def test_advisor_checks_and_applies_a_suggestion(monkeypatch):
+    from app import advisor as A
+
+    t = T.create_theme("Advisor test", "Pick a database")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "req.md").write_text("Must handle 10k writes/s.")
+    models = {"claude": {"claude-opus-5-5": ["low", "medium", "high"], "claude-haiku-5-5": ["low", "medium"]},
+              "agy": {"gemini-4-neon": ["low", "high"]}}
+    prompt, access = A.build_advisor_prompt(t, models)
+    assert access == "paste" and "10k writes/s" in prompt and "`gemini-4-neon`" in prompt
+
+    answer = """Here you go:
+```json
+{"summary": "Choose a DB.", "questions_for_moderator": ["Budget?"], "discussion_questions": ["Which DB?", "Why?"],
+ "instructions": "Be brief.", "access": "paste", "pinned": ["context/req.md", "context/nope.md"],
+ "participants": [
+   {"name": "Architect", "backend": "claude", "model": "claude-opus-5-5", "effort": "xhigh", "role": "proposer", "why": "depth"},
+   {"name": "Skeptic", "backend": "claude", "model": "gemini-4-neon", "effort": "high", "role": "critic"},
+   {"name": "Checker", "backend": "agy", "model": "gpt-9", "effort": "low", "role": "wizard"}],
+ "rounds": [{"steps": [["Architect", "Skeptic"], ["checker", "Ghost"]], "goal": "independent views"}],
+ "pause_after": 2,
+ "helpers": {"scout": {"enabled": true, "model": "claude-haiku-5-5", "effort": "max"}},
+ "token_savers": {"auto_paste_kb": 99999},
+ "synthesis": {"template": "decision", "by": "architect"}}
+```"""
+    sug = A.normalize(A.parse_json(answer), models, [f["path"] for f in T.list_files(t["slug"])])
+    p = {x["name"]: x for x in sug["participants"]}
+    assert p["Architect"]["effort"] == "high"                       # xhigh isn't offered: nearest valid
+    assert p["Skeptic"]["backend"] == "agy"                         # model found under the other CLI
+    assert p["Checker"]["role"] == "custom" and p["Checker"]["model"] == "gemini-4-neon"
+    assert sug["pinned"] == ["context/req.md"] and sug["warnings"]
+    assert sug["rounds"] == [{"steps": [["Architect", "Skeptic"], ["Checker"]], "goal": "independent views"}]
+    assert sug["helpers"]["scout"]["effort"] == "medium" and sug["token_savers"]["auto_paste_kb"] == 2000
+    assert sug["synthesis"] == {"template": "decision", "by": "Architect"}
+
+    sug["answers"] = [{"q": "Old question?", "a": "Old answer"}, {"q": "Skipped?", "a": ""}]  # from before a revision
+    (d / A.SUGGESTION).write_text(__import__("json").dumps(sug))
+    from app.main import app
+    c = TestClient(app)
+    assert c.get(f"/api/themes/{t['slug']}/suggestion").json()["summary"] == "Choose a DB."
+    r = c.post(f"/api/themes/{t['slug']}/suggestion/apply",
+               json={"parts": ["brief", "participants", "rounds", "helpers", "pinned"],
+                     "answers": [{"q": "Budget?", "a": "Small"}]})
+    th = r.json()
+    assert [x["name"] for x in th["participants"]] == ["Architect", "Skeptic", "Checker"]
+    ids = {x["name"]: x["id"] for x in th["participants"]}
+    assert th["round_plan"] == [[ids["Architect"], ids["Skeptic"]], [ids["Checker"]]]
+    assert th["suggested_rounds"][0]["note"] == "independent views" and th["suggested_pause"] == 2
+    assert "1. Which DB?" in th["brief"] and "**Budget?** Small" in th["brief"] and "**Old question?** Old answer" in th["brief"]
+    assert "Skipped?" not in th["brief"]
+    assert th["helpers"]["scout"]["enabled"] and th["pinned"] == ["context/req.md"]
+    assert th["instructions"] == ""                                  # not selected: unchanged
+    # applying again replaces the added block instead of stacking it
+    th = c.post(f"/api/themes/{t['slug']}/suggestion/apply", json={"parts": ["brief"]}).json()
+    assert th["brief"].count("## Questions to answer") == 1 and th["brief"].count("Old answer") == 1
+    assert c.delete(f"/api/themes/{t['slug']}/suggestion").status_code == 200
+    assert c.get(f"/api/themes/{t['slug']}/suggestion").json() is None

@@ -429,6 +429,49 @@ def start_scout(slug: str) -> None:
     h.task = asyncio.create_task(_job(slug, lambda: _run_scout(slug), "awaiting_decision"))
 
 
+async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> None:
+    """Setup advisor: reads the topic and files, saves a checked suggestion to rounds/setup-suggestion.json."""
+    import json
+
+    from . import advisor as A
+    from .backends.agy_cli import list_agy_families
+    from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+
+    h = hub(slug)
+    theme = T.load_theme(slug)
+    d = T.theme_dir(slug)
+    h.activity = "Advisor is reading the topic and files"
+    fams = await asyncio.to_thread(list_agy_families, False)
+    models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
+    prev_path = d / A.SUGGESTION
+    previous = json.loads(prev_path.read_text()) if answers and prev_path.exists() else None
+    prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous)
+    t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access)
+    await asyncio.to_thread(enforce_access, slug, access, "advisor")
+    _require_ok(h, t, "Setup suggestion")
+    try:
+        raw = A.parse_json(t["text"])
+    except (ValueError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"Setup suggestion not usable: {e}") from e
+    sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)])
+    sug |= {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
+            "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "answers": answers or []}
+    prev_path.parent.mkdir(exist_ok=True)
+    prev_path.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
+    h.publish({"type": "suggestion"})
+
+
+def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None) -> None:
+    h = hub(slug)
+    if h.busy:
+        raise Busy()
+    h.cancelled = False
+    status = T.load_theme(slug).get("status", "idle")  # suggesting doesn't change where the chat is
+    h.activity = "Advisor is reading the topic and files"  # set now, so the first refresh shows progress
+    h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers), status))
+
+
 async def _job(slug: str, coro_factory, final_status: str) -> None:
     h = hub(slug)
     theme = T.load_theme(slug)

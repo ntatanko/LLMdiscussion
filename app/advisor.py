@@ -1,0 +1,347 @@
+"""Setup advisor: one model call that reads the topic and files and suggests the whole setup.
+
+It proposes questions for the moderator, the questions the discussion should answer, chat
+instructions, participants (models, efforts, roles), helpers, token savers, file access, pinned
+files and a plan for each round, each with a short reason. The answer is checked against the real
+model, effort and role lists before the UI shows it; nothing changes until the moderator applies it.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+
+from .helpers import BRIEF, DEFAULT_HELPERS
+from .model_info import EFFORT_INFO, info_for
+from .prompts import DEFAULT_SAVERS, savers
+from .roles import ROLES, SYNTH_TEMPLATES
+from .themes import list_files, read_text_for_prompt, theme_dir
+
+SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
+PASTE_LIMIT = 60_000  # chars of file text pasted into the advisor prompt; above this it reads with tools
+DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-opus-5-5", "effort": "high"}
+ACCESS_MODES = {
+    "readonly": "Hybrid: pinned files are pasted; models can open and search the other files with read-only tools.",
+    "paste": "Paste only: only pinned files, pasted into the prompt. No tools. Cheapest and most predictable.",
+    "full": "Full agent: models may read everything and write drafts to work/ (committed to git).",
+}
+PARTS = ("brief", "instructions", "participants", "rounds", "helpers", "token_savers", "access", "pinned")
+
+
+def catalog_models(claude_models: list[dict], claude_efforts: list[str], agy_families: list[dict]) -> dict:
+    """backend -> {model id: [efforts]}, the lists the suggestion is checked against."""
+    return {
+        "claude": {m["id"]: list(claude_efforts) for m in claude_models},
+        "agy": {f["id"]: (f["efforts"] or ["default"]) for f in agy_families if "orchestrator" not in f["id"]},
+    }
+
+
+def _models_text(models: dict) -> str:
+    rows = []
+    for be, ms in models.items():
+        cli = "claude CLI (uses the Claude subscription)" if be == "claude" else "agy CLI (Antigravity quota)"
+        for mid, efs in ms.items():
+            i = info_for(mid) or {}
+            extra = f" Good for: {i['good_for']} Speed: {i.get('speed', '?')}. Token use: {i.get('tokens_label', '?')}." if i else ""
+            rows.append(f"- backend `{be}`, model `{mid}` ({cli}); efforts: {', '.join(efs)}.{extra}")
+    return "\n".join(rows)
+
+
+def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None = None,
+                         previous: dict | None = None) -> tuple[str, str]:
+    """Return (prompt, access). Small file sets are pasted; larger ones are read with tools."""
+    d = theme_dir(theme["slug"])
+    files = list_files(theme["slug"])
+    texts = {f["path"]: read_text_for_prompt(d / f["path"]) for f in files}
+    total = sum(len(t) for t in texts.values())
+    access = "paste" if total <= PASTE_LIMIT else "readonly"
+    listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files) or "(no files)"
+    if access == "paste":
+        body = "\n\n".join(f"### `{p}`\n```\n{t}\n```" for p, t in texts.items() if t.strip())
+        files_part = f"## Files (full text below)\n{listing}\n\n{body}" if body else f"## Files\n{listing}"
+    else:
+        files_part = (f"## Files (about {total:,} characters: too many to paste)\n{listing}\n\n"
+                      "Open and search the ones that matter with your read-only tools; skim the rest.")
+    roles = "\n".join(f"- `{k}` ({v['label']}): {v['prompt']}" for k, v in ROLES.items() if k != "custom")
+    efforts = "\n".join(f"- {k}: {v}" for k, v in EFFORT_INFO.items())
+    access_txt = "\n".join(f"- `{k}`: {v}" for k, v in ACCESS_MODES.items())
+    sv = savers(theme)
+    qa = ""
+    if answers:
+        rows = "\n".join(f"- Q: {a.get('q', '')}\n  A: {a.get('a', '').strip() or '(not answered)'}" for a in answers)
+        qa = f"\n## The moderator's answers to your earlier questions\n{rows}\n"
+    prev = ""
+    if previous:
+        keep = {k: previous.get(k) for k in ("summary", "participants", "rounds", "helpers") if previous.get(k)}
+        prev = f"\n## Your previous suggestion (revise it using the answers)\n```json\n{json.dumps(keep, ensure_ascii=False, indent=1)[:12000]}\n```\n"
+    cur = [{k: p.get(k) for k in ("name", "backend", "model", "effort", "role")} for p in theme.get("participants", [])]
+    prompt = f"""# Suggest a discussion setup
+
+You are the setup advisor of "LLM Discussion", an app where a human moderator runs a discussion between AI models (Claude through the claude CLI, Gemini through the agy CLI) on a topic, round by round. Every turn is a fresh call: each participant gets its role prompt, the topic, the chat instructions, the pinned files and the transcript so far. Between batches of rounds the moderator reads the answers, can add a note, and decides what happens next. At the end one model writes a synthesis.
+
+Read the topic and the files, then propose the whole setup. Fit the panel to the task: what expertise and which kinds of disagreement will produce the best answer, how deep the reasoning must be, and how much it costs. Use few participants and low efforts where they are enough; spend on depth only where the topic needs it. Mix Claude and Gemini when independent views matter.
+
+## Chat title
+{theme.get('title', '')}
+
+## Topic / question (written by the moderator)
+{theme.get('brief') or '(empty: infer the task from the title and files)'}
+
+## Current chat instructions
+{theme.get('instructions') or '(none)'}
+
+{files_part}
+{qa}{prev}
+## Current participants
+{json.dumps(cur, ensure_ascii=False)}
+
+## What you can choose from
+
+### Models (use these exact ids)
+{_models_text(models)}
+
+### Efforts
+{efforts}
+
+### Role presets (use the key; or `custom` with your own role_prompt)
+{roles}
+
+### File access modes
+{access_txt}
+
+### Helpers (cheap models around the discussion)
+- Scout: before round 1 reads large context once and writes a pinned brief, so participants don't explore the files every turn. Worth it when the files are large (more than about {sv['auto_paste_kb']} KB of text); pointless for small ones. `brief_only` = participants get only the brief (cheapest; add a Fact-checker if claims must be checked against the files).
+- Round reviewer, after each round: `facilitator` lists agreements, open points and 2–3 questions that become the next round's note; `judge` says whether another round would add anything, and with `stop_on_converge` stops a multi-round run early.
+- Helpers should use cheap models (e.g. claude-haiku-5-5 or a low-cost Gemini) at low or medium effort.
+
+### Token savers
+lean_system (short system prompt for Claude; keep true unless the task is coding inside the files), auto_paste_kb (paste all files when their text is at most this many KB), auto_digest (compress old rounds), digest_threshold (tokens), keep_rounds (last N rounds kept word for word).
+
+### Rounds
+Each round has a plan of steps: participants in the same step answer in parallel (independently); later steps see earlier answers. Parallel first rounds give independent views; sequential rounds let them respond to each other. A Fact-checker or Judge usually goes in the last step. `pause_after` is how many rounds run before the moderator decides again.
+
+## Answer format
+Answer with ONE JSON object in a ```json fenced block, nothing else after it:
+```json
+{{
+  "summary": "2-4 sentences: how you understand the task and what a good outcome is",
+  "questions_for_moderator": ["questions whose answers would change the setup or the discussion, most important first (0-6)"],
+  "discussion_questions": ["the concrete questions the discussion must answer (3-8)"],
+  "instructions": "standing rules for every turn (language, length, format, evidence, what to avoid); keep anything useful from the current instructions",
+  "access": "readonly | paste | full",
+  "pinned": ["paths from the file list to paste into every prompt"],
+  "participants": [
+    {{"name": "short display name", "backend": "claude | agy", "model": "exact id", "effort": "one of its efforts",
+      "role": "role key or custom", "role_prompt": "only if custom or to adapt the preset to this topic", "why": "one sentence"}}
+  ],
+  "rounds": [
+    {{"steps": [["names answering in parallel"], ["next step"]], "goal": "what this round is for (becomes the moderator note)"}}
+  ],
+  "pause_after": 1,
+  "helpers": {{
+    "scout": {{"enabled": false, "backend": "claude", "model": "claude-haiku-5-5", "effort": "medium", "max_words": 1500, "brief_only": false}},
+    "review": {{"facilitator": false, "judge": false, "stop_on_converge": true, "backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}}
+  }},
+  "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": 8000, "keep_rounds": 2}},
+  "synthesis": {{"template": "summary | decision | actions", "by": "participant name"}},
+  "why": {{"panel": "why these participants, models and efforts", "rounds": "why this round plan", "helpers": "why these helpers", "access": "why this access and pinning", "cost": "rough cost: calls per round and which are expensive"}}
+}}
+```
+2 to 6 participants, unique names. Don't modify any file.
+"""
+    return prompt, access
+
+
+# ---------- parse and check ----------
+
+def parse_json(text: str) -> dict:
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    for cand in reversed(blocks) if blocks else []:
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+    i, j = text.find("{"), text.rfind("}")
+    if i >= 0 and j > i:
+        return json.loads(text[i:j + 1])
+    raise ValueError("no JSON object in the answer")
+
+
+def _effort(want: str, efs: list[str]) -> str:
+    if want in efs:
+        return want
+    for e in ("high", "medium", "default"):
+        if e in efs:
+            return e
+    return efs[-1]
+
+
+def _model(backend: str, model: str, effort: str, models: dict, warn: list, who: str,
+           default: tuple[str, str]) -> tuple[str, str, str]:
+    if model not in models.get(backend, {}):
+        other = next((b for b, ms in models.items() if model in ms), None)
+        if other:
+            backend = other
+        else:
+            warn.append(f"{who}: unknown model {backend}/{model}, using {default[1]}")
+            backend, model = default
+            if model not in models.get(backend, {}):  # e.g. agy offline: take any model we have
+                backend = next(b for b, ms in models.items() if ms)
+                model = next(iter(models[backend]))
+    return backend, model, _effort(str(effort or ""), models[backend][model])
+
+
+def _bool(v, d: bool) -> bool:
+    return v if isinstance(v, bool) else d
+
+
+def _int(v, d: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return d
+
+
+def _strs(v, n: int) -> list[str]:
+    return [str(x).strip() for x in (v if isinstance(v, list) else []) if str(x).strip()][:n]
+
+
+def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
+    """Check a raw suggestion against the real lists; fix or drop what doesn't fit, with warnings."""
+    warn: list[str] = []
+    out: dict = {
+        "summary": str(raw.get("summary") or "").strip(),
+        "questions_for_moderator": _strs(raw.get("questions_for_moderator"), 8),
+        "discussion_questions": _strs(raw.get("discussion_questions"), 10),
+        "instructions": str(raw.get("instructions") or "").strip()[:20_000],
+        "why": {k: str(v).strip() for k, v in (raw.get("why") or {}).items() if str(v).strip()}
+        if isinstance(raw.get("why"), dict) else {},
+    }
+    acc = raw.get("access")
+    out["access"] = acc if acc in ACCESS_MODES else "readonly"
+    pins = _strs(raw.get("pinned"), 50)
+    out["pinned"] = [p for p in pins if p in file_paths]
+    if len(out["pinned"]) < len(pins):
+        warn.append("Dropped pinned files that don't exist: " + ", ".join(p for p in pins if p not in file_paths))
+
+    ps, names = [], set()
+    for i, p in enumerate(raw.get("participants") or []):
+        if not isinstance(p, dict):
+            continue
+        name = (str(p.get("name") or "").strip() or f"Participant {i + 1}")[:100]
+        base, k = name, 2
+        while name.lower() in names:
+            name, k = f"{base} {k}", k + 1
+        names.add(name.lower())
+        default = ("claude", "claude-sonnet-5-5") if p.get("backend") != "agy" else ("agy", "gemini-4-neon")
+        be, mo, ef = _model(str(p.get("backend") or "claude"), str(p.get("model") or ""), p.get("effort"),
+                            models, warn, name, default)
+        role = str(p.get("role") or "custom")
+        if role not in ROLES:
+            warn.append(f"{name}: unknown role '{role}', made it a custom role")
+            role = "custom"
+        rp = str(p.get("role_prompt") or "").strip() or ROLES[role]["prompt"]
+        if not rp:
+            rp = f"You are {name}. Contribute your expertise to the discussion."
+        ps.append({"name": name, "backend": be, "model": mo, "effort": ef, "role": role,
+                   "role_prompt": rp[:5000], "why": str(p.get("why") or "").strip()})
+    if len(ps) > 6:
+        warn.append(f"Kept the first 6 of {len(ps)} participants")
+        ps = ps[:6]
+    out["participants"] = ps if len(ps) >= 2 else []
+    if len(ps) < 2:
+        warn.append("Fewer than 2 participants suggested: the panel suggestion was left out")
+
+    lookup = {p["name"].lower(): p["name"] for p in out["participants"]}
+    rounds = []
+    for r in (raw.get("rounds") or [])[:20]:
+        if not isinstance(r, dict):
+            continue
+        steps = []
+        for step in r.get("steps") or []:
+            step = step if isinstance(step, list) else [step]
+            got = [lookup[str(n).strip().lower()] for n in step if str(n).strip().lower() in lookup]
+            if got:
+                steps.append(list(dict.fromkeys(got)))
+        if steps:
+            rounds.append({"steps": steps, "goal": str(r.get("goal") or "").strip()})
+    out["rounds"] = rounds
+    out["pause_after"] = _int(raw.get("pause_after"), 1, 1, 10)
+
+    h = raw.get("helpers") if isinstance(raw.get("helpers"), dict) else {}
+    hs = {}
+    for grp, dflt in DEFAULT_HELPERS.items():
+        g = h.get(grp) if isinstance(h.get(grp), dict) else {}
+        be, mo, ef = _model(str(g.get("backend") or dflt["backend"]), str(g.get("model") or dflt["model"]),
+                            g.get("effort") or dflt["effort"], models, warn, f"{grp.title()} helper",
+                            (dflt["backend"], dflt["model"]))
+        item = {"backend": be, "model": mo, "effort": ef}
+        for k, v in dflt.items():
+            if isinstance(v, bool):
+                item[k] = _bool(g.get(k), v)
+        if grp == "scout":
+            item["max_words"] = _int(g.get("max_words"), dflt["max_words"], 200, 10_000)
+        hs[grp] = item
+    out["helpers"] = hs
+
+    ts = raw.get("token_savers") if isinstance(raw.get("token_savers"), dict) else {}
+    out["token_savers"] = {
+        "lean_system": _bool(ts.get("lean_system"), DEFAULT_SAVERS["lean_system"]),
+        "auto_paste_kb": _int(ts.get("auto_paste_kb"), DEFAULT_SAVERS["auto_paste_kb"], 0, 2000),
+        "auto_digest": _bool(ts.get("auto_digest"), DEFAULT_SAVERS["auto_digest"]),
+        "digest_threshold": _int(ts.get("digest_threshold"), DEFAULT_SAVERS["digest_threshold"], 500, 500_000),
+        "keep_rounds": _int(ts.get("keep_rounds"), DEFAULT_SAVERS["keep_rounds"], 0, 20),
+    }
+    sy = raw.get("synthesis") if isinstance(raw.get("synthesis"), dict) else {}
+    out["synthesis"] = {"template": sy.get("template") if sy.get("template") in SYNTH_TEMPLATES else "summary",
+                        "by": lookup.get(str(sy.get("by") or "").strip().lower(), "")}
+    out["warnings"] = warn
+    return out
+
+
+# ---------- apply ----------
+
+def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None = None) -> dict:
+    """Write the chosen parts of a suggestion into the chat settings (theme dict, not saved)."""
+    parts = [p for p in parts if p in PARTS]
+    if "brief" in parts:
+        extra = []
+        if sug.get("discussion_questions"):
+            extra.append("## Questions to answer\n" + "\n".join(f"{i + 1}. {q}" for i, q in enumerate(sug["discussion_questions"])))
+        answered = [a for a in (answers or []) if str(a.get("a", "")).strip()]
+        if answered:
+            extra.append("## Moderator's answers\n" + "\n".join(f"- **{a['q']}** {a['a'].strip()}" for a in answered))
+        if extra:
+            brief = theme.get("brief", "").rstrip()
+            # replace an earlier applied block instead of stacking copies
+            brief = re.split(r"\n*## Questions to answer\n|\n*## Moderator's answers\n", brief)[0].rstrip()
+            theme["brief"] = (brief + "\n\n" if brief else "") + "\n\n".join(extra)
+    if "instructions" in parts and sug.get("instructions"):
+        theme["instructions"] = sug["instructions"]
+    if "participants" in parts and sug.get("participants"):
+        theme["participants"] = [{"id": uuid.uuid4().hex[:8], **{k: p[k] for k in
+                                  ("name", "backend", "model", "effort", "role", "role_prompt")}}
+                                 for p in sug["participants"]]
+    if "rounds" in parts and sug.get("rounds"):
+        ids = {p["name"].lower(): p["id"] for p in theme["participants"]}
+        plans = []
+        for r in sug["rounds"]:
+            steps = [[ids[n.lower()] for n in s if n.lower() in ids] for s in r["steps"]]
+            steps = [s for s in steps if s]
+            if steps:
+                plans.append({"plan": steps, "note": r.get("goal", "")})
+        if plans:
+            theme["suggested_rounds"] = plans
+            theme["suggested_pause"] = sug.get("pause_after", 1)
+            theme["round_plan"] = plans[0]["plan"]
+    if "helpers" in parts and sug.get("helpers"):
+        cur = theme.get("helpers") or {}
+        theme["helpers"] = {k: {**(cur.get(k) or {}), **v} for k, v in sug["helpers"].items()}
+    if "token_savers" in parts and sug.get("token_savers"):
+        theme["token_savers"] = {**(theme.get("token_savers") or {}), **sug["token_savers"]}
+    if "access" in parts and sug.get("access"):
+        theme["access"] = sug["access"]
+    if "pinned" in parts and "pinned" in sug:
+        keep = [p for p in theme.get("pinned", []) if p == BRIEF]  # the scout's brief stays pinned
+        theme["pinned"] = list(dict.fromkeys([*keep, *sug["pinned"]]))
+    return theme
