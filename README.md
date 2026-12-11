@@ -64,6 +64,7 @@ Each chat is a folder in `chats/<slug>/`:
 | `work/` | Drafts the models write in *Full agent* mode |
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
+| `rounds/prompts/` | The exact prompt of every turn (also helpers and syntheses). Open it with the *prompt* link on an answer; hovering the link shows its size per section |
 | `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
 | `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
 
@@ -122,7 +123,7 @@ The answer is marked *via agy*. For the rest of that run, the participant goes s
 - *Full agent:* the models may also write to `work/`.
 
 The **decision bar** offers:
-- Run N more rounds, with a round plan and a moderator note.
+- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model the run may use, including the Claude fallback, is over 80% of its quota. After the first round the estimate uses each participant's measured input, so file reads with tools are included.
 - Add files.
 - Edit participants.
 - Edit or drop any turn (edit/drop links on each card).
@@ -137,6 +138,7 @@ The **decision bar** offers:
 - Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.
 - *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest), and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.
 - The Scout brief is refreshed when the content of a context or work file changes, including same-size edits.
+- In Docker, *Paste only* turns get an empty working folder instead of a copy of the chat, and copying, merging and git work run off the server's main loop, so big files don't stall the UI.
 - The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.
 - Claude turns run with `--setting-sources ""`, so your personal CLAUDE.md, hooks and plugins don't leak into the discussion.
 - Prompts longer than about 800 KB are passed to agy as a file (macOS argument limit).

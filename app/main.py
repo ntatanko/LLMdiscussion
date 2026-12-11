@@ -294,6 +294,8 @@ def raw_file(slug: str, path: str):
     p = (d / path).resolve()
     if d not in p.parents or not p.is_file() or ".git" in p.parts:
         raise HTTPException(404)
+    if p.suffix.lower() in (".md", ".txt", ".json", ".csv", ".log"):  # show in the browser, don't download
+        return FileResponse(p, media_type="text/plain; charset=utf-8")
     return FileResponse(p)
 
 
@@ -332,6 +334,13 @@ async def run(slug: str, body: RunBody):
     except runner.Busy:
         raise HTTPException(409, "already running")
     return {"ok": True}
+
+
+@app.post("/api/themes/{slug}/estimate")
+async def estimate(slug: str, body: RunBody):
+    """Rough tokens and calls for running this plan, plus Antigravity quota warnings."""
+    theme = _theme_or_404(slug)
+    return await asyncio.to_thread(runner.estimate, theme, body.rounds, body.plan, body.note.strip())
 
 
 class SynthBody(BaseModel):
@@ -459,6 +468,8 @@ def delete_round(slug: str, n: int):
     d = T.theme_dir(slug) / "rounds"
     (d / f"round-{n:02d}.json").unlink(missing_ok=True)
     (d / f"round-{n:02d}.md").unlink(missing_ok=True)
+    for f in (d / "prompts").glob(f"round-{n:02d}-*.md"):
+        f.unlink()
     theme = T.load_theme(slug)
     if theme.get("digest_upto", 0) >= n:
         theme["digest_upto"] = 0

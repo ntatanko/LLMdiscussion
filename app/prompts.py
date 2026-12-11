@@ -38,7 +38,25 @@ def savers(theme: dict) -> dict:
 
 
 def approx_tokens(text: str) -> int:
-    return len(text) // 4
+    """Rough token count: ~4 chars per token for ASCII, ~2 for other scripts (e.g. Cyrillic)."""
+    other = sum(1 for c in text if ord(c) > 127)
+    return (len(text) - other) // 4 + other // 2
+
+
+def prompt_sections(prompt: str) -> dict[str, int]:
+    """Approximate tokens per top-level section (# / ## headings) of a prompt."""
+    out: dict[str, int] = {}
+    name, buf = "(start)", []
+    for line in prompt.splitlines(keepends=True):
+        if line.startswith(("# ", "## ")):
+            if "".join(buf).strip():
+                out[name] = out.get(name, 0) + approx_tokens("".join(buf))
+            name, buf = line.lstrip("#").strip()[:60], [line]
+        else:
+            buf.append(line)
+    if "".join(buf).strip():
+        out[name] = out.get(name, 0) + approx_tokens("".join(buf))
+    return out
 
 
 def system_prompt(access: str) -> str:

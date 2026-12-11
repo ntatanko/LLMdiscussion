@@ -649,6 +649,8 @@ function turnCard(r, t) {
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
       <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}
+      ${t.prompt?.file ? `<a class="link" target="_blank" rel="noopener" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(t.prompt.file)}"
+        title="The exact prompt this model got (~${t.prompt.approx_tokens} tokens):\n${esc(Object.entries(t.prompt.sections || {}).map(([k, v]) => `${k}: ~${v}`).join("\n"))}">prompt</a>` : ""}
       <span class="sp"></span>
       ${long ? `<button class="link" data-more>expand</button>` : ""}
       ${S.d.busy ? "" : `
@@ -717,6 +719,7 @@ function renderDecision() {
         <button class="link" id="plan-par" title="Everyone at the same time">all parallel</button>
       </div>
       <div class="plan-preview">${steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`}</div>
+      <div id="estimate" class="estimate">${S.est?.html || ""}</div>
       <div class="row" style="margin-top:8px">
         <button class="primary" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
         <input type="number" class="num" id="nrounds" min="1" max="20" value="${S.dec.rounds}" title="Rounds to run before pausing again">
@@ -746,7 +749,8 @@ function renderDecision() {
     </div>
   </div>`;
   $("#note").oninput = (e) => { S.dec.note = e.target.value; S.dec.noteTouched = true; };
-  $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); };
+  $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); loadEstimate(); };
+  loadEstimate();
   $("#attach-pin").onchange = (e) => { S.dec.pin = e.target.checked; };
   $("#attach").onclick = () => $("#attach-in").click();
   $("#attach-in").onchange = (e) => upload(e.target.files, S.dec.pin);
@@ -779,6 +783,33 @@ function renderDecision() {
     await refresh(); renderAll();
   };
   if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
+}
+
+// Pre-run estimate under the round plan: calls, rough input tokens, Antigravity quota warnings.
+function loadEstimate() {
+  const t = S.d.theme, steps = planSteps();
+  const body = { rounds: S.dec.rounds, plan: steps };
+  const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers, t.claude_fallback, Object.keys(t.file_added || {}).length]);
+  if (S.est?.key === key) return;
+  S.est = { key, html: S.est?.html || "" };
+  clearTimeout(S.estT);
+  if (!steps.length) { S.est.html = ""; const el = $("#estimate"); if (el) el.innerHTML = ""; return; }
+  S.estT = setTimeout(async () => {
+    let e;
+    try {
+      const r = await fetch(`/api/themes/${encodeURIComponent(S.slug)}/estimate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!r.ok) return; e = await r.json();
+    } catch { return; }
+    if (S.est.key !== key) return;  // plan changed meanwhile
+    const k = (n) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+    const parts = Object.entries(e.by_backend).filter(([, v]) => v).map(([b, v]) => `${b === "agy" ? "agy" : "Claude"} ~${k(v)}`);
+    const tip = e.per_participant.map((p) => `${p.name}: ~${k(p.tokens)}`).join("\n") + `\nAverage answer so far: ~${e.avg_answer_tokens} tokens`;
+    const extra = [e.helpers.length ? `incl. ${e.helpers.join(", ")}` : "",
+      e.tool_reads && !e.measured ? "plus file reads with tools (not predictable)" : ""].filter(Boolean).join(" · ");
+    S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
+      e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("");
+    const el = $("#estimate"); if (el) el.innerHTML = S.est.html;
+  }, 300);
 }
 
 // Round plan: S.plan maps participant id -> step number (0 = skip this round).

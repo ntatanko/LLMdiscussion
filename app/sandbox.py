@@ -144,6 +144,17 @@ def prepare_stage(src: Path, access: str, turn_id: str) -> tuple[Path, dict[str,
     return stage, baseline
 
 
+def empty_stage(turn_id: str) -> tuple[Path, dict[str, str]]:
+    """Paste-only turns: the prompt already holds everything, so the CLI gets an
+    empty working folder instead of a copy of the whole chat."""
+    stage = STAGE_ROOT / turn_id
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    os.chmod(stage, 0o755)
+    return stage, {}
+
+
 def _who(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower() or "model"
 

@@ -452,3 +452,84 @@ def test_files_signature_sees_same_size_edits():
     assert files_signature(t) != s1
     f.write_text("aaaa")
     assert files_signature(t) == s1
+
+
+class SeeingBackend(FakeBackend):
+    """FakeBackend that also records what the CLI would see in its working folder."""
+    def __init__(self, events):
+        super().__init__(events)
+        self.seen = []
+
+    async def stream(self, req, procs):
+        self.seen.append(sorted(str(p.relative_to(req.cwd)) for p in req.cwd.rglob("*")))
+        async for ev in super().stream(req, procs):
+            yield ev
+
+
+def test_cli_timeout_kills_the_process():
+    import time
+    from app.backends.base import Backend, TurnRequest
+
+    class Sleepy(Backend):
+        name = "sleepy"
+        def build_cmd(self, req, prompt_arg):
+            return ["sleep", "30"], None
+        def parse_line(self, obj):
+            return []
+
+    async def go(tmp):
+        return [ev async for ev in Sleepy().stream(
+            TurnRequest(prompt="x", cwd=tmp, model="m", effort="low", access="paste", timeout_s=1), set())]
+
+    import tempfile
+    from pathlib import Path
+    start = time.time()
+    evs = _run(go(Path(tempfile.mkdtemp())))
+    assert time.time() - start < 10
+    assert [(e.kind, e.text) for e in evs] == [("error", "Timed out after 1 s")]
+
+
+def test_parallel_step_survives_one_failure(monkeypatch):
+    t = T.create_theme("par-fail")
+    a, b = t["participants"]  # Claude (claude CLI), Gemini (agy)
+    monkeypatch.setattr(runner, "BACKENDS", {
+        "claude": FakeBackend([("error", "claude exited with code 1: boom", {})]),
+        "agy": FakeBackend([("text", "Gemini answer", {}), ("done", "Gemini answer", {"input_tokens": 5})])})
+    _run(runner._run_batch(t["slug"], 1, [[a["id"], b["id"]]], "go"))
+    (rnd,) = T.load_rounds(t["slug"])
+    by = {x["participant"]["id"]: x for x in rnd["turns"]}
+    assert "boom" in by[a["id"]]["error"] and by[b["id"]]["text"] == "Gemini answer" and rnd.get("ended")
+    # both prompts were saved, with their sections
+    for x in rnd["turns"]:
+        f = T.theme_dir(t["slug"]) / x["prompt"]["file"]
+        assert f.exists() and "Your role" in x["prompt"]["sections"] and x["prompt"]["approx_tokens"] > 0
+
+
+def test_paste_turn_gets_an_empty_folder(monkeypatch, tmp_path):
+    import app.sandbox as SB
+    t = T.create_theme("paste-stage")
+    (T.theme_dir(t["slug"]) / "context" / "big.txt").write_text("x" * 1000)
+    monkeypatch.setattr(runner, "SANDBOX", True)
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB, "GROUP", "staff")  # any existing group; chown needs root, so skip it
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    be = SeeingBackend([("done", "ok", {})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    p = t["participants"][0]
+    _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "paste"))
+    _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
+    assert be.seen[0] == [] and "context/big.txt" in be.seen[1]
+    assert not any((tmp_path / "turns").iterdir())  # stages are cleaned up
+
+
+def test_estimate_counts_calls_and_warns(monkeypatch):
+    t = T.create_theme("est")
+    a, b = t["participants"]
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [
+        {"models": ["Gemini 4 Neon"], "buckets": [{"remaining": 0.15}]}]})
+    e = runner.estimate(t, 2, [[a["id"]], [b["id"]]])
+    assert e["calls"] == 4 and e["by_backend"]["claude"] > 0 and e["by_backend"]["agy"] > e["by_backend"]["claude"]
+    assert e["warnings"] == ["Antigravity quota for gemini-4-neon (participant) is 85% used"]
+    # later turns cost more: round 2 carries round 1's answers
+    one = runner.estimate(t, 1, [[a["id"]], [b["id"]]])
+    assert e["input_tokens"] > 2 * one["input_tokens"]
