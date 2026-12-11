@@ -57,7 +57,7 @@ class Backend:
             )
         cmd, stdin_bytes = self.build_cmd(req, prompt_arg)
         proc = await asyncio.create_subprocess_exec(
-            *wrap_cmd(cmd),
+            *wrap_cmd(cmd, self.name),
             cwd=str(req.cwd),
             stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,

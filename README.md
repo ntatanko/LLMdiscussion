@@ -16,9 +16,9 @@ Then open http://localhost:8765.
 
 ## Run isolated (Docker)
 
-The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as an unprivileged `agent` user on a per-turn copy of the chat:
+The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat: `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
 - **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
-- **Full agent:** only `work/` is writable, and new or changed files there are copied back to the chat after the turn.
+- **Full agent:** only `work/` is writable, and new, changed or deleted files there are merged back into the chat after the turn. If two parallel turns change the same file, the first one wins and the other's version is saved beside it as `<name>.<participant>.<ext>`, with a note under that answer. Nothing is silently overwritten.
 - **Credentials:** each CLI gets a minimal environment with only its own variables. `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`.
 - **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
 
@@ -134,6 +134,9 @@ The **decision bar** offers:
 
 - Claude in read-only mode gets only `Read, Grep, Glob`. `agy` has no hard tool switch in print mode, so **outside Docker, read-only for agy is not enforced**: it relies on the prompt plus a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
 - Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
+- Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.
+- *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest), and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.
+- The Scout brief is refreshed when the content of a context or work file changes, including same-size edits.
 - The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.
 - Claude turns run with `--setting-sources ""`, so your personal CLAUDE.md, hooks and plugins don't leak into the discussion.
 - Prompts longer than about 800 KB are passed to agy as a file (macOS argument limit).

@@ -29,7 +29,7 @@ class Hub:
     live: dict[str, dict] = field(default_factory=dict)  # turn_id -> streaming state
     cancelled: bool = False
     activity: str = ""
-    claude_limited: set = field(default_factory=set)  # participant ids that fell back in this job
+    claude_limited: set = field(default_factory=set)  # {"claude"} once the claude CLI hit its limit in this job
 
     def publish(self, ev: dict) -> None:
         for q in list(self.subscribers):
@@ -100,7 +100,7 @@ def participant_snapshot(p: dict) -> dict:
 
 
 LIMIT_PATTERNS = re.compile(
-    r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|\b429\b|quota|"
+    r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|\b429\b|quota exceeded|"
     r"credit balance|out of (?:extra )?usage|weekly limit|5-hour limit|session limit",
     re.I,
 )
@@ -117,6 +117,24 @@ def is_limit_error(err: str | None, data: dict | None = None) -> bool:
     if (data or {}).get("api_error_status") == 429:
         return True
     return bool(err) and bool(LIMIT_PATTERNS.search(err))
+
+
+def _fallback_plan(theme: dict, model: str) -> tuple[str | None, str | None]:
+    """(agy model family to use, reason not to). Checked only after a limit error.
+
+    Refuses when agy has no matching model, or when the Antigravity quota of that
+    model's group is already at or above the chat's limit (default 80% used).
+    """
+    from .backends.agy_cli import agy_usage_cached, family_used_pct
+
+    fam = fallback_model(model)
+    if not fam:
+        return None, "agy offers no matching Claude model"
+    max_used = int(theme.get("fallback_max_used", 80))
+    used = family_used_pct(agy_usage_cached(), fam)
+    if used is not None and used >= max_used:
+        return None, f"Antigravity quota for {fam} is {used}% used (limit for fallback: {max_used}%)"
+    return fam, None
 
 
 def fallback_model(model: str) -> str | None:
@@ -157,7 +175,7 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
 
 
 async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str,
-                   stage: int = 0) -> dict:
+                   stage: int = 0, allow_fallback: bool = True) -> dict:
     h = hub(slug)
     tid = uuid.uuid4().hex[:10]
     snap = participant_snapshot(p)
@@ -167,20 +185,30 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     turn = {"id": tid, "stage": stage, "participant": snap, "text": "", "error": None, "usage": {},
             "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "tools": []}
     chat_dir = T.theme_dir(slug)
-    stage_dir = prepare_stage(chat_dir, access, tid) if SANDBOX else None
+    stage_dir, baseline = prepare_stage(chat_dir, access, tid) if SANDBOX else (None, {})
     timeout = float(theme.get("turn_timeout_s", 1200))
     sysp = system_prompt(access) if savers(theme)["lean_system"] else None
-    use_fallback = p["backend"] == "claude" and theme.get("claude_fallback", True)
-    fb_model = fallback_model(p["model"]) if use_fallback else None
+    # helpers (Scout, Round reviewer, Digest) pass allow_fallback=False: cheap housekeeping
+    # must not spend Antigravity quota on a bigger model
+    want_fb = allow_fallback and p["backend"] == "claude" and theme.get("claude_fallback", True)
     try:
-        skip_claude = fb_model and p["id"] in h.claude_limited  # already hit the limit in this job
+        skip_claude = want_fb and "claude" in h.claude_limited  # the account hit its limit earlier in this job
         if not skip_claude:
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
                               access=access, timeout_s=timeout, system_prompt=sysp)
             await _attempt(h, tid, p["backend"], req, turn)
-        if fb_model and not h.cancelled and (skip_claude or is_limit_error(turn["error"], turn["usage"])):
+        hit = skip_claude or (want_fb and is_limit_error(turn["error"], turn["usage"]))
+        fb_model = blocked = None
+        if hit and not h.cancelled:
+            h.claude_limited.add("claude")
+            fb_model, blocked = await asyncio.to_thread(_fallback_plan, theme, p["model"])
+            if blocked:
+                turn["error"] = f"Claude CLI limit reached; not falling back to agy: {blocked}"
+                turn["fallback_skipped"] = blocked
+                h.publish({"type": "error", "message": f"{p['name']}: {turn['error']}"})
+                fb_model = None
+        if fb_model:
             reason = "Claude CLI limit already reached in this run" if skip_claude else (turn["error"] or "")[:300]
-            h.claude_limited.add(p["id"])
             note = f"Claude CLI limit reached: retrying via agy ({fb_model})"
             h.live[tid]["text"] = ""
             h.publish({"type": "reset", "turn_id": tid, "text": note})
@@ -194,7 +222,10 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
                                 "reason": reason}
     finally:
         if stage_dir:
-            finish_stage(stage_dir, chat_dir, access)
+            merged = finish_stage(stage_dir, chat_dir, access, baseline, p["name"])
+            if merged["conflicts"]:
+                # another turn in this step changed the same file: this turn's version was kept beside it
+                turn["file_conflicts"] = merged["conflicts"]
     if h.cancelled and not turn["error"] and not turn["text"]:
         turn["error"] = "Cancelled"
     turn["usage"].setdefault("duration_s", round(time.time() - started, 1))
@@ -272,8 +303,13 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
                                   peers=[m["name"] for m in members if m["id"] != p["id"]])
                 for p in members
             ]
-            results = await asyncio.gather(*[
-                run_turn(slug, theme, p, n, pr, access, stage=k) for p, pr in zip(members, prompts)])
+            if access == "full" and not SANDBOX and len(members) > 1:
+                # outside Docker all turns write into the same folder, so parallel Full-agent
+                # turns run one after another (same prompts, so the answers stay independent)
+                results = [await run_turn(slug, theme, p, n, pr, access, stage=k) for p, pr in zip(members, prompts)]
+            else:
+                results = await asyncio.gather(*[
+                    run_turn(slug, theme, p, n, pr, access, stage=k) for p, pr in zip(members, prompts)])
             label = members[0]["name"] if len(members) == 1 else f"step {k}"
             changed = enforce_access(slug, access, f"{label} in round {n}")
             for t in results:
@@ -323,7 +359,8 @@ async def _run_scout(slug: str) -> None:
     spec = helpers(theme)["scout"]
     h.activity = "Scout is reading the context"
     t = await run_turn(slug, theme, _helper_participant(spec, "Scout"), 0,
-                       build_scout_prompt(theme, int(spec.get("max_words", 1500))), "readonly")
+                       build_scout_prompt(theme, int(spec.get("max_words", 1500))), "readonly",
+                       allow_fallback=False)
     enforce_access(slug, "readonly", "scout")
     _require_ok(h, t, "Scout brief")
     d = T.theme_dir(slug)
@@ -349,7 +386,8 @@ async def _review_round(slug: str, rnd: dict) -> dict | None:
     try:
         prompt = build_review_prompt(theme, T.theme_dir(slug), T.load_rounds(slug), _digest(slug, theme),
                                      spec["facilitator"], spec["judge"])
-        t = await run_turn(slug, theme, _helper_participant(spec, "Reviewer"), 0, prompt, "paste")
+        t = await run_turn(slug, theme, _helper_participant(spec, "Reviewer"), 0, prompt, "paste",
+                           allow_fallback=False)
         enforce_access(slug, "paste", "review")
     except Exception as e:  # noqa: BLE001
         h.publish({"type": "error", "message": f"Round review failed: {e}"})
@@ -464,7 +502,7 @@ async def _digest_to(slug: str, spec: dict, upto: int) -> None:
     p = _pick(theme, spec) | {"name": "Digest"}
     h.activity = f"Compressing rounds 1–{upto}"
     prompt = build_digest_prompt(theme, T.load_rounds(slug), upto, prev, prev_upto)
-    t = await run_turn(slug, theme, p, 0, prompt, "paste")
+    t = await run_turn(slug, theme, p, 0, prompt, "paste", allow_fallback=False)
     enforce_access(slug, "paste", "digest")
     _require_ok(h, t, "Digest")
     (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")

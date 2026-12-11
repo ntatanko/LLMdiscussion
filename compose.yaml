@@ -8,7 +8,7 @@ services:
     volumes:
       - ./chats:/data/chats                    # the only host folder the container sees
       - agy-auth:/home/agent/.gemini           # agy login (agy login --no-browser)
-      - claude-auth:/home/agent/.claude        # claude state; auth comes from the token in .env
+      - claude-auth:/home/claude/.claude       # claude state (user claudeagent); auth comes from the token in .env
     environment:
       LLMD_HOST_CHATS_DIR: ${PWD}/chats         # shown in the UI instead of /data/chats
       TZ: ${TZ:-UTC}                            # set TZ=Area/City in .env for local timestamps

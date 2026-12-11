@@ -260,7 +260,9 @@ function renderSetup() {
       <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
       <label class="inline" style="color:var(--text);margin-bottom:6px"><input type="checkbox" id="claude-fallback" ${t.claude_fallback !== false ? "checked" : ""}>
         If the claude CLI hits its subscription limit, retry the turn via agy</label>
-      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer.</p>
+      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer. Helpers (Scout, Round reviewer, Digest) never fall back.</p>
+      <label class="inline" style="color:var(--text)">Don't fall back when that Antigravity quota is over
+        <input type="number" id="fallback-max" min="0" max="100" step="5" value="${t.fallback_max_used ?? 80}" style="width:64px"> % used</label>
       <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
     </div>
     ${saversCard(t)}
@@ -307,6 +309,9 @@ function wireSetup() {
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
+  $("#fallback-max").addEventListener("change", (e) => {
+    const v = Math.max(0, Math.min(100, Math.round(+e.target.value || 0))); e.target.value = v; save({ fallback_max_used: v });
+  });
   document.querySelectorAll("[data-helper]").forEach((el) => el.addEventListener("change", async () => {
     const [grp, k] = el.dataset.helper.split(".");
     let patch;
@@ -630,6 +635,7 @@ function turnCard(r, t) {
   const shared = t.file_changes_shared ?? r.order === "parallel";
   const fcLabel = (t.file_changes_reverted === false || S.d.theme.access === "full") ? (shared ? "Files changed in this step" : "Changed files") : "Reverted file changes";
   const fc = t.file_changes?.length ? `<div class="warnline">${fcLabel}: ${esc(t.file_changes.join(", "))}</div>` : "";
+  const fcx = t.file_conflicts?.length ? `<div class="warnline">Another model changed the same file in this step; this answer's version was saved beside it: ${esc(t.file_conflicts.join(", "))}</div>` : "";
   return `
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
     <div class="turn-head">${head(p)}<span class="sp"></span>
@@ -639,7 +645,7 @@ function turnCard(r, t) {
     </div>
     ${t.tools?.length ? `<div class="tools" title="${esc(t.tools.join("\n"))}">⚙ ${t.tools.length} tool call${t.tools.length > 1 ? "s" : ""}</div>` : ""}
     ${t.error ? `<div class="err">⚠ ${esc(t.error)}</div>` : ""}
-    ${fc}
+    ${fc}${fcx}
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
       <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}

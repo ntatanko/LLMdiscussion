@@ -179,6 +179,9 @@ def _fallback_setup(monkeypatch, claude_events):
     claude = FakeBackend(claude_events)
     agy = FakeBackend([("text", "from agy", {}), ("done", "from agy", {"input_tokens": 1})])
     monkeypatch.setattr(runner, "BACKENDS", {"claude": claude, "agy": agy})
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [
+        {"name": "Claude", "models": ["Claude Opus 5.5", "Claude Sonnet 5.5"],
+         "buckets": [{"window": "weekly", "remaining": 0.5}, {"window": "5h", "remaining": 0.9}]}]})
     t = T.create_theme("fb")
     p = t["participants"][0]  # Claude via claude CLI, opus, high
     return t, p, claude, agy
@@ -398,3 +401,54 @@ def test_job_commits_moderator_edits_before_revert(monkeypatch):
     (d / "context" / "notes.md").write_text("edited again")
     assert runner.enforce_access(t["slug"], "readonly", "x") == []
     assert (d / "context" / "notes.md").read_text() == "edited again"
+
+
+def test_fallback_guards(monkeypatch):
+    from app.backends.agy_cli import family_used_pct
+    usage = {"groups": [{"models": ["Claude Opus 5.5"], "buckets": [{"remaining": 0.5}, {"remaining": 0.1}]}]}
+    assert family_used_pct(usage, "claude-opus-5-5") == 90 and family_used_pct(usage, "gemini-4-neon") is None
+    assert not runner.is_limit_error("Error: quota project not set")  # bare "quota" no longer matches
+    assert runner.is_limit_error("Quota exceeded for this account")
+    # over the chat's limit: no fallback, a clear error instead
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    t["fallback_max_used"] = 40  # Opus group is 50% used in the fake usage
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
+    assert agy.calls == [] and "50% used" in turn["error"] and turn["fallback_skipped"]
+    runner.hub(t["slug"]).claude_limited.clear()
+    # helpers never fall back
+    t["fallback_max_used"] = 80
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "paste", allow_fallback=False))
+    assert agy.calls == [] and "limit reached" in turn["error"] and "fallback" not in turn
+
+
+def test_merge_work_keeps_parallel_drafts(tmp_path):
+    from app.sandbox import _work_hashes, merge_work
+    real = tmp_path / "real"; real.mkdir()
+    (real / "plan.md").write_text("v0"); (real / "old.md").write_text("old"); (real / "keep.md").write_text("k")
+    base = _work_hashes(real)
+    a, b = tmp_path / "a", tmp_path / "b"
+    for st in (a, b):
+        st.mkdir()
+        for f in real.iterdir():
+            (st / f.name).write_text(f.read_text())
+    (a / "plan.md").write_text("A's plan"); (a / "old.md").unlink()
+    (b / "plan.md").write_text("B's plan"); (b / "keep.md").unlink(); (b / "new.md").write_text("B new")
+    ra = merge_work(a, real, base, "Claude")
+    assert ra == {"written": ["work/plan.md"], "deleted": ["work/old.md"], "conflicts": []}
+    (real / "keep.md").write_text("edited meanwhile")  # someone else changed it: B's delete must not apply
+    rb = merge_work(b, real, base, "Gemini 2")
+    assert (real / "plan.md").read_text() == "A's plan" and (real / "plan.gemini-2.md").read_text() == "B's plan"
+    assert rb["conflicts"] == ["work/plan.md → work/plan.gemini-2.md"] and rb["written"] == ["work/new.md"]
+    assert rb["deleted"] == [] and (real / "keep.md").exists()
+
+
+def test_files_signature_sees_same_size_edits():
+    from app.helpers import files_signature
+    t = T.create_theme("sig")
+    f = T.theme_dir(t["slug"]) / "context" / "a.txt"
+    f.write_text("aaaa")
+    s1 = files_signature(t)
+    f.write_text("bbbb")  # same size
+    assert files_signature(t) != s1
+    f.write_text("aaaa")
+    assert files_signature(t) == s1

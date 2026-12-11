@@ -123,3 +123,29 @@ def agy_usage() -> dict:
                         for b in g.get("buckets", [])],
         })
     return {"ok": True, "groups": groups, "note": cmd.get("description", "")}
+
+
+_usage_cache: dict = {"at": 0.0, "data": None}
+
+
+def agy_usage_cached(max_age: float = 60, refresh: bool = False) -> dict:
+    """agy_usage(), re-read at most every max_age seconds."""
+    import time
+
+    if refresh or _usage_cache["data"] is None or time.time() - _usage_cache["at"] > max_age:
+        _usage_cache["data"] = agy_usage()
+        _usage_cache["at"] = time.time()
+    return {**_usage_cache["data"], "fetched": _usage_cache["at"]}
+
+
+def family_used_pct(usage: dict, family: str) -> int | None:
+    """Highest used % over the quota windows of the group that holds this model family
+    (e.g. "claude-opus-5-5" is "Claude Opus 5.5"), or None if agy didn't say."""
+    def norm(name: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+    for g in usage.get("groups", []):
+        if any(norm(m) == family for m in g.get("models", [])):
+            left = [b["remaining"] for b in g.get("buckets", []) if isinstance(b.get("remaining"), (int, float))]
+            return round(100 * (1 - min(left))) if left else None
+    return None

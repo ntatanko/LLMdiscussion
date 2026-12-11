@@ -16,12 +16,12 @@ from pydantic import BaseModel, Field
 
 from . import runner
 from . import themes as T
-from .backends.agy_cli import agy_usage, list_agy_families
+from .backends.agy_cli import agy_usage_cached, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
-from .sandbox import SANDBOX
+from .sandbox import SANDBOX, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 
@@ -30,6 +30,7 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    ensure_homes()
     T.migrate_legacy()
     runner.recover_interrupted()
     await asyncio.to_thread(list_agy_families)  # warm the model cache
@@ -118,16 +119,10 @@ def remove_preset(pid: str):
     return {"ok": True}
 
 
-_quota: dict = {"at": 0.0, "data": None}
-
-
 @app.get("/api/quota")
 async def quota(refresh: bool = False):
     """agy quota per model group, cached for 60 s (refresh=true forces a new read)."""
-    if refresh or _quota["data"] is None or time.time() - _quota["at"] > 60:
-        _quota["data"] = await asyncio.to_thread(agy_usage)
-        _quota["at"] = time.time()
-    return {**_quota["data"], "fetched": _quota["at"]}
+    return await asyncio.to_thread(agy_usage_cached, 60, refresh)
 
 
 # ---------- themes ----------
@@ -194,6 +189,7 @@ class ThemeUpdate(BaseModel):
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
     instructions: str | None = Field(default=None, max_length=50_000)
     claude_fallback: bool | None = None
+    fallback_max_used: int | None = Field(default=None, ge=0, le=100)
     token_savers: TokenSavers | None = None
     helpers: HelperSettings | None = None
 

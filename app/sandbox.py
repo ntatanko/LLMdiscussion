@@ -1,28 +1,48 @@
-"""Container mode: run model CLIs as an unprivileged user on a per-turn copy.
+"""Container mode: run model CLIs as unprivileged users on a per-turn copy.
 
 Enabled with LLMD_SANDBOX=1 (set in the Docker image). The server runs as root
-inside the container; each CLI turn runs as LLMD_AGENT_USER ("agent") in
-/work/turns/<turn-id>, a copy of the chat folder that the agent can read but
-not modify. In full-agent mode only work/ is writable, and new or changed files
-there are copied back to the real chat folder after the turn. The real chat
-folders live under /data (mode 700, root), which the agent cannot reach.
+inside the container; each CLI turn runs as its own unprivileged user in
+/work/turns/<turn-id>, a copy of the chat folder it can read but not modify:
+
+- claude runs as "claudeagent" (HOME /home/claude),
+- agy runs as "agent" (HOME /home/agent).
+
+Both homes are mode 700, so neither CLI can read the other's login or state.
+They share only the group "agents", used for the writable work/ folder in
+full-agent mode; new or changed files there are merged back into the real chat
+folder after the turn. The real chat folders live under /data (mode 700, root),
+which no agent user can reach.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 
 SANDBOX = os.environ.get("LLMD_SANDBOX") == "1"
-AGENT = os.environ.get("LLMD_AGENT_USER", "agent")
+USERS = {
+    "claude": os.environ.get("LLMD_CLAUDE_USER", "claudeagent"),
+    "agy": os.environ.get("LLMD_AGY_USER", "agent"),
+}
+GROUP = os.environ.get("LLMD_AGENT_GROUP", "agents")
 STAGE_ROOT = Path(os.environ.get("LLMD_STAGE_DIR", "/work/turns"))
+# per-user state dirs that are volumes (their contents may come from an older image)
+AUTH_DIRS = {"claude": ".claude", "agy": ".gemini"}
 
 
-def _agent_ids() -> tuple[int, int, str]:
+def _backend_of(cmd: list[str]) -> str:
+    return "claude" if Path(cmd[0]).name == "claude" else "agy"
+
+
+def _ids(backend: str) -> tuple[int, int, str, str]:
+    """(uid, shared gid, home, user name) of the user that runs this backend."""
+    import grp
     import pwd
 
-    pw = pwd.getpwnam(AGENT)
-    return pw.pw_uid, pw.pw_gid, pw.pw_dir
+    pw = pwd.getpwnam(USERS[backend])
+    return pw.pw_uid, grp.getgrnam(GROUP).gr_gid, pw.pw_dir, pw.pw_name
 
 
 # Each CLI gets a minimal environment: the shared basics plus only its own
@@ -44,24 +64,59 @@ def agent_env(backend: str, environ: dict | None = None) -> dict:
 
 
 def cli_kwargs(backend: str) -> dict:
-    """Extra subprocess kwargs (the agent's environment); no-op outside the container."""
+    """Extra subprocess kwargs (that backend's user environment); no-op outside the container."""
     if not SANDBOX:
         return {}
-    _, _, home = _agent_ids()
+    _, _, home, user = _ids(backend)
     env = agent_env(backend)
-    env.update(HOME=home, USER=AGENT, LOGNAME=AGENT)
+    env.update(HOME=home, USER=user, LOGNAME=user)
     return {"env": env}
 
 
-def wrap_cmd(cmd: list[str]) -> list[str]:
-    """Prefix a CLI command so it runs as the agent user (asyncio can't switch users itself)."""
+def wrap_cmd(cmd: list[str], backend: str | None = None) -> list[str]:
+    """Prefix a CLI command so it runs as its backend's user (asyncio can't switch users itself).
+
+    umask 002 keeps files the CLI writes in work/ group-writable, so a fallback
+    attempt by the other CLI in the same turn can still edit them.
+    """
     if not SANDBOX:
         return cmd
-    uid, gid, _ = _agent_ids()
-    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--", *cmd]
+    uid, gid, _, _ = _ids(backend or _backend_of(cmd))
+    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--",
+            "sh", "-c", 'umask 002; exec "$@"', "sh", *cmd]
 
 
-def prepare_stage(src: Path, access: str, turn_id: str) -> Path:
+def ensure_homes() -> None:
+    """Startup: each user owns its home and state volume; homes are private (700)."""
+    if not SANDBOX:
+        return
+    for backend, sub in AUTH_DIRS.items():
+        uid, gid, home, _ = _ids(backend)
+        os.chmod(home, 0o700)
+        state = Path(home) / sub
+        state.mkdir(exist_ok=True)
+        for root, dirs, files in os.walk(state):
+            for name in [root, *(os.path.join(root, f) for f in files)]:
+                if os.lstat(name).st_uid != uid:
+                    os.lchown(name, uid, gid)
+
+
+def _hash(p: Path) -> str:
+    h = hashlib.sha1()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _work_hashes(work: Path) -> dict[str, str]:
+    if not work.is_dir():
+        return {}
+    return {str(p.relative_to(work)): _hash(p) for p in work.rglob("*") if p.is_file() and not p.is_symlink()}
+
+
+def prepare_stage(src: Path, access: str, turn_id: str) -> tuple[Path, dict[str, str]]:
+    """Copy the chat for one turn. Returns (stage dir, hashes of work/ files at the start)."""
     stage = STAGE_ROOT / turn_id
     if stage.exists():
         shutil.rmtree(stage)
@@ -73,27 +128,67 @@ def prepare_stage(src: Path, access: str, turn_id: str) -> Path:
             p = os.path.join(root, f)
             os.chown(p, 0, 0)
             os.chmod(p, 0o644)
+    work = stage / "work"
+    work.mkdir(exist_ok=True)
+    baseline = _work_hashes(work)
     if access == "full":
-        uid, gid, _ = _agent_ids()
-        work = stage / "work"
-        work.mkdir(exist_ok=True)
+        import grp
+
+        gid = grp.getgrnam(GROUP).gr_gid
         for root, dirs, files in os.walk(work):
-            os.chown(root, uid, gid)
+            os.chown(root, 0, gid)
+            os.chmod(root, 0o2775)
             for f in files:
-                os.chown(os.path.join(root, f), uid, gid)
-    return stage
+                os.chown(os.path.join(root, f), 0, gid)
+                os.chmod(os.path.join(root, f), 0o664)
+    return stage, baseline
 
 
-def finish_stage(stage: Path, dst: Path, access: str) -> None:
-    """Full mode: merge new/changed files from the stage's work/ back. Then drop the stage."""
+def _who(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower() or "model"
+
+
+def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> dict:
+    """Three-way merge of one turn's work/ into the chat's work/, against the state at turn start.
+
+    - A file this turn changed is copied back if nobody else changed it meanwhile;
+      otherwise it is saved next to it as <name>.<who><ext> and reported as a conflict.
+    - A file this turn deleted is deleted only if nobody else changed it meanwhile.
+    So parallel turns can't silently overwrite each other's drafts.
+    """
+    report: dict = {"written": [], "deleted": [], "conflicts": []}
+    now = _work_hashes(work)
+    for rel, h in sorted(now.items()):
+        if baseline.get(rel) == h:
+            continue  # untouched by this turn
+        target = real / rel
+        cur = _hash(target) if target.is_file() else None
+        if cur == h:
+            continue  # the same content is already there
+        if cur == baseline.get(rel):  # unchanged since the turn started (or still absent)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(work / rel, target)
+            report["written"].append(f"work/{rel}")
+        else:
+            alt = target.with_name(f"{target.stem}.{_who(who)}{target.suffix}")
+            alt.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(work / rel, alt)
+            report["conflicts"].append(f"work/{rel} → work/{alt.relative_to(real)}")
+    for rel, h0 in sorted(baseline.items()):
+        if rel not in now:
+            target = real / rel
+            if target.is_file() and _hash(target) == h0:
+                target.unlink()
+                report["deleted"].append(f"work/{rel}")
+    return report
+
+
+def finish_stage(stage: Path, dst: Path, access: str, baseline: dict[str, str] | None = None,
+                 who: str = "model") -> dict:
+    """Full mode: merge this turn's work/ changes back (see merge_work). Then drop the stage."""
     try:
-        if access == "full":
-            work = stage / "work"
-            for p in work.rglob("*"):
-                if p.is_file() and not p.is_symlink():
-                    target = dst / "work" / p.relative_to(work)
-                    if not target.exists() or target.read_bytes() != p.read_bytes():
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(p, target)
+        if access != "full":
+            return {"written": [], "deleted": [], "conflicts": []}
+        return merge_work(stage / "work", dst / "work", baseline or {}, who)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

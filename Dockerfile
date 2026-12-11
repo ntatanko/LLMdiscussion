@@ -1,7 +1,8 @@
 # LLM Discussion — isolated container
 # - The server runs as root *inside* the container only to hand each turn to an
 #   unprivileged "agent" user (see app/sandbox.py). Capabilities are trimmed in compose.yaml.
-# - Model CLIs (claude, agy) run as "agent" on a read-only per-turn copy of the chat.
+# - Model CLIs run as separate unprivileged users (claude: claudeagent, agy: agent)
+#   on a read-only per-turn copy of the chat.
 FROM python:3.12-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -19,17 +20,27 @@ RUN apt-get update \
  && git config --system user.name "LLM Discussion" \
  && git config --system user.email "llm-discussion@localhost"
 
-# Unprivileged user that runs the model CLIs. Its config dirs become volumes for logins.
-RUN useradd --create-home --uid 1001 --shell /bin/bash agent
+# One unprivileged user per model CLI, so neither can read the other's login:
+#   agent       (1001) runs agy,    HOME /home/agent  (agy login lives in ~/.gemini)
+#   claudeagent (1002) runs claude, HOME /home/claude (claude state in ~/.claude)
+# Homes are mode 700. The shared group "agents" is only for work/ in full-agent mode.
+RUN groupadd --gid 1100 agents \
+ && useradd --create-home --uid 1001 --gid agents --shell /bin/bash agent \
+ && useradd --create-home --home-dir /home/claude --uid 1002 --gid agents --shell /bin/bash claudeagent
 USER agent
 WORKDIR /home/agent
-RUN curl -fsSL https://claude.ai/install.sh | bash \
- && curl -fsSL https://antigravity.google/cli/install.sh | bash \
- && mkdir -p /home/agent/.gemini /home/agent/.claude \
- && /home/agent/.local/bin/claude --version \
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
+ && mkdir -p /home/agent/.gemini \
  && /home/agent/.local/bin/agy --version
+USER claudeagent
+WORKDIR /home/claude
+RUN curl -fsSL https://claude.ai/install.sh | bash \
+ && mkdir -p /home/claude/.claude \
+ && /home/claude/.local/bin/claude --version
 USER root
-ENV PATH=/home/agent/.local/bin:$PATH
+RUN chmod 700 /home/agent /home/claude
+# each user can only traverse its own home, so each finds only its own CLI on PATH
+ENV PATH=/home/claude/.local/bin:/home/agent/.local/bin:$PATH
 
 WORKDIR /app
 COPY pyproject.toml uv.lock ./

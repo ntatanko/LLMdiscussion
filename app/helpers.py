@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 from .prompts import savers, transcript
-from .themes import list_files, read_text_for_prompt
+from .themes import list_files, read_text_for_prompt, theme_dir
 
 BRIEF = "context/brief.md"
 
@@ -31,9 +31,29 @@ def helpers(theme: dict) -> dict:
 
 # ---------- scout ----------
 
+_HASHES: dict[tuple, str] = {}  # (path, size, mtime_ns) -> content hash, so unchanged files aren't re-read
+
+
+def _content_hash(p: Path) -> str:
+    st = p.stat()
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _HASHES:
+        h = hashlib.sha1()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        _HASHES[key] = h.hexdigest()
+    return _HASHES[key]
+
+
 def files_signature(theme: dict) -> str:
-    """Changes when any context/work file (other than the brief) is added, removed or modified."""
-    rows = [f"{f['path']}:{f['size']}" for f in list_files(theme["slug"]) if f["path"] != BRIEF]
+    """Changes when any context/work file (other than the brief) is added, removed or edited.
+
+    Based on file contents, so a same-size edit refreshes the brief, while a
+    copy or git checkout that only touches timestamps does not.
+    """
+    d = theme_dir(theme["slug"])
+    rows = [f"{f['path']}:{_content_hash(d / f['path'])}" for f in list_files(theme["slug"]) if f["path"] != BRIEF]
     return hashlib.sha1("\n".join(sorted(rows)).encode()).hexdigest()[:16]
 
 
