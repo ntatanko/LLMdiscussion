@@ -6,6 +6,7 @@ const MAXP = 6;
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || "")) : `<pre>${esc(s)}</pre>`;
+try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
   readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files themselves. Any change they make is reverted."],
@@ -707,7 +708,26 @@ function renderDecision() {
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
   ];
   const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+  const preview = steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`;
+  if (S.decMin) {
+    // minimized: one line with the plan, the estimate and Run
+    el.classList.add("min");
+    el.innerHTML = `
+    <div class="dec-min">
+      <button class="link dec-toggle" id="dec-toggle" title="Show the full bar">▴ Show</button>
+      <b>${nR ? `Next step after round ${nR}` : "Start the discussion"}</b>
+      <div class="plan-preview">${preview}</div>
+      <div id="estimate" class="estimate grow">${S.est?.html || ""}</div>
+      <button class="primary" id="run" ${steps.length ? "" : "disabled"} title="Run ${S.dec.rounds} round(s) with this plan${S.dec.note ? " and your note" : ""}">▶ Run ${S.dec.rounds > 1 ? `${S.dec.rounds} rounds` : ""}</button>
+    </div>`;
+    $("#dec-toggle").onclick = () => setDecMin(false);
+    $("#run").onclick = runNow;
+    loadEstimate();
+    return;
+  }
+  el.classList.remove("min");
   el.innerHTML = `
+  <button class="link dec-toggle corner" id="dec-toggle" title="Minimize this bar to one line">▾ Minimize</button>
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
@@ -719,7 +739,7 @@ function renderDecision() {
           <button class="link" id="plan-seq" title="Everyone in turn, in participant order">all in turn</button>
           <button class="link" id="plan-par" title="Everyone at the same time">all parallel</button>
         </div>
-        <div class="plan-preview">${steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`}</div>
+        <div class="plan-preview">${preview}</div>
       </div>
       <div class="dec-row"><div id="estimate" class="estimate">${S.est?.html || ""}</div></div>
       ${newFiles.length ? `<div class="dec-row muted">New for round ${nR + 1}: ${newFiles.map((p) => `<span class="mono">${esc(p)}</span>${t.pinned.includes(p) ? " (pinned)" : ""}`).join(", ")}</div>` : ""}
@@ -764,12 +784,8 @@ function renderDecision() {
   el.querySelectorAll("[data-stage]").forEach((s) => s.onchange = () => { S.plan[s.dataset.stage] = +s.value; renderDecision(); });
   $("#plan-seq").onclick = () => { ps.forEach((p, i) => S.plan[p.id] = i + 1); renderDecision(); };
   $("#plan-par").onclick = () => { ps.forEach((p) => S.plan[p.id] = 1); renderDecision(); };
-  $("#run").onclick = async () => {
-    await flushSave();
-    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
-    S.dec.note = ""; S.dec.noteTouched = false;
-    S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
-  };
+  $("#run").onclick = runNow;
+  $("#dec-toggle").onclick = () => setDecMin(true);
   $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
   const spec = () => {
     const v = $("#synth-by").value;
@@ -790,6 +806,20 @@ function renderDecision() {
     await refresh(); renderAll();
   };
   if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
+}
+
+async function runNow() {
+  await flushSave();
+  await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/run`, { rounds: S.dec.rounds, plan: planSteps(), note: S.dec.note });
+  S.dec.note = ""; S.dec.noteTouched = false;
+  S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
+}
+
+// The bottom bar can be minimized to one line; the choice is remembered.
+function setDecMin(v) {
+  S.decMin = v;
+  try { localStorage.setItem("ld.decMin", v ? "1" : ""); } catch {}
+  renderDecision();
 }
 
 // Pre-run estimate under the round plan: calls, rough input tokens, Antigravity quota warnings.
