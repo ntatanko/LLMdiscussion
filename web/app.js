@@ -714,11 +714,11 @@ function renderDecision() {
     el.classList.add("min");
     el.innerHTML = `
     <div class="dec-min">
-      <button class="link dec-toggle" id="dec-toggle" title="Show the full bar">▴ Show</button>
       <b>${nR ? `Next step after round ${nR}` : "Start the discussion"}</b>
       <div class="plan-preview">${preview}</div>
       <div id="estimate" class="estimate grow">${S.est?.html || ""}</div>
       <button class="primary" id="run" ${steps.length ? "" : "disabled"} title="Run ${S.dec.rounds} round(s) with this plan${S.dec.note ? " and your note" : ""}">▶ Run ${S.dec.rounds > 1 ? `${S.dec.rounds} rounds` : ""}</button>
+      <button class="link dec-toggle" id="dec-toggle" title="Show the full bar">▴ Show</button>
     </div>`;
     $("#dec-toggle").onclick = () => setDecMin(false);
     $("#run").onclick = runNow;
@@ -727,7 +727,6 @@ function renderDecision() {
   }
   el.classList.remove("min");
   el.innerHTML = `
-  <button class="link dec-toggle corner" id="dec-toggle" title="Minimize this bar to one line">▾ Minimize</button>
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
@@ -774,6 +773,7 @@ function renderDecision() {
         ${t.status === "finished" ? `<span class="muted">Finished. Run again to continue.</span>` : ""}
       </div>
     </div>
+    <button class="link dec-toggle corner" id="dec-toggle" title="Minimize this bar to one line">▾ Minimize</button>
   </div>`;
   $("#note").oninput = (e) => { S.dec.note = e.target.value; S.dec.noteTouched = true; };
   $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); loadEstimate(); };
