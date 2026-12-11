@@ -89,6 +89,8 @@ Each answer shows the tokens it read (how many came from cache) and wrote, and e
 - Fact-checker, Clarifier, Red team, Security reviewer, Cost & performance analyst, Implementer.
 - Two presets that use them: Proposer / Critic / Fact-checker, and Author / Red team / Security / Cost.
 
+A preset sets the number of participants: one per role. Applying it keeps your first participants and their models, adds new ones (alternating Claude and Gemini) or removes extra ones, and puts new participants into the round plan.
+
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
 - *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
   - *Use only the brief* runs read-only chats without file tools, which is cheapest. In testing, Gemini's input fell from about 49k to 16k tokens per turn.

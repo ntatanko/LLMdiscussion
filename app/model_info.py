@@ -1,11 +1,13 @@
 """Short model descriptions shown in the model pickers.
 
 Sources (checked 2026-12-11):
-- Claude: Anthropic model reference (capability positioning and API prices per 1M tokens).
+- Claude: Anthropic model reference (capability positioning; relative token cost used for the 1-5 scale).
 - Gemini / Orchestrator: Google Antigravity "Choose a model" docs (antigravity.google/docs/models)
   for use cases, context and effort levels; `agy usage` says quota is consumed in proportion to
-  token cost. Neon vs Carbon speed/price comparisons are from third-party write-ups only and are
+  token cost. Neon vs Carbon speed comparisons are from third-party write-ups only and are
   marked "unverified".
+No prices are shown: the app runs on subscriptions (claude CLI, agy), so what matters is how fast
+a model uses up the plan's limits.
 `tokens` is a relative 1-5 scale of how fast a model uses up quota/limits at the same effort.
 Edit freely: the UI reads this file at startup.
 """
@@ -18,38 +20,38 @@ MODEL_INFO: dict[str, dict] = {
         "good_for": "Anthropic's most capable model: hardest reasoning, long multi-step analysis, final judge or rapporteur on difficult topics.",
         "speed": "slow; turns on hard questions can take minutes",
         "tokens": 5,
-        "note": "About 2x Opus 5.5 per token. Use sparingly; start at high effort.",
+        "note": "Uses limits about twice as fast as Opus 5.5. Use sparingly; start at high effort.",
     },
     "claude-opus-5-5": {
         "good_for": "Strong default for serious discussions: deep reasoning, architecture and design trade-offs, careful critique, synthesis.",
         "speed": "medium",
         "tokens": 4,
-        "note": "About 2x Sonnet 5.5 per token. Effort default is medium.",
+        "note": "Uses limits about twice as fast as Sonnet 5.5. Effort default is medium.",
     },
     "claude-sonnet-5-5": {
         "good_for": "Balanced everyday participant: good reasoning at lower cost, fast replies, many rounds.",
         "speed": "fast",
         "tokens": 3,
-        "note": "Half the per-token price of Opus 5.5.",
+        "note": "Uses limits about half as fast as Opus 5.5.",
     },
     "claude-haiku-5-5": {
         "good_for": "Cheap and quick: short checks, a lightweight judge, summaries, history digests, testing a setup.",
         "speed": "very fast",
         "tokens": 1,
-        "note": "About 1/20 of Sonnet's price; weaker on hard reasoning.",
+        "note": "Barely touches limits; weaker on hard reasoning.",
     },
     # ---- Gemini (agy) ----
     "gemini-4-neon": {
         "good_for": "Google's default frontier model in Antigravity: strong general reasoning, complex design questions, long context (up to 512K).",
         "speed": "medium",
         "tokens": 4,
-        "note": "Default planner of the Orchestrator. Reported ~$3/$15 per 1M tokens (unverified).",
+        "note": "Default planner of the Orchestrator.",
     },
     "gemini-4-carbon": {
         "good_for": "Deep, long-horizon reasoning where depth matters more than speed.",
         "speed": "slow (reported slower than Neon, unverified)",
         "tokens": 4,
-        "note": "Effort up to high only. Price reported to have risen on Dec 1 to ~$4/$20 (unverified).",
+        "note": "Effort up to high only. Reported to use quota faster than Neon (unverified).",
     },
     "gemini-4-hydrogen": {
         "good_for": "Fast everyday tasks without a planning phase: quick answers, drafts, summaries, a second opinion.",

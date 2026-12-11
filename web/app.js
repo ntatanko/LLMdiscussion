@@ -54,7 +54,14 @@ function opts(list, sel) {
 
 // ---------- boot ----------
 async function boot() {
-  S.catalog = await api("GET", "/api/catalog");
+  // the server may still be starting (e.g. right after `docker compose up`): retry quietly
+  for (let i = 0; ; i++) {
+    try { const r = await fetch("/api/catalog"); if (r.ok) { S.catalog = await r.json(); break; } } catch {}
+    if (i === 30) { $("#empty").innerHTML = "<h1>Server not reachable</h1><p>Start it with <code>docker compose up -d</code>, then reload this page.</p>"; return; }
+    if (i === 1) $("#empty").innerHTML = "<h1>Connecting to the server…</h1>";
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  $("#empty").innerHTML = `<h1>Claude × Gemini discussions</h1><p>Create a chat to start. Each chat gets its own folder with context files, round transcripts and results.</p>`;
   $("#themes-dir").textContent = `Chats folder: ${S.catalog.themes_dir}`;
   await loadThemes();
   const h = decodeURIComponent(location.hash.slice(1));
@@ -241,7 +248,7 @@ function renderSetup() {
       <div class="row" style="margin-bottom:10px">
         <h2 class="grow" style="margin:0">Participants (${t.participants.length}/${MAXP})</h2>
         <label style="margin:0;display:flex;gap:6px;align-items:center;font-weight:400">Role preset
-          <select id="preset" ${busy ? "disabled" : ""}><option value="">Apply…</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: v.label })))}</select></label>
+          <select id="preset" ${busy ? "disabled" : ""}><option value="">Apply…</option>${opts(Object.entries(S.catalog.presets).map(([k, v]) => ({ id: k, label: `${v.label} (${v.roles.length} participants)` })))}</select></label>
         <button id="add-p" ${t.participants.length >= MAXP || busy ? "disabled" : ""}>+ Add participant</button>
       </div>
       <div class="participants">${t.participants.map(pCard).join("")}</div>
@@ -319,17 +326,22 @@ function wireSetup() {
   });
   $("#add-p").onclick = () => {
     const ps = structuredClone(t.participants);
-    const be = ps.length % 2 ? "agy" : "claude", m = models(be)[0]?.id || "";
-    ps.push({ id: Math.random().toString(16).slice(2, 10), name: `Participant ${ps.length + 1}`, backend: be, model: m,
-      effort: efforts(be, m).includes("high") ? "high" : efforts(be, m)[0], role: "judge", role_prompt: S.catalog.roles.judge.prompt });
+    ps.push(newParticipant(ps, "judge"));
     saveParticipants(ps);
   };
   $("#preset").onchange = (e) => {
     const pr = S.catalog.presets[e.target.value]; if (!pr) return;
-    const ps = structuredClone(t.participants).map((p, i) => {
-      const role = pr.roles[i % pr.roles.length];  // presets list 4 roles; repeat for participants 5-6
-      return { ...p, role, role_prompt: S.catalog.roles[role].prompt };
+    // one participant per role: keep the first ones (and their models), add or remove the rest
+    const ps = structuredClone(t.participants).slice(0, pr.roles.length);
+    while (ps.length < pr.roles.length) ps.push(newParticipant(ps, pr.roles[ps.length]));
+    const roleNames = new Set(Object.values(S.catalog.roles).map((r) => r.label.replace("…", "")));
+    pr.roles.forEach((role, i) => {
+      const label = S.catalog.roles[role].label;
+      // a seat the app named after its old role gets the new role's name; your own names stay
+      const auto = roleNames.has(ps[i].name.replace(/ \d+$/, ""));
+      Object.assign(ps[i], { role, role_prompt: S.catalog.roles[role].prompt }, auto ? { name: label } : {});
     });
+    ps.forEach((p, i) => { if (ps.some((q, j) => j < i && q.name === p.name)) p.name = `${p.name} ${i + 1}`; });
     saveParticipants(ps);
   };
   document.querySelectorAll(".pcard").forEach((card) => {
@@ -357,6 +369,16 @@ function wireSetup() {
   document.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => {
     const ps = structuredClone(t.participants), j = +b.dataset.up; [ps[j - 1], ps[j]] = [ps[j], ps[j - 1]]; saveParticipants(ps);
   });
+}
+
+function newParticipant(ps, role) {
+  // alternate CLIs so a new seat brings a different model family
+  const be = ps.filter((p) => p.backend === "claude").length > ps.filter((p) => p.backend === "agy").length ? "agy" : "claude";
+  const m = models(be)[0]?.id || "", ef = efforts(be, m);
+  let name = S.catalog.roles[role]?.label?.replace("…", "") || `Participant ${ps.length + 1}`;
+  if (ps.some((p) => p.name === name)) name = `${name} ${ps.length + 1}`;
+  return { id: Math.random().toString(16).slice(2, 10), name, backend: be, model: m,
+    effort: ef.includes("high") ? "high" : ef[0], role, role_prompt: S.catalog.roles[role]?.prompt || "" };
 }
 
 async function saveParticipants(ps) { await save({ participants: ps }); renderSetup(); renderDecision(); }
@@ -569,7 +591,7 @@ function turnCard(r, t) {
     ${fc}
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
-      <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}${u.cost_usd ? `<span>$${u.cost_usd.toFixed(3)}</span>` : ""}
+      <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}
       <span class="sp"></span>
       ${long ? `<button class="link" data-more>expand</button>` : ""}
       ${S.d.busy ? "" : `
@@ -705,16 +727,18 @@ function renderDecision() {
 // Round plan: S.plan maps participant id -> step number (0 = skip this round).
 function ensurePlan() {
   const ps = S.d.theme.participants;
-  if (S.plan && ps.every((p) => p.id in S.plan)) {
-    for (const id of Object.keys(S.plan)) if (!ps.some((p) => p.id === id)) delete S.plan[id];
-    return;
+  if (!S.plan) {
+    const saved = S.d.theme.round_plan || [];
+    S.plan = {};
+    ps.forEach((p, i) => {
+      const k = saved.findIndex((step) => step.includes(p.id));
+      if (k >= 0) S.plan[p.id] = k + 1;
+      else if (!saved.length) S.plan[p.id] = i + 1;  // no saved plan: everyone in turn
+    });
   }
-  const saved = S.d.theme.round_plan || [];
-  S.plan = {};
-  ps.forEach((p, i) => {
-    const k = saved.findIndex((step) => step.includes(p.id));
-    S.plan[p.id] = saved.length ? (k >= 0 ? k + 1 : 0) : i + 1;
-  });
+  for (const id of Object.keys(S.plan)) if (!ps.some((p) => p.id === id)) delete S.plan[id];
+  // participants new to the plan (added, or from a preset) speak after everyone else
+  ps.forEach((p) => { if (!(p.id in S.plan)) S.plan[p.id] = Math.max(0, ...Object.values(S.plan)) + 1; });
 }
 function planSteps() {
   const ps = S.d.theme.participants, by = new Map();

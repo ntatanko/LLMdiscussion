@@ -120,22 +120,14 @@ ROLES: dict[str, dict] = {
     "custom": {"label": "Custom…", "prompt": ""},
 }
 
+# A preset sets both the roles and the number of participants (one per role, in speaking order).
 PRESETS: dict[str, dict] = {
-    "proposer_critic": {"label": "Proposer / Critic", "roles": ["proposer", "critic", "critic", "critic"]},
-    "experts": {"label": "Two domain experts", "roles": ["expert_a", "expert_b", "expert_a", "expert_b"]},
-    "debate": {"label": "Debater pro / con", "roles": ["pro", "con", "judge", "judge"]},
-    "proposal_checked": {
-        "label": "Proposer / Critic / Fact-checker",
-        "roles": ["proposer", "critic", "fact_checker", "judge"],
-    },
-    "design_review": {
-        "label": "Author / Red team / Security / Cost",
-        "roles": ["author", "red_team", "security", "cost_perf"],
-    },
-    "author_reviewer_judge": {
-        "label": "Author / Reviewer / Judge",
-        "roles": ["author", "reviewer", "judge", "reviewer"],
-    },
+    "proposer_critic": {"label": "Proposer / Critic", "roles": ["proposer", "critic"]},
+    "experts": {"label": "Two domain experts", "roles": ["expert_a", "expert_b"]},
+    "debate": {"label": "Debate: pro / con / judge", "roles": ["pro", "con", "judge"]},
+    "proposal_checked": {"label": "Proposer / Critic / Fact-checker", "roles": ["proposer", "critic", "fact_checker"]},
+    "author_reviewer_judge": {"label": "Author / Reviewer / Judge", "roles": ["author", "reviewer", "judge"]},
+    "design_review": {"label": "Author / Red team / Security / Cost", "roles": ["author", "red_team", "security", "cost_perf"]},
 }
 
 SYNTH_TEMPLATES: dict[str, dict] = {

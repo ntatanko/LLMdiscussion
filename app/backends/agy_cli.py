@@ -91,7 +91,6 @@ class AgyBackend(Backend):
                 "cache_write_tokens": 0,
                 "output_tokens": (usage.get("output_tokens", 0) or 0) + (usage.get("thinking_tokens", 0) or 0),
                 "thinking_tokens": usage.get("thinking_tokens", 0) or 0,
-                "cost_usd": None,
                 "duration_s": r.get("duration_seconds", 0),
             }
             if r.get("status") != "SUCCESS":

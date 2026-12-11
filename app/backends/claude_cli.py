@@ -67,7 +67,6 @@ class ClaudeBackend(Backend):
                 "cache_write_tokens": cwrite,
                 "output_tokens": usage.get("output_tokens", 0),
                 "thinking_tokens": (usage.get("output_tokens_details") or {}).get("thinking_tokens", 0),
-                "cost_usd": obj.get("total_cost_usd"),
                 "duration_s": (obj.get("duration_ms") or obj.get("duration_api_ms") or 0) / 1000,
                 "api_error_status": obj.get("api_error_status"),
             }
