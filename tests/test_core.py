@@ -355,3 +355,46 @@ def test_user_presets_api(monkeypatch):
         assert cl.delete("/api/presets/u-my-review").json() == {"ok": True}
         assert cl.delete("/api/presets/u-my-review").status_code == 404
         assert cl.get("/api/themes").json() == []  # the presets file is not a chat
+
+
+def test_agent_env_keeps_secrets_per_backend():
+    from app.sandbox import agent_env
+    env = {"PATH": "/bin", "LANG": "C.UTF-8", "LC_ALL": "C", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
+           "ANTHROPIC_API_KEY": "k", "GEMINI_X": "g", "LLMD_SANDBOX": "1", "GPG_KEY": "x"}
+    claude, agy = agent_env("claude", env), agent_env("agy", env)
+    assert claude["CLAUDE_CODE_OAUTH_TOKEN"] == "secret" and "GEMINI_X" not in claude
+    assert not any(k.startswith(("CLAUDE", "ANTHROPIC")) for k in agy) and agy["GEMINI_X"] == "g"
+    for e in (claude, agy):
+        assert e["PATH"] == "/bin" and e["LC_ALL"] == "C" and "LLMD_SANDBOX" not in e and "GPG_KEY" not in e
+
+
+def test_partial_helper_output_is_not_saved(monkeypatch):
+    t = T.create_theme("partial")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "a.txt").write_text("hello")
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": FakeBackend([("text", "half a sum", {}), ("error", "Timed out", {})]),
+                                             "agy": FakeBackend([])})
+    spec = {"backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}
+    with pytest.raises(RuntimeError, match="not saved: Timed out .*partial output discarded"):
+        _run(runner._digest_to(t["slug"], spec, 1))
+    assert not (d / "rounds" / "digest.md").exists()
+    with pytest.raises(RuntimeError, match="Scout brief not saved"):
+        _run(runner._run_scout(t["slug"]))
+    assert not (d / "context" / "brief.md").exists()
+
+
+def test_job_commits_moderator_edits_before_revert(monkeypatch):
+    t = T.create_theme("edits")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "notes.md").write_text("my manual edit")  # not uploaded, not committed
+
+    async def job():
+        runner.enforce_access(t["slug"], "readonly", "x")  # what a helper turn does afterwards
+
+    _run(runner._job(t["slug"], job, "awaiting_decision"))
+    assert (d / "context" / "notes.md").read_text() == "my manual edit"
+    # in the sandbox read-only modes never revert the real folder
+    monkeypatch.setattr(runner, "SANDBOX", True)
+    (d / "context" / "notes.md").write_text("edited again")
+    assert runner.enforce_access(t["slug"], "readonly", "x") == []
+    assert (d / "context" / "notes.md").read_text() == "edited again"

@@ -17,7 +17,7 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
     if _cache is not None and not refresh:
         return _cache
     try:
-        out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60, **cli_kwargs()).stdout
+        out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60, **cli_kwargs("agy")).stdout
     except (OSError, subprocess.TimeoutExpired):
         out = ""
     fams: dict[str, dict] = {}
@@ -105,7 +105,7 @@ def agy_usage() -> dict:
 
     try:
         out = subprocess.run(wrap_cmd(["agy", "usage", "--json"]), capture_output=True, text=True,
-                             timeout=60, **cli_kwargs()).stdout
+                             timeout=60, **cli_kwargs("agy")).stdout
         data = json.loads(out)
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         return {"ok": False, "error": f"agy usage failed: {e}", "groups": []}

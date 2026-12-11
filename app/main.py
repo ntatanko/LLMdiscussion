@@ -21,6 +21,7 @@ from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
+from .sandbox import SANDBOX
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 
@@ -82,6 +83,7 @@ async def catalog(refresh: bool = False):
         "user_presets": UP.list_presets(),
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
         "themes_dir": T.display_path(T.THEMES_DIR),
+        "sandbox": SANDBOX,
     }
 
 

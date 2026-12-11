@@ -71,7 +71,14 @@ def snapshot(slug: str, msg: str) -> None:
 
 
 def enforce_access(slug: str, access: str, label: str) -> list[str]:
-    """Read-only modes: revert anything a model changed. Full mode: commit it."""
+    """Read-only modes: revert anything a model changed. Full mode: commit it.
+
+    In the Docker sandbox models only ever see a per-turn copy, so in read-only
+    modes nothing they do can reach the real chat folder: any change there is
+    the moderator's own and must not be reverted.
+    """
+    if SANDBOX and access != "full":
+        return []
     d = T.theme_dir(slug)
     changed = [ln[3:] for ln in T.git(d, "status", "--porcelain").stdout.splitlines() if ln.strip()]
     if not changed:
@@ -292,6 +299,18 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str)
             next_note, note_source = "Facilitator's questions for this round:\n" + review["questions"], "facilitator"
 
 
+def _require_ok(h: Hub, t: dict, what: str) -> None:
+    """Helpers and synthesis save their output only when the turn finished cleanly.
+
+    After a timeout, crash or cancel the turn keeps its partial text; saving that
+    would feed a truncated brief/digest/summary into later rounds.
+    """
+    if t["error"] or h.cancelled or not t["text"]:
+        why = t["error"] or ("cancelled" if h.cancelled else "empty answer")
+        kept = f" ({len(t['text'])} chars of partial output discarded)" if t["text"] else ""
+        raise RuntimeError(f"{what} not saved: {why}{kept}")
+
+
 def _helper_participant(spec: dict, name: str) -> dict:
     return {"id": name.lower(), "name": name, "backend": spec["backend"], "model": spec["model"],
             "effort": spec.get("effort", "low"), "role": "custom"}
@@ -306,8 +325,7 @@ async def _run_scout(slug: str) -> None:
     t = await run_turn(slug, theme, _helper_participant(spec, "Scout"), 0,
                        build_scout_prompt(theme, int(spec.get("max_words", 1500))), "readonly")
     enforce_access(slug, "readonly", "scout")
-    if t["error"] and not t["text"]:
-        raise RuntimeError(t["error"])
+    _require_ok(h, t, "Scout brief")
     d = T.theme_dir(slug)
     (d / BRIEF).write_text(t["text"].strip() + "\n")
     theme = T.load_theme(slug)
@@ -336,7 +354,9 @@ async def _review_round(slug: str, rnd: dict) -> dict | None:
     except Exception as e:  # noqa: BLE001
         h.publish({"type": "error", "message": f"Round review failed: {e}"})
         return None
-    if not t["text"]:
+    if t["error"] or not t["text"]:
+        if t["error"]:
+            h.publish({"type": "error", "message": f"Round review not used: {t['error']}"})
         return None
     review = parse_review(t["text"]) | {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {})}
     rnd["review"] = review
@@ -362,6 +382,8 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
     h.publish({"type": "status", "status": "running"})
     status = final_status
     try:
+        # commit the moderator's own edits first, so no revert later in this job can lose them
+        await asyncio.to_thread(snapshot, slug, "Moderator changes")
         await coro_factory()
     except Exception as e:  # noqa: BLE001
         h.publish({"type": "error", "message": f"{type(e).__name__}: {e}"})
@@ -410,8 +432,7 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         access = "paste" if theme["access"] == "paste" else "readonly"
         t = await run_turn(slug, theme, p, 0, prompt, access)
         enforce_access(slug, access, "synthesis")
-        if t["error"] and not t["text"]:
-            raise RuntimeError(t["error"])
+        _require_ok(h, t, tpl["file"])
         header = (f"<!-- written by {p['name']} ({p['backend']}/{p['model']}/{p['effort']}) "
                   f"on {time.strftime('%Y-%m-%d %H:%M')} -->\n\n")
         (T.theme_dir(slug) / tpl["file"]).write_text(header + t["text"] + "\n")
@@ -445,8 +466,7 @@ async def _digest_to(slug: str, spec: dict, upto: int) -> None:
     prompt = build_digest_prompt(theme, T.load_rounds(slug), upto, prev, prev_upto)
     t = await run_turn(slug, theme, p, 0, prompt, "paste")
     enforce_access(slug, "paste", "digest")
-    if t["error"] and not t["text"]:
-        raise RuntimeError(t["error"])
+    _require_ok(h, t, "Digest")
     (T.theme_dir(slug) / "rounds" / "digest.md").write_text(t["text"] + "\n")
     theme = T.load_theme(slug)
     theme["digest_upto"] = upto

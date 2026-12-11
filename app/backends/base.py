@@ -64,7 +64,7 @@ class Backend:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,  # own process group so cancel kills children too
             limit=16 * 1024 * 1024,
-            **cli_kwargs(),  # container mode: the agent user's environment
+            **cli_kwargs(self.name),  # container mode: the agent user's environment
         )
         procs.add(proc)
         stderr_chunks: list[bytes] = []

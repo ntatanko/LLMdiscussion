@@ -227,3 +227,4 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 .review .rv-sec p, .review .rv-sec ul, .review .rv-sec ol { margin: 2px 0; }
 .badge.conv-yes { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
 .badge.conv-no { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.warn-note { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; font-size: 13px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 12%, transparent); }

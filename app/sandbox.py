@@ -25,12 +25,30 @@ def _agent_ids() -> tuple[int, int, str]:
     return pw.pw_uid, pw.pw_gid, pw.pw_dir
 
 
-def cli_kwargs() -> dict:
+# Each CLI gets a minimal environment: the shared basics plus only its own
+# variables. Above all, CLAUDE_CODE_OAUTH_TOKEN never reaches agy turns.
+BASE_ENV = {"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "DISABLE_AUTOUPDATER", "SSL_CERT_FILE", "SSL_CERT_DIR",
+            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+BASE_PREFIXES = ("LC_",)
+BACKEND_PREFIXES = {
+    "claude": ("CLAUDE_", "ANTHROPIC_"),
+    "agy": ("GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_"),
+}
+
+
+def agent_env(backend: str, environ: dict | None = None) -> dict:
+    """The environment a CLI turn sees: basics + its own backend's variables only."""
+    environ = os.environ if environ is None else environ
+    own = BASE_PREFIXES + BACKEND_PREFIXES.get(backend, ())
+    return {k: v for k, v in environ.items() if k in BASE_ENV or k.startswith(own)}
+
+
+def cli_kwargs(backend: str) -> dict:
     """Extra subprocess kwargs (the agent's environment); no-op outside the container."""
     if not SANDBOX:
         return {}
     _, _, home = _agent_ids()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("LLMD_")}
+    env = agent_env(backend)
     env.update(HOME=home, USER=AGENT, LOGNAME=AGENT)
     return {"env": env}
 

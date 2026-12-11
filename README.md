@@ -19,6 +19,8 @@ Then open http://localhost:8765.
 The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as an unprivileged `agent` user on a per-turn copy of the chat:
 - **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
 - **Full agent:** only `work/` is writable, and new or changed files there are copied back to the chat after the turn.
+- **Credentials:** each CLI gets a minimal environment with only its own variables. `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`.
+- **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
 
 The UI is published on `127.0.0.1` only.
 
@@ -130,7 +132,9 @@ The **decision bar** offers:
 
 ## Notes
 
-- Claude in read-only mode gets only `Read, Grep, Glob`. `agy` has no hard tool switch in print mode, so read-only for agy relies on the prompt plus the automatic git revert after each turn.
+- Claude in read-only mode gets only `Read, Grep, Glob`. `agy` has no hard tool switch in print mode, so **outside Docker, read-only for agy is not enforced**: it relies on the prompt plus a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
+- Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
+- The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.
 - Claude turns run with `--setting-sources ""`, so your personal CLAUDE.md, hooks and plugins don't leak into the discussion.
 - Prompts longer than about 800 KB are passed to agy as a file (macOS argument limit).
 

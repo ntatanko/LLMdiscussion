@@ -253,6 +253,7 @@ function renderSetup() {
       <div class="access">${Object.entries(ACCESS).map(([k, [l, d]]) => `
         <label><input type="radio" name="access" value="${k}" ${t.access === k ? "checked" : ""} ${busy ? "disabled" : ""}>
           <span><b>${l}</b><span class="muted">${d}</span></span></label>`).join("")}</div>
+      ${!S.catalog.sandbox && t.access !== "paste" && t.participants.some((p) => p.backend === "agy") ? `<p class="warn-note">⚠ Running outside Docker: read-only isn't enforced for agy (Gemini). It could write files outside this chat. Use Docker, or <b>Paste only</b>, for files you don't fully trust.</p>` : ""}
     </div>
     <div class="card">
       <h2>Run settings</h2>
