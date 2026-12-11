@@ -9,7 +9,8 @@ from .themes import cut_off, file_block, list_files, project_pins, read_text_for
 ACCESS_TEXT = {
     "readonly": (
         "Your working directory is the chat folder. Other context files are listed below; "
-        "open and search them with your read-only tools when relevant. "
+        "open and search them with your read-only tools when relevant (shell commands are blocked: "
+        "use the file tools, e.g. grep_search, find_by_name, list_dir and view_file, or Grep, Glob and Read). "
         "Do NOT create, modify or delete any files: changes are reverted automatically."
     ),
     "paste": (

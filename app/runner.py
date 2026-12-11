@@ -176,6 +176,11 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
     except Exception as e:  # noqa: BLE001
         turn["error"] = f"{type(e).__name__}: {e}"
         turn["text"] = "".join(streamed).strip()
+    if not turn["error"] and not turn["text"].strip():
+        # e.g. agy in plan mode tried a shell command, got it blocked, and ended without an answer
+        shell = any(x.startswith("run_command") for x in turn["tools"])
+        turn["error"] = "Empty answer" + (": it tried a shell command, which is blocked outside Full agent"
+                                          if shell else "")
     # never keep a secret in a transcript, even if a model or CLI echoed it
     for k in ("text", "error"):
         if turn.get(k):

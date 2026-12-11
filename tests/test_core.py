@@ -1117,3 +1117,17 @@ def test_projects_share_files_and_instructions(tmp_themes, monkeypatch, tmp_path
         assert cl.get(f"/api/themes/{a['slug']}").json()["project"] is None
         assert cl.get("/api/projects").json() == [] and any((tmp_themes / ".trash" / "projects").iterdir())
         assert cl.get(f"/api/projects/{ps}/raw", params={"path": "../../x"}).status_code == 404
+
+
+def test_an_empty_answer_is_an_error(monkeypatch):
+    class Silent(FakeBackend):
+        async def stream(self, req, procs):
+            from app.backends.base import Event
+            yield Event("tool", "run_command grep -n foo app/main.py")
+            yield Event("done", "", {"input_tokens": 1})
+    t = T.create_theme("silent")
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": Silent([]), "agy": Silent([])})
+    tr = _run(runner.run_turn(t["slug"], t, t["participants"][1], 1, "prompt", "readonly"))
+    assert tr["error"].startswith("Empty answer") and "shell command" in tr["error"]
+    from app.prompts import ACCESS_TEXT
+    assert "grep_search" in ACCESS_TEXT["readonly"] and "shell commands are blocked" in ACCESS_TEXT["readonly"]

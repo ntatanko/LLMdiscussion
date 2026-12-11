@@ -105,7 +105,8 @@ def build_scout_prompt(theme: dict, max_words: int, access: str = "readonly") ->
         body = "\n\n".join(f"### `{f['path']}`\n{file_block(f['path'], read_text_for_prompt(d / f['path']))}"
                             for f in files)
     else:
-        how = "Read the files in the chat folder with your tools (list, search, read); open what matters for the topic, skim the rest."
+        how = ("Read the files in the chat folder with your file tools (list, search, read; shell commands are "
+               "blocked); open what matters for the topic, skim the rest.")
         body = ""
     return f"""# Scout brief for: {theme['title']}
 
