@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import signal
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Literal
@@ -13,8 +14,10 @@ from ..sandbox import cli_kwargs, wrap_cmd
 
 Access = Literal["readonly", "paste", "full"]
 
-# macOS ARG_MAX is ~1 MiB; keep a safe margin for env + other args.
-MAX_ARG_PROMPT = 800_000
+# A prompt passed as one command-line argument (agy --print=...) is capped by Linux at
+# MAX_ARG_STRLEN = 128 KiB per argument (macOS: ~1 MiB for all of them). Above this the
+# prompt goes to a file the CLI is told to read. Backends that use stdin (claude) are not affected.
+MAX_ARG_PROMPT = 120_000
 
 
 @dataclass
@@ -46,16 +49,17 @@ class Backend:
         raise NotImplementedError
 
     async def stream(self, req: TurnRequest, procs: set) -> AsyncIterator[Event]:
-        prompt_arg = req.prompt
-        if len(prompt_arg.encode()) > MAX_ARG_PROMPT:
-            pfile = req.cwd / "rounds" / ".prompt-overflow.md"
+        cmd, stdin_bytes = self.build_cmd(req, req.prompt)
+        pfile = None
+        if stdin_bytes is None and len(req.prompt.encode()) > MAX_ARG_PROMPT:
+            # one file per call: parallel turns in the same folder must not overwrite each other's
+            pfile = req.cwd / "rounds" / f".prompt-overflow-{uuid.uuid4().hex[:8]}.md"
             pfile.parent.mkdir(parents=True, exist_ok=True)
             pfile.write_text(req.prompt)
-            prompt_arg = (
+            pfile.chmod(0o644)  # the CLI runs as its own user
+            cmd, stdin_bytes = self.build_cmd(req, (
                 f"Your full instructions are in the file {pfile}. Read the whole file "
-                "first (it is long; read it in parts if needed), then follow it exactly."
-            )
-        cmd, stdin_bytes = self.build_cmd(req, prompt_arg)
+                "first (it is long; read it in parts if needed), then follow it exactly."))
         proc = await asyncio.create_subprocess_exec(
             *wrap_cmd(cmd, self.name),
             cwd=str(req.cwd),
@@ -103,6 +107,8 @@ class Backend:
             got_done = True
         finally:
             procs.discard(proc)
+            if pfile:
+                pfile.unlink(missing_ok=True)
             # always end the whole process group: a CLI that exited may leave tool or MCP children behind
             kill_proc(proc)
             await err_task

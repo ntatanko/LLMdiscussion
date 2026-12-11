@@ -798,3 +798,27 @@ def test_estimate_lists_claude_calls_by_model(monkeypatch):
     e = runner.estimate(t, 3, plan)
     cl = [p for p in t["participants"] if p["backend"] == "claude"]
     assert sum(c["calls"] for c in e["claude_calls"]) == 3 * len(cl)
+
+
+def test_long_argv_prompt_goes_to_a_file(tmp_path):
+    from app.backends.base import MAX_ARG_PROMPT, Backend, TurnRequest
+
+    seen = []
+    class ArgvBackend(Backend):  # like agy: the prompt is a command-line argument
+        name = "agy"
+        def build_cmd(self, req, prompt_arg):
+            seen.append(prompt_arg)
+            files = list((req.cwd / "rounds").glob(".prompt-overflow-*.md")) if (req.cwd / "rounds").exists() else []
+            seen.append([f.read_text() == req.prompt for f in files])
+            return ["true"], None
+        def parse_line(self, obj):
+            return []
+    async def go(prompt):
+        req = TurnRequest(prompt=prompt, cwd=tmp_path, model="m", effort="low", access="paste", timeout_s=10)
+        return [e async for e in ArgvBackend().stream(req, set())]
+    _run(go("short"))
+    assert seen[0] == "short"
+    seen.clear()
+    _run(go("x" * (MAX_ARG_PROMPT + 1)))  # over Linux's 128 KiB per-argument cap
+    assert len(seen[2]) < 500 and ".prompt-overflow-" in seen[2] and seen[3] == [True]
+    assert not list((tmp_path / "rounds").glob(".prompt-overflow-*"))  # removed after the call

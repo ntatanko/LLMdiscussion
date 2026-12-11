@@ -441,9 +441,9 @@ async def scout(slug: str):
 
 
 class SuggestBody(BaseModel):
-    backend: Literal["claude", "agy"] = "claude"
-    model: str = "claude-opus-5-5"
-    effort: str = "high"
+    backend: Literal["claude", "agy"] = ADV.DEFAULT_ADVISOR["backend"]
+    model: str = ADV.DEFAULT_ADVISOR["model"]
+    effort: str = ADV.DEFAULT_ADVISOR["effort"]
     answers: list[dict] | None = None  # [{q, a}]: revise the last suggestion with these answers
 
 
