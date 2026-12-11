@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .roles import ROLES
-from .themes import list_files, read_text_for_prompt
+from .themes import cut_off, list_files, read_text_for_prompt
 
 ACCESS_TEXT = {
     "readonly": (
@@ -111,7 +111,11 @@ def _turn_block(t: dict) -> str:
     head = f"#### {p['name']} ({p.get('role_label') or role_label(p)})"
     if t.get("edited"):
         head += " [edited by moderator]"
-    body = t.get("text") or (f"[no answer: {t['error']}]" if t.get("error") else "[empty]")
+    body = (t.get("text") or "").strip()
+    if cut_off(t):  # the model stopped mid-answer (timeout, cancel, crash): say so, don't pass it off as complete
+        body += f"\n\n[cut off: {t['error']}]"
+    elif not body:
+        body = f"[no answer: {t['error']}]" if t.get("error") else "[empty]"
     return f"{head}\n\n{body.strip()}\n"
 
 

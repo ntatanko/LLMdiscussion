@@ -50,17 +50,22 @@ def _ids(backend: str) -> tuple[int, int, str, str]:
 BASE_ENV = {"PATH", "LANG", "LANGUAGE", "TZ", "TERM", "DISABLE_AUTOUPDATER", "SSL_CERT_FILE", "SSL_CERT_DIR",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
 BASE_PREFIXES = ("LC_",)
-BACKEND_PREFIXES = {
-    "claude": ("CLAUDE_", "ANTHROPIC_"),
-    "agy": ("GEMINI_", "GOOGLE_", "AGY_", "ANTIGRAVITY_"),
+# Exact names, never prefixes: a stray ANTHROPIC_API_KEY or GEMINI_API_KEY in .env would
+# switch the CLI from your subscription to the paid API. agy signs in with the files in
+# its own home, so it needs nothing extra. Add names here only on purpose.
+BACKEND_ENV = {
+    "claude": {"CLAUDE_CODE_OAUTH_TOKEN"},
+    "agy": set(),
 }
+# Variables that bill an API key instead of the subscription; logged once if set, never passed on.
+PAID_API_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY")
 
 
 def agent_env(backend: str, environ: dict | None = None) -> dict:
-    """The environment a CLI turn sees: basics + its own backend's variables only."""
+    """The environment a CLI turn sees: basics + its own backend's exact variables only."""
     environ = os.environ if environ is None else environ
-    own = BASE_PREFIXES + BACKEND_PREFIXES.get(backend, ())
-    return {k: v for k, v in environ.items() if k in BASE_ENV or k.startswith(own)}
+    own = BASE_ENV | BACKEND_ENV.get(backend, set())
+    return {k: v for k, v in environ.items() if k in own or k.startswith(BASE_PREFIXES)}
 
 
 def cli_kwargs(backend: str) -> dict:

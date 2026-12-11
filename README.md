@@ -19,10 +19,11 @@ Then open http://localhost:8765.
 The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat: `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
 - **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
 - **Full agent:** only `work/` is writable, and new, changed or deleted files there are merged back into the chat after the turn. If two parallel turns change the same file, the first one wins and the other's version is saved beside it as `<name>.<participant>.<ext>`, with a note under that answer. Nothing is silently overwritten.
-- **Credentials:** each CLI gets a minimal environment with only its own variables. `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`.
+- **Credentials:** each CLI gets a minimal environment with an exact list of variables (`BACKEND_ENV` in `app/sandbox.py`). `CLAUDE_CODE_OAUTH_TOKEN` reaches only `claude` turns, never `agy`. API keys such as `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` are never passed on, even if they are in `.env`, so turns always use your subscriptions; the app logs a note at startup when one is set.
+- **Failed turns:** in Full agent, a turn that times out, is cancelled or fails keeps none of its `work/` changes. The answer says so.
 - **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
 
-The UI is published on `127.0.0.1` only.
+The UI is published on `127.0.0.1` only. The app also refuses requests whose `Host` isn't `localhost`, `127.0.0.1` or `[::1]` (this stops DNS rebinding from a web page), and changes whose `Origin` is another site or another local port. To reach it under another name, set `LLMD_ALLOWED_HOSTS` (comma-separated) in `.env`.
 
 One-time setup:
 
@@ -102,7 +103,7 @@ A preset sets the number of participants: one per role. Applying it keeps your f
 - the questions the discussion should answer, chat instructions, participants (model, effort, role, adapted role prompt), helpers, a plan for each round with its goal, how many rounds to run before pausing, file access, pinned files and token savers;
 - a short reason for each part, a rough cost note and which synthesis to write at the end.
 
-The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. Small file sets (up to about 60k characters) are pasted into the advisor's prompt; larger ones it reads with read-only tools.
+The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Parts that overwrite your own choices (instructions, file access, pinned files) start unticked and show your current value next to the suggested one; switching to Full agent asks first. Role prompts are shown under each participant. If a round plan names participants you don't have, the card warns before you apply, and a plan that matches nobody is not applied. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. Small file sets (up to about 60k characters) are pasted into the advisor's prompt; larger ones it reads with read-only tools.
 
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
 - *Scout (code / context reader):* before round 1, reads large context once with its tools and writes `context/brief.md`, which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
@@ -131,7 +132,7 @@ The answer is marked *via agy*. For the rest of that run, the participant goes s
 - *Full agent:* the models may also write to `work/`.
 
 The **decision bar** offers:
-- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model the run may use, including the Claude fallback, is over 80% of its quota. After the first round the estimate uses each participant's measured input, so file reads with tools are included.
+- Run N more rounds, with a round plan and a moderator note. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
 - Add files.
 - Edit participants.
 - Edit or drop any turn (edit/drop links on each card).
@@ -144,7 +145,7 @@ The **decision bar** offers:
 - Claude in read-only mode gets only `Read, Grep, Glob`. `agy` has no hard tool switch in print mode, so **outside Docker, read-only for agy is not enforced**: it relies on the prompt plus a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
 - Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
 - Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.
-- *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest), and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.
+- *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest) or the setup advisor, and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.
 - The Scout brief is refreshed when the content of a context or work file changes, including same-size edits.
 - In Docker, *Paste only* turns get an empty working folder instead of a copy of the chat, and copying, merging and git work run off the server's main loop, so big files don't stall the UI.
 - The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.

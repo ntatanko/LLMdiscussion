@@ -114,6 +114,9 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 - Round reviewer, after each round: `facilitator` lists agreements, open points and 2–3 questions that become the next round's note; `judge` says whether another round would add anything, and with `stop_on_converge` stops a multi-round run early.
 - Helpers should use cheap models (e.g. claude-haiku-5-5 or a low-cost Gemini) at low or medium effort.
 
+### What reading files with tools costs
+Every tool call re-sends the whole conversation, so in read-only or full access a model reading files spends far more than their size: about 3–4× the files' tokens per participant in its first round (less later), and about 18× for a Scout that reads everything. Measured: ~65k tokens of files → ~250k input per participant, ~1.2M for the Scout. Pasting (pinned files, or paste-only) costs the text once per call. Count this in the cost note.
+
 ### Token savers
 lean_system (short system prompt for Claude; keep true unless the task is coding inside the files), auto_paste_kb (paste all files when their text is at most this many KB), auto_digest (compress old rounds), digest_threshold (tokens), keep_rounds (last N rounds kept word for word).
 
@@ -301,8 +304,13 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
 
 # ---------- apply ----------
 
-def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None = None) -> dict:
-    """Write the chosen parts of a suggestion into the chat settings (theme dict, not saved)."""
+def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None = None,
+          notes: list[str] | None = None) -> dict:
+    """Write the chosen parts of a suggestion into the chat settings (theme dict, not saved).
+
+    Problems go to `notes` (e.g. a round plan whose names match no participant);
+    a part listed in `skipped` there was not applied."""
+    notes = [] if notes is None else notes
     parts = [p for p in parts if p in PARTS]
     if "brief" in parts:
         extra = []
@@ -324,6 +332,8 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
                                  for p in sug["participants"]]
     if "rounds" in parts and sug.get("rounds"):
         ids = {p["name"].lower(): p["id"] for p in theme["participants"]}
+        wanted = {n for r in sug["rounds"] for st in r["steps"] for n in st}
+        missing = sorted(n for n in wanted if n.lower() not in ids)
         plans = []
         for r in sug["rounds"]:
             steps = [[ids[n.lower()] for n in s if n.lower() in ids] for s in r["steps"]]
@@ -334,6 +344,12 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
             theme["suggested_rounds"] = plans
             theme["suggested_pause"] = sug.get("pause_after", 1)
             theme["round_plan"] = plans[0]["plan"]
+            if missing:
+                notes.append(f"Round plan: no participant named {', '.join(missing)}; they were left out.")
+        else:
+            notes.append("Round plan not applied: none of its names match your participants "
+                         f"({', '.join(missing)}). Apply the suggested participants too, or rename yours.")
+            parts.remove("rounds")
     if "helpers" in parts and sug.get("helpers"):
         cur = theme.get("helpers") or {}
         theme["helpers"] = {k: {**(cur.get(k) or {}), **v} for k, v in sug["helpers"].items()}
@@ -344,4 +360,5 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
     if "pinned" in parts and "pinned" in sug:
         keep = [p for p in theme.get("pinned", []) if p == BRIEF]  # the scout's brief stays pinned
         theme["pinned"] = list(dict.fromkeys([*keep, *sug["pinned"]]))
+    theme["_applied_parts"] = parts
     return theme

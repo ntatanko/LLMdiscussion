@@ -201,20 +201,27 @@ def save_round(slug: str, rnd: dict, theme: dict | None = None) -> None:
     (d / "rounds" / f"round-{rnd['n']:02d}.md").write_text(render_round_md(rnd))
 
 
+def cut_off(t: dict) -> bool:
+    """A turn with some text and an error: the answer stopped part-way. Moderator edits count as complete."""
+    return bool(t.get("text") and t.get("error") and not t.get("edited"))
+
+
 def render_round_md(rnd: dict) -> str:
     lines = [f"# Round {rnd['n']} ({rnd['order']})", ""]
     if rnd.get("note"):
         lines += [f"> **Moderator:** {rnd['note']}", ""]
     for t in rnd["turns"]:
         p = t["participant"]
-        flag = " — *dropped*" if t.get("dropped") else (" — *edited by moderator*" if t.get("edited") else "")
+        flag = (" — *dropped*" if t.get("dropped") else " — *edited by moderator*" if t.get("edited")
+                else " — *cut off*" if cut_off(t) else "")
         lines += [
             f"## {p['name']} · {p.get('role_label', p.get('role', ''))}{flag}",
             f"<!-- backend={p['backend']} model={p['model']} effort={p['effort']} "
             f"tokens_in={t.get('usage', {}).get('input_tokens', '')} "
             f"tokens_out={t.get('usage', {}).get('output_tokens', '')} -->",
             "",
-            t.get("text") or (f"*Error: {t['error']}*" if t.get("error") else ""),
+            (t["text"] + f"\n\n**[cut off: {t['error']}]**") if cut_off(t)
+            else t.get("text") or (f"*Error: {t['error']}*" if t.get("error") else ""),
             "",
         ]
     return "\n".join(lines)

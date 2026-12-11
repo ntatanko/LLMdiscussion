@@ -266,7 +266,7 @@ function renderSetup() {
       <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
       <label class="inline" style="color:var(--text);margin-bottom:6px"><input type="checkbox" id="claude-fallback" ${t.claude_fallback !== false ? "checked" : ""}>
         If the claude CLI hits its subscription limit, retry the turn via agy</label>
-      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer. Helpers (Scout, Round reviewer, Digest) never fall back.</p>
+      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer. Helpers (Scout, Round reviewer, Digest) and the setup advisor never fall back.</p>
       <label class="inline" style="color:var(--text)">Don't fall back when that Antigravity quota is over
         <input type="number" id="fallback-max" min="0" max="100" step="5" value="${t.fallback_max_used ?? 80}" style="width:64px"> % used</label>
       <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
@@ -516,6 +516,18 @@ function paintAdvisor() {
   const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor"); if (!l) return;
   el.innerHTML = `${l.tools.slice(-3).map((x) => `<div>⚙ ${esc(x)}</div>`).join("")}<div>${l.text ? `Writing the suggestion… ${l.text.length.toLocaleString()} characters` : "Thinking…"}</div>`;
 }
+// Parts that overwrite something you set yourself: unticked until you tick them.
+const ADV_OPT_IN = new Set(["instructions", "access", "pinned"]);
+// Round-plan names that won't match a participant after applying (participants ticked or not).
+function roundNameWarn(sug, t, withParticipants) {
+  const names = new Set(((withParticipants ? sug.participants : t.participants) || []).map((p) => p.name.toLowerCase()));
+  const wanted = [...new Set((sug.rounds || []).flatMap((r) => r.steps.flat()))];
+  const miss = wanted.filter((n) => !names.has(n.toLowerCase()));
+  if (!miss.length) return "";
+  return miss.length === wanted.length
+    ? `None of these names match ${withParticipants ? "the suggested" : "your current"} participants: tick Participants too, or the plan can't be applied.`
+    : `No participant named ${miss.join(", ")}: they'd be left out of the plan.`;
+}
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
   const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context");
@@ -530,9 +542,11 @@ function advisorCard(t) {
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
   const applied = new Set(sug.applied || []);
+  // parts that overwrite your own choices start unticked: tick them on purpose
   const box = (part, body, whyKey) => `<div class="adv-sec">
-      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${applied.has(part) ? "" : "checked"}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ""}</label>
+      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${applied.has(part) || ADV_OPT_IN.has(part) ? "" : "checked"}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_OPT_IN.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
       ${body}${whyKey ? why(whyKey) : ""}</div>`;
+  const cur = (html) => `<p class="adv-cur"><span class="muted">Now:</span> ${html}</p>`;
   const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
   const ps = sug.participants || [];
   const pname = (n) => esc(n);
@@ -541,24 +555,29 @@ function advisorCard(t) {
   const secs = [];
   if (sug.discussion_questions.length) secs.push(box("brief", `<ol class="adv-list">${sug.discussion_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>
       <p class="muted">Added to the topic under “Questions to answer”${sug.questions_for_moderator.length ? ", with your answers to the questions above" : ""}.</p>`));
-  if (sug.instructions) secs.push(box("instructions", `<pre class="adv-pre">${esc(sug.instructions)}</pre><p class="muted">Replaces the current chat instructions.</p>`));
+  if (sug.instructions) secs.push(box("instructions", `<pre class="adv-pre">${esc(sug.instructions)}</pre>
+      ${(t.instructions || "").trim() ? `<details class="adv-cur"><summary class="muted">Now: your current instructions (replaced if ticked)</summary><pre class="adv-pre">${esc(t.instructions)}</pre></details>` : cur("none")}`));
   if (ps.length) secs.push(box("participants", `<table class="adv-table"><tr><th>Name</th><th>Model · effort</th><th>Role</th><th>Why</th></tr>
       ${ps.map((p) => `<tr><td class="${p.backend}"><b>${esc(p.name)}</b></td><td>${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)}</td>
-        <td title="${esc(p.role_prompt)}">${esc(S.catalog.roles[p.role]?.label || p.role)}${p.role === "custom" || p.role_prompt !== S.catalog.roles[p.role]?.prompt ? " <span class=muted>(adapted)</span>" : ""}</td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
-      <p class="muted">Replaces the current participants. Hover a role to see its prompt.</p>`, "panel"));
+        <td>${esc(S.catalog.roles[p.role]?.label || p.role)}${p.role === "custom" || p.role_prompt !== S.catalog.roles[p.role]?.prompt ? " <span class=muted>(adapted)</span>" : ""}
+          <details><summary class="muted">role prompt</summary><div class="adv-role">${esc(p.role_prompt)}</div></details></td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
+      ${cur(t.participants.map((p) => `${esc(p.name)} <span class="muted">(${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)})</span>`).join(", ") || "none")}
+      <p class="muted">Replaces the current participants.</p>`, "panel"));
   if ((sug.rounds || []).length) secs.push(box("rounds", `<ol class="adv-list">${sug.rounds.map((r) => `<li>${r.steps.map((st) => st.map(pname).join(" ‖ ")).join(" → ")}${r.goal ? ` <span class="muted">— ${esc(r.goal)}</span>` : ""}</li>`).join("")}</ol>
+      <p class="warn-note" id="adv-round-warn" ${roundNameWarn(sug, t, false) ? "" : "hidden"}>⚠ ${esc(roundNameWarn(sug, t, false))}</p>
       <p class="muted">Pause for your decision after ${sug.pause_after} round${sug.pause_after > 1 ? "s" : ""}. ‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
   secs.push(box("helpers", `<ul class="adv-list">
       <li>Scout: ${sc.enabled ? `on · ${esc(modelLabel(sc.backend, sc.model))} · ${esc(sc.effort)} · ${sc.max_words} words${sc.brief_only ? " · participants use only the brief" : ""}` : "off"}</li>
       <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`, "helpers"));
-  secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}</p>`, "access"));
-  secs.push(box("pinned", `<p>${sug.pinned.length ? sug.pinned.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none"}</p>`));
+  secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}${sug.access === "full" ? ` <span class="warnline">· models can write files and run commands</span>` : ""}</p>${cur(esc(ACCESS[t.access]?.[0] || t.access))}`, "access"));
+  const pinList = (l) => l.length ? l.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none";
+  secs.push(box("pinned", `<p>${pinList(sug.pinned)}</p>${cur(pinList(t.pinned || []))}`));
   const ts = sug.token_savers || {};
   secs.push(box("token_savers", `<p class="muted">lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}</p>`));
   return `<div class="card span2 advisor">${head}
     <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
     ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
-    ${sug.warnings?.length ? `<p class="warn-note">⚠ ${sug.warnings.map(esc).join("<br>")}</p>` : ""}
+    ${[...(sug.warnings || []), ...(sug.apply_notes || [])].length ? `<p class="warn-note">⚠ ${[...(sug.warnings || []), ...(sug.apply_notes || [])].map(esc).join("<br>")}</p>` : ""}
     ${sug.questions_for_moderator.length ? `<div class="adv-sec adv-qs"><b>Questions for you</b> <span class="muted">· optional: answer any, then update the suggestion</span>
       ${sug.questions_for_moderator.map((q, i) => `<label>${i + 1}. ${esc(q)}<textarea data-ans="${i}" rows="1" placeholder="Your answer">${esc(ans[i])}</textarea></label>`).join("")}
       <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion with my answers</button></div>` : ""}
@@ -592,12 +611,20 @@ function wireAdvisor() {
   if ($("#adv-update")) $("#adv-update").onclick = () => go(answers());
   if (!$("#adv-apply")) return;
   const boxes = () => [...document.querySelectorAll("[data-part]")];
-  $("#adv-all").onclick = () => boxes().forEach((b) => { b.checked = true; });
-  $("#adv-none").onclick = () => boxes().forEach((b) => { b.checked = false; });
+  const warnRounds = () => {
+    const w = $("#adv-round-warn"); if (!w) return;
+    const msg = roundNameWarn(S.sug, S.d.theme, !!document.querySelector('[data-part="participants"]')?.checked);
+    w.hidden = !msg; w.textContent = msg ? `⚠ ${msg}` : "";
+  };
+  boxes().forEach((b) => b.addEventListener("change", warnRounds)); warnRounds();
+  $("#adv-all").onclick = () => { boxes().forEach((b) => { b.checked = true; }); warnRounds(); };
+  $("#adv-none").onclick = () => { boxes().forEach((b) => { b.checked = false; }); warnRounds(); };
   $("#adv-apply").onclick = async () => {
     const parts = boxes().filter((b) => b.checked).map((b) => b.dataset.part);
     if (!parts.length) return;
     if (parts.includes("participants") && S.d.rounds.length && !confirm("Replace the participants? Earlier rounds keep their answers.")) return;
+    if (parts.includes("access") && S.sug.access === "full" && S.d.theme.access !== "full"
+      && !confirm("Switch to Full agent? Models can then write files in work/ and run commands (agy also with internet).")) return;
     await flushSave();
     S.d.theme = await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggestion/apply`, { parts, answers: answers() });
     if (parts.includes("participants") || parts.includes("rounds")) { S.plan = null; delete S.dec.sugFor; }
@@ -761,12 +788,13 @@ function turnCard(r, t) {
   <article class="turn ${p.backend} ${t.dropped ? "dropped" : ""}">
     <div class="turn-head">${head(p)}<span class="sp"></span>
       ${t.fallback ? `<span class="badge fallback" title="${esc(t.fallback.reason || "")}">via agy · ${esc(t.fallback.model)}</span>` : ""}
+      ${t.text && t.error && !t.edited ? `<span class="badge cutoff" title="The answer stopped part-way: ${esc(t.error)}. Later prompts mark it as cut off.">cut off</span>` : ""}
       ${t.edited ? `<span class="badge" title="Edited by you">edited</span>` : ""}
       ${t.dropped ? `<span class="badge">dropped</span>` : ""}
     </div>
     ${t.tools?.length ? `<div class="tools" title="${esc(t.tools.join("\n"))}">⚙ ${t.tools.length} tool call${t.tools.length > 1 ? "s" : ""}</div>` : ""}
-    ${t.error ? `<div class="err">⚠ ${esc(t.error)}</div>` : ""}
-    ${fc}${fcx}
+    ${t.error ? `<div class="err">⚠ ${t.text && !t.edited ? "Cut off: " : ""}${esc(t.error)}</div>` : ""}
+    ${fc}${fcx}${t.work_not_merged ? `<div class="warnline">This turn failed, so its changes to work/ were not kept.</div>` : ""}
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
       <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}
@@ -957,23 +985,27 @@ function setDecMin(v) {
 function loadEstimate() {
   const t = S.d.theme, steps = planSteps();
   const body = { rounds: S.dec.rounds, plan: steps };
-  const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers, t.claude_fallback, Object.keys(t.file_added || {}).length]);
+  // everything the server-side estimate depends on: a stale number is worse than none
+  const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers,
+    t.claude_fallback, t.fallback_max_used, t.pinned, t.brief, t.instructions, t.digest_upto,
+    S.d.files.map((f) => [f.path, f.size])]);
   if (S.est?.key === key) return;
   S.est = { key, html: S.est?.html || "" };
   clearTimeout(S.estT);
   if (!steps.length) { S.est.html = ""; const el = $("#estimate"); if (el) el.innerHTML = ""; return; }
   S.estT = setTimeout(async () => {
     let e;
+    const fail = () => { if (S.est.key !== key) return; S.est.html = `<span class="muted">Estimate unavailable</span>`; const el = $("#estimate"); if (el) el.innerHTML = S.est.html; };
     try {
       const r = await fetch(`/api/themes/${encodeURIComponent(S.slug)}/estimate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (!r.ok) return; e = await r.json();
-    } catch { return; }
+      if (!r.ok) return fail(); e = await r.json();
+    } catch { return fail(); }
     if (S.est.key !== key) return;  // plan changed meanwhile
     const k = (n) => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
     const parts = Object.entries(e.by_backend).filter(([, v]) => v).map(([b, v]) => `${b === "agy" ? "agy" : "Claude"} ~${k(v)}`);
     const tip = e.per_participant.map((p) => `${p.name}: ~${k(p.tokens)}`).join("\n") + `\nAverage answer so far: ~${e.avg_answer_tokens} tokens`;
     const extra = [e.helpers.length ? `incl. ${e.helpers.join(", ")}` : "",
-      e.tool_reads && !e.measured ? "plus file reads with tools (not predictable)" : ""].filter(Boolean).join(" · ");
+      e.read_tokens ? `~${k(e.read_tokens)} of it reading files with tools (rough)` : ""].filter(Boolean).join(" · ");
     S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
       e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("");
     const el = $("#estimate"); if (el) el.innerHTML = S.est.html;

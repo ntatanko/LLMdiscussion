@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -21,7 +23,7 @@ from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed
 from .prompts import DEFAULT_SAVERS
-from .sandbox import SANDBOX, ensure_homes
+from .sandbox import PAID_API_VARS, SANDBOX, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 from . import advisor as ADV
@@ -32,6 +34,9 @@ WEB = Path(__file__).resolve().parent.parent / "web"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_homes()
+    paid = [v for v in PAID_API_VARS if os.environ.get(v)]
+    if paid:
+        print(f"note: {', '.join(paid)} set but not passed to the CLIs (they use your subscriptions)", flush=True)
     T.migrate_legacy()
     runner.recover_interrupted()
     await asyncio.to_thread(list_agy_families)  # warm the model cache
@@ -472,9 +477,12 @@ def apply_suggestion(slug: str, body: ApplyBody):
     sug = json.loads(p.read_text())
     # answers given before a revision belong to questions the new suggestion no longer asks: keep them too
     answers = {a["q"]: a for a in [*(sug.get("answers") or []), *(body.answers or [])] if str(a.get("a", "")).strip()}
-    theme = ADV.apply(theme, sug, body.parts, list(answers.values()))
+    notes: list[str] = []
+    theme = ADV.apply(theme, sug, body.parts, list(answers.values()), notes)
+    done = theme.pop("_applied_parts")
     T.save_theme(theme)
-    sug["applied"] = sorted(set(sug.get("applied", [])) | set(body.parts))
+    sug["applied"] = sorted(set(sug.get("applied", [])) | set(done))
+    sug["apply_notes"] = notes
     p.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
     return theme
 
@@ -557,6 +565,46 @@ async def events(slug: str, request: Request):
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# Only a browser on this machine may talk to the app. The Host check stops DNS rebinding
+# (a web page whose domain is re-pointed at 127.0.0.1); the Origin check on writes stops
+# other sites, and other local servers on another port, from posting to the API.
+ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("LLMD_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
+                 if h.strip()}
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(netloc: str) -> str:
+    """'localhost:8765' -> 'localhost', '[::1]:8765' -> '[::1]'."""
+    netloc = netloc.strip().lower()
+    if netloc.startswith("["):
+        return netloc.split("]")[0] + "]"
+    return netloc.rsplit(":", 1)[0] if netloc.count(":") == 1 else netloc
+
+
+def request_refusal(method: str, headers) -> str | None:
+    """Why this request must be refused, or None. headers: a case-insensitive mapping."""
+    host = headers.get("host", "")
+    if _hostname(host) not in ALLOWED_HOSTS:
+        return f"Host {host!r} not allowed (set LLMD_ALLOWED_HOSTS to add one)"
+    if method.upper() in SAFE_METHODS:
+        return None
+    origin = headers.get("origin")
+    if origin is not None:
+        if urlsplit(origin).netloc.lower() != host.strip().lower():
+            return f"Origin {origin!r} does not match this app"
+    elif headers.get("sec-fetch-site") not in (None, "same-origin", "none"):
+        return "Cross-site request refused"
+    return None
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    why = request_refusal(request.method, request.headers)
+    if why:
+        return JSONResponse({"detail": why}, status_code=403)
+    return await call_next(request)
 
 
 @app.middleware("http")

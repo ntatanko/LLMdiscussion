@@ -114,7 +114,7 @@ def test_api_edit_drop_and_files(monkeypatch):
     monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
     from app.main import app
 
-    with TestClient(app) as cl:
+    with TestClient(app, base_url="http://localhost") as cl:
         slug = cl.post("/api/themes", json={"title": "api"}).json()["slug"]
         r = cl.post(f"/api/themes/{slug}/files", files=[("files", ("a.md", b"hello"))])
         assert r.json()["saved"] == ["context/a.md"]
@@ -267,7 +267,7 @@ def test_delete_moves_chat_to_trash(monkeypatch, tmp_themes):
     monkeypatch.setattr("app.main.list_agy_families", lambda *a: [])
     from app.main import app
 
-    with TestClient(app) as cl:
+    with TestClient(app, base_url="http://localhost") as cl:
         slug = cl.post("/api/themes", json={"title": "to delete"}).json()["slug"]
         r = cl.delete(f"/api/themes/{slug}")
         assert r.status_code == 200
@@ -346,7 +346,7 @@ def test_user_presets_api(monkeypatch):
     from app.main import app
     seat = {"name": "Claude", "backend": "claude", "model": "claude-sonnet-5-5", "effort": "high",
             "role": "critic", "role_prompt": "Be harsh."}
-    with TestClient(app) as cl:
+    with TestClient(app, base_url="http://localhost") as cl:
         assert cl.get("/api/presets").json() == {}
         assert cl.post("/api/presets", json={"label": "Mine", "participants": [seat]}).status_code == 422  # < 2 seats
         r = cl.post("/api/presets", json={"label": "My review", "participants": [seat, {**seat, "name": "G", "backend": "agy"}]}).json()
@@ -363,10 +363,13 @@ def test_user_presets_api(monkeypatch):
 def test_agent_env_keeps_secrets_per_backend():
     from app.sandbox import agent_env
     env = {"PATH": "/bin", "LANG": "C.UTF-8", "LC_ALL": "C", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
-           "ANTHROPIC_API_KEY": "k", "GEMINI_X": "g", "LLMD_SANDBOX": "1", "GPG_KEY": "x"}
+           "ANTHROPIC_API_KEY": "k", "CLAUDE_X": "c", "GEMINI_API_KEY": "g", "GOOGLE_API_KEY": "g",
+           "LLMD_SANDBOX": "1", "GPG_KEY": "x"}
     claude, agy = agent_env("claude", env), agent_env("agy", env)
-    assert claude["CLAUDE_CODE_OAUTH_TOKEN"] == "secret" and "GEMINI_X" not in claude
-    assert not any(k.startswith(("CLAUDE", "ANTHROPIC")) for k in agy) and agy["GEMINI_X"] == "g"
+    assert claude["CLAUDE_CODE_OAUTH_TOKEN"] == "secret"
+    # exact names only: paid-API keys and look-alike prefixes never reach either CLI
+    assert not {"ANTHROPIC_API_KEY", "CLAUDE_X", "GEMINI_API_KEY", "GOOGLE_API_KEY"} & (claude.keys() | agy.keys())
+    assert not any(k.startswith(("CLAUDE", "ANTHROPIC")) for k in agy)
     for e in (claude, agy):
         assert e["PATH"] == "/bin" and e["LC_ALL"] == "C" and "LLMD_SANDBOX" not in e and "GPG_KEY" not in e
 
@@ -573,7 +576,7 @@ def test_advisor_checks_and_applies_a_suggestion(monkeypatch):
     sug["answers"] = [{"q": "Old question?", "a": "Old answer"}, {"q": "Skipped?", "a": ""}]  # from before a revision
     (d / A.SUGGESTION).write_text(__import__("json").dumps(sug))
     from app.main import app
-    c = TestClient(app)
+    c = TestClient(app, base_url="http://localhost")
     assert c.get(f"/api/themes/{t['slug']}/suggestion").json()["summary"] == "Choose a DB."
     r = c.post(f"/api/themes/{t['slug']}/suggestion/apply",
                json={"parts": ["brief", "participants", "rounds", "helpers", "pinned"],
@@ -592,3 +595,97 @@ def test_advisor_checks_and_applies_a_suggestion(monkeypatch):
     assert th["brief"].count("## Questions to answer") == 1 and th["brief"].count("Old answer") == 1
     assert c.delete(f"/api/themes/{t['slug']}/suggestion").status_code == 200
     assert c.get(f"/api/themes/{t['slug']}/suggestion").json() is None
+
+
+def test_cut_off_answers_are_marked():
+    from app.themes import render_round_md
+    cut = turn("Claude", "Half an answ", error="Timed out after 1200 s")
+    rnd = {"n": 1, "order": "sequential", "turns": [cut, turn("Gemini", "Fixed", error="x", edited=True),
+                                                    turn("Haiku", "", error="crashed")]}
+    tx = transcript([rnd], None, 0, 2)
+    assert "Half an answ\n\n[cut off: Timed out after 1200 s]" in tx
+    assert "[no answer: crashed]" in tx and "Fixed" in tx and "[cut off: x]" not in tx  # edits count as complete
+    md = render_round_md(rnd)
+    assert "Claude · Critic — *cut off*" in md and "**[cut off: Timed out after 1200 s]**" in md
+    assert "[cut off: x]" not in md
+
+
+def test_only_local_pages_may_use_the_api():
+    from app.main import app, request_refusal
+    ok = {"host": "localhost:8765"}
+    assert request_refusal("GET", ok) is None and request_refusal("GET", {"host": "[::1]:8765"}) is None
+    assert "Host" in request_refusal("GET", {"host": "evil.example:8765"})  # DNS rebinding
+    assert request_refusal("POST", ok | {"origin": "http://localhost:8765"}) is None
+    assert request_refusal("POST", ok | {"origin": "http://localhost:3000"})  # another local server
+    assert request_refusal("POST", ok | {"origin": "https://evil.example"})
+    assert request_refusal("POST", ok | {"sec-fetch-site": "cross-site"})
+    assert request_refusal("POST", ok) is None  # curl, scripts: no browser headers
+    with TestClient(app, base_url="http://evil.example") as cl:
+        assert cl.get("/api/themes").status_code == 403
+    with TestClient(app, base_url="http://localhost") as cl:
+        assert cl.post("/api/themes", json={"title": "x"}, headers={"origin": "https://evil.example"}).status_code == 403
+
+
+def test_failed_full_turn_is_not_merged(monkeypatch, tmp_path):
+    import app.sandbox as SB
+    t = T.create_theme("full-fail")
+    monkeypatch.setattr(runner, "SANDBOX", True)
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB, "GROUP", "staff")
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    seen = []
+    real = runner.finish_stage
+    monkeypatch.setattr(runner, "finish_stage", lambda st, dst, access, *a: seen.append(access) or real(st, dst, access, *a))
+    p = t["participants"][0]
+    for events in ([("text", "half", {}), ("error", "Timed out", {})], [("done", "ok", {})]):
+        be = SeeingBackend(events)
+        monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+        tr = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "full"))
+        assert bool(tr.get("work_not_merged")) == bool(tr["error"])
+    assert seen == ["paste", "full"]
+    assert not any((tmp_path / "turns").iterdir())  # the failed stage is still removed
+
+
+def test_advisor_runs_without_fallback_and_reports_unmatched_rounds(monkeypatch):
+    import inspect
+
+    from app import advisor as A
+    assert "allow_fallback=False" in inspect.getsource(runner._run_advisor)
+    t = T.create_theme("adv-rounds")
+    sug = {"rounds": [{"steps": [["Nobody"], ["Ghost"]], "goal": "g"}], "pause_after": 1}
+    notes = []
+    th = A.apply(t, sug, ["rounds"], None, notes)
+    assert th.pop("_applied_parts") == [] and "suggested_rounds" not in th and "none of its names" in notes[0]
+    name = t["participants"][0]["name"]
+    notes = []
+    th = A.apply(t, {**sug, "rounds": [{"steps": [[name, "Ghost"]], "goal": ""}]}, ["rounds"], None, notes)
+    assert th.pop("_applied_parts") == ["rounds"] and th["round_plan"] == [[t["participants"][0]["id"]]]
+    assert "Ghost" in notes[0]
+
+
+def test_estimate_counts_tool_reads_and_the_scout(monkeypatch):
+    t = T.create_theme("est-reads")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "big.py").write_text("x = 1\n" * 40_000)  # 240 KB: too big to paste
+    t["access"] = "readonly"
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
+    plan = [[p["id"]] for p in t["participants"]]
+    e = runner.estimate(t, 1, plan)
+    assert e["read_tokens"] >= 2 * runner.READ_FIRST * 60_000 * 0.9 and e["input_tokens"] > e["read_tokens"]
+    t["helpers"] = {"scout": {"enabled": True, "brief_only": True}}
+    e2 = runner.estimate(t, 1, plan)
+    assert "Scout brief" in e2["helpers"] and any(p["name"] == "Scout" for p in e2["per_participant"])
+    assert e2["read_tokens"] == round(60_000 * runner.SCOUT_READ)  # participants use only the brief
+
+
+def test_fallback_quota_warning_uses_the_chat_limit(monkeypatch):
+    t = T.create_theme("est-fb")
+    t["participants"] = [p for p in t["participants"] if p["backend"] == "claude"]
+    t["participants"][0]["model"] = "claude-opus-5-5"
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [
+        {"models": ["Claude Opus 5.5"], "buckets": [{"remaining": 0.35}]}]})
+    plan = [[t["participants"][0]["id"]]]
+    t["fallback_max_used"] = 80
+    assert runner.estimate(t, 1, plan)["warnings"] == []
+    t["fallback_max_used"] = 60
+    assert "your 60% limit" in runner.estimate(t, 1, plan)["warnings"][0]

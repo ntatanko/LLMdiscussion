@@ -12,7 +12,7 @@ from .backends.agy_cli import AgyBackend
 from .backends.base import Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
-                      effective_access, prompt_sections, role_label, savers, system_prompt, transcript)
+                      effective_access, pasted_files, prompt_sections, role_label, savers, system_prompt, transcript)
 from .helpers import BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review, scout_needed
 from .roles import SYNTH_TEMPLATES
 from .sandbox import SANDBOX, empty_stage, finish_stage, prepare_stage
@@ -209,6 +209,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     # helpers (Scout, Round reviewer, Digest) pass allow_fallback=False: cheap housekeeping
     # must not spend Antigravity quota on a bigger model
     want_fb = allow_fallback and p["backend"] == "claude" and theme.get("claude_fallback", True)
+    completed = False
     try:
         skip_claude = want_fb and "claude" in h.claude_limited  # the account hit its limit earlier in this job
         if not skip_claude:
@@ -238,9 +239,15 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
 
             turn["fallback"] = {"from": "claude CLI", "to": "agy", "model": resolve_model(fb_model, p["effort"]),
                                 "reason": reason}
+        completed = True
     finally:
         if stage_dir:
-            merged = await asyncio.to_thread(finish_stage, stage_dir, chat_dir, access, baseline, p["name"])
+            # a failed, cancelled or crashed turn may have left half-written drafts: don't merge them into work/
+            ok = completed and not turn["error"] and not h.cancelled
+            if access == "full" and not ok:
+                turn["work_not_merged"] = True
+            merged = await asyncio.to_thread(finish_stage, stage_dir, chat_dir, access if ok else "paste",
+                                             baseline, p["name"])
             if merged["conflicts"]:
                 # another turn in this step changed the same file: this turn's version was kept beside it
                 turn["file_conflicts"] = merged["conflicts"]
@@ -446,7 +453,8 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     prev_path = d / A.SUGGESTION
     previous = json.loads(prev_path.read_text()) if answers and prev_path.exists() else None
     prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous)
-    t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access)
+    # like the other helpers: never spend Antigravity quota on a Claude limit
+    t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access, allow_fallback=False)
     await asyncio.to_thread(enforce_access, slug, access, "advisor")
     _require_ok(h, t, "Setup suggestion")
     try:
@@ -615,6 +623,21 @@ def cancel(slug: str) -> bool:
 OVERHEAD = {"claude_lean": 800, "claude_full": 15_000, "agy": 10_000}
 DEFAULT_ANSWER_TOKENS = 600
 QUOTA_WARN_PCT = 80
+# Reading files with tools: every tool call re-sends the whole conversation, so a first look
+# costs a multiple of the files' size. Measured in review 2 (~65k tokens of files): ~220-290k
+# input per participant in its first round, ~60-80k later, and ~1.2M for the Scout.
+READ_FIRST, READ_LATER, SCOUT_READ = 3.5, 0.5, 18.0
+
+
+def _tool_read_tokens(theme: dict, d, pasted: list[str]) -> int:
+    """Rough tokens of the files a model would read with tools (not pasted, not the Scout's brief).
+    From file sizes, so it stays cheap: no PDF extraction here."""
+    tok = 0
+    for f in T.list_files(theme["slug"]):
+        if f["path"] in pasted or f["path"] == BRIEF:
+            continue
+        tok += f["size"] // (40 if f["path"].lower().endswith(".pdf") else 4)
+    return tok
 
 
 def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") -> dict:
@@ -630,6 +653,13 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     steps = normalize_plan(theme, plan)
     by_id = {p["id"]: p for p in theme["participants"]}
     access = effective_access(theme, d)
+    hs = helpers(theme)
+    need_scout = scout_needed(theme, d)
+    if need_scout and access == "readonly" and hs["scout"].get("brief_only"):
+        access = "paste"  # the Scout writes its brief first; participants then use only that
+    pasted = pasted_files(theme, d)[0]
+    file_tok = _tool_read_tokens(theme, d, pasted) if access in ("readonly", "full") or need_scout else 0
+    reads = 0
     digest = _digest(slug, theme)
     answers = [approx_tokens(t["text"]) for r in rounds for t in r["turns"] if t.get("text") and not t.get("dropped")]
     avg = round(sum(answers) / len(answers)) if answers else DEFAULT_ANSWER_TOKENS
@@ -658,14 +688,23 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
                 tok = per[pid]["base"] + over + avg * (seen_before + i * per_round)
                 if pid in measured:  # real input last time (CLI overhead and tool reads included) + what's new since
                     tok = max(tok, measured[pid] + avg * (per_round + i * per_round))
+                elif access in ("readonly", "full") and file_tok:
+                    r_tok = round(file_tok * (READ_FIRST if i == 0 else READ_LATER))
+                    tok += r_tok
+                    reads += r_tok
                 per[pid]["tokens"] += tok
                 by_backend[p["backend"]] += tok
                 calls += 1
             seen_before += len(step)
-    hs = helpers(theme)
     extra = []
-    if scout_needed(theme, d):
+    if need_scout:
         calls += 1
+        sc = hs["scout"]
+        s_tok = round(file_tok * SCOUT_READ) + (OVERHEAD["agy"] if sc["backend"] == "agy"
+                                                else OVERHEAD["claude_lean" if lean else "claude_full"])
+        reads += round(file_tok * SCOUT_READ)
+        per["_scout"] = {"name": "Scout", "backend": sc["backend"], "model": sc["model"], "tokens": s_tok}
+        by_backend[sc["backend"]] = by_backend.get(sc["backend"], 0) + s_tok
         extra.append("Scout brief")
     if hs["review"]["facilitator"] or hs["review"]["judge"]:
         calls += n_rounds
@@ -677,20 +716,28 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "") 
     from .backends.agy_cli import agy_usage_cached, family_used_pct
 
     usage = agy_usage_cached()
-    fams = {p["model"] for p in per.values() if p["backend"] == "agy"}
+    fams = {p["model"] for k, p in per.items() if p["backend"] == "agy" and k != "_scout"}
     if theme.get("claude_fallback", True):
-        fams |= {f for f in (AGY_CLAUDE_FALLBACK.get(p["model"]) for p in per.values() if p["backend"] == "claude") if f}
+        fb_fams = {f for f in (AGY_CLAUDE_FALLBACK.get(p["model"]) for k, p in per.items()
+                               if p["backend"] == "claude" and k != "_scout") if f}
+    else:
+        fb_fams = set()
+    fb_max = int(theme.get("fallback_max_used", 80))
     quota, warnings = [], []
-    for fam in sorted(fams):
+    for fam in sorted(fams | fb_fams):
         used = family_used_pct(usage, fam)
         if used is None:
             continue
         quota.append({"model": fam, "used": used})
-        if used >= QUOTA_WARN_PCT:
-            role = "Claude fallback" if fam.startswith("claude") else "participant"
-            warnings.append(f"Antigravity quota for {fam} ({role}) is {used}% used")
+        if fam in fams and used >= QUOTA_WARN_PCT:
+            warnings.append(f"Antigravity quota for {fam} (participant) is {used}% used")
+        elif fam in fb_fams and fam not in fams and used >= fb_max:
+            # same rule as _fallback_plan: at the chat's limit the fallback is refused
+            warnings.append(f"Antigravity quota for {fam} is {used}% used: at your {fb_max}% limit, "
+                            "so a Claude limit will stop the run instead of falling back")
     return {"calls": calls, "input_tokens": sum(by_backend.values()), "by_backend": by_backend,
             "per_participant": [{k: v for k, v in p.items() if k != "base"} for p in per.values()],
             "helpers": extra, "avg_answer_tokens": avg, "tool_reads": access == "readonly",
+            "read_tokens": reads,
             "measured": bool(measured),
             "quota": quota, "warnings": warnings, "quota_ok": usage.get("ok", False)}
