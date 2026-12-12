@@ -1477,7 +1477,9 @@ function loadEstimate() {
   S.est = { key, html: S.est?.html || "" };
   clearTimeout(S.estT);
   if (!steps.length) { S.est.html = ""; const el = $("#estimate"); if (el) el.innerHTML = ""; return; }
+  const slug = S.slug;
   S.estT = setTimeout(async () => {
+    if (S.slug !== slug) return;  // the chat was left meanwhile
     let e;
     const fail = () => { if (S.est.key !== key) return; S.est.html = `<span class="muted">Estimate unavailable</span>`; const el = $("#estimate"); if (el) el.innerHTML = S.est.html; };
     try {
