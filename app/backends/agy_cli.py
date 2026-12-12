@@ -8,6 +8,7 @@ from ..sandbox import agent_session, cli_kwargs, wrap_cmd
 from .base import Backend, Event, TurnRequest
 
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
+ORDER = ["low", "medium", "high", "xhigh", "max"]
 _cache: list[dict] | None = None
 _failed_at = 0.0  # when `agy models` last gave nothing (e.g. before `agy login`): retried after a minute
 RETRY_EMPTY_S = 60
@@ -43,9 +44,8 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
         f = fams.setdefault(fam, {"id": fam, "label": flabel, "efforts": []})
         if eff:
             f["efforts"].append(eff)
-    order = ["low", "medium", "high", "xhigh", "max"]
     for f in fams.values():
-        f["efforts"].sort(key=order.index)
+        f["efforts"].sort(key=ORDER.index)
     if not fams:  # a failed call is not a real answer: don't cache it, and keep a good list we had
         _failed_at = time.time()
         return _cache or []
@@ -57,7 +57,8 @@ def resolve_model(family: str, effort: str) -> str:
     fam = next((f for f in list_agy_families() if f["id"] == family), None)
     if fam and fam["efforts"]:
         if effort not in fam["efforts"]:
-            effort = fam["efforts"][-1] if effort in ("xhigh", "max") else fam["efforts"][0]
+            want = ORDER.index(effort) if effort in ORDER else 0  # the nearest one offered; the lower of two
+            effort = min(fam["efforts"], key=lambda e: (abs(ORDER.index(e) - want), ORDER.index(e)))
         return f"{family}-{effort}"
     return family
 

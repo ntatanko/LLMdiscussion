@@ -359,17 +359,32 @@ def file_listing(files: list[dict]) -> str:
         d, _, name = f["path"].rpartition("/")
         big = f" ({f['size'] // 1024} KB)" if f["size"] >= 10_240 else ""
         dirs.setdefault(d, []).append(name + big)
-    lines = [f"- `{d}/`: {', '.join(names)}" for d, names in dirs.items()]
-    if sum(map(nbytes, lines)) > LIST_MAX:
-        lines = [f"- `{d}/`: {len(names)} files ({', '.join(names[:3])}, ...)" if len(names) > 5 else ln
-                 for ln, (d, names) in zip(lines, dirs.items())]
-        size, counts = 0, [len(names) for names in dirs.values()]
-        for i, ln in enumerate(lines):
-            size += nbytes(ln)
-            if size > LIST_MAX:
-                return "\n".join([*lines[:i], f"- ... and {len(lines) - i} more folders with {sum(counts[i:])} files: "
-                                  "list the folders with your tools if you have them"])
-    return "\n".join(lines)
+    lines = {d: f"- `{d}/`: {', '.join(names)}" for d, names in dirs.items()}
+    if sum(map(nbytes, lines.values())) <= LIST_MAX:
+        return "\n".join(lines.values())
+    lines = {d: f"- `{d}/`: {len(names)} files ({', '.join(names[:3])}, ...)" if len(names) > 5 else lines[d]
+             for d, names in dirs.items()}
+    # still too long: every added folder (context/app, project/context/lib, ...) gets its share of the space,
+    # small ones first, so a big one can't push the others out
+    groups: dict[str, list[str]] = {}
+    for d in lines:
+        parts = d.split("/")
+        groups.setdefault("/".join(parts[:3 if parts[0] == "project" else 2]), []).append(d)
+    left, shown = LIST_MAX, {}
+    by_size = sorted(groups, key=lambda g: sum(nbytes(lines[d]) for d in groups[g]))
+    for i, g in enumerate(by_size):
+        share, used, out = left // (len(by_size) - i), 0, []
+        for k, d in enumerate(groups[g]):
+            if out and used + nbytes(lines[d]) > share:
+                rest = groups[g][k:]
+                out.append(f"- `{g}/`: and {len(rest)} more folders with {sum(len(dirs[r]) for r in rest)} files "
+                           "(list them with your tools if you have them)")
+                break
+            out.append(lines[d])
+            used += nbytes(lines[d])
+        left = max(0, left - used)
+        shown[g] = out
+    return "\n".join(ln for g in groups for ln in shown[g])
 
 
 def project_info(theme: dict) -> dict | None:

@@ -25,12 +25,13 @@ RULES = {
     "dirs": [".git", ".hg", ".svn", "node_modules", "bower_components", ".venv", "venv", "__pycache__", "site-packages",
              ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle", ".idea", ".vs", ".next", ".nuxt", ".cache",
              ".terraform", "dist", "build", "target", "deriveddata", "pods", "coverage"],
-    "secret_dirs": [".ssh", ".aws", ".gnupg", ".kube", ".azure"],  # also when one of them is the chosen folder
-    "secret": r"^(\.env(?!\.(example|sample|template)$)(\..*)?|(?!example|sample|template).+\.env"
-              r"|.*\.(pem|key|p8|p12|pfx|ppk|jks|keystore|kdbx|ovpn)|.*\.(tfstate|tfvars)(\.(backup|json))?"
-              r"|id_(rsa|dsa|ecdsa|ed25519)|\.npmrc|\.pypirc|\.netrc|\.pgpass|\.my\.cnf|\.dockercfg|\.git-credentials"
-              r"|\.htpasswd|\.app-secret|kubeconfig|credentials(\.json)?|client_secret.*\.json|service[-_]?account.*\.json"
-              r"|secrets?(\..+)?\.(json|ya?ml|toml|env))$",
+    "secret_dirs": [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".docker"],  # also when one of them is the chosen folder
+    # examples (.env.example, secrets.sample.yaml) are fine, except for key files
+    "secret": r"^((?!(.*\.)?(example|sample|template)(\.|$))(\.env(\..*)?|\.envrc|.+\.env|.*\.(tfstate|tfvars)(\.(backup|json))?"
+              r"|secrets?(\..+)?\.(json|ya?ml|toml|env)|(.*[._-])?credentials([._-].*)?\.(json|ya?ml|toml|ini)|credentials"
+              r"|client_secret.*\.json|service[-_]?account.*\.json|kubeconfig(\..+)?)"
+              r"|.*\.(pem|key|p8|p12|pfx|ppk|jks|keystore|kdbx|ovpn)|id_(rsa|dsa|ecdsa|ed25519)(?!\.pub$)([._-].+)?"
+              r"|\.npmrc|\.pypirc|[._]netrc|\.pgpass|\.my\.cnf|\.dockercfg|\.git-credentials|\.htpasswd|\.vault-token|\.app-secret)$",
     "binary": r"\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic|psd|mp3|wav|ogg|flac|m4a|mp4|mov|avi|mkv|webm|woff2?|ttf|otf|eot"
               r"|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|o|a|so|dylib|dll|exe|bin|pyc|pyd|wasm|db|sqlite3?|parquet|npy|npz"
               r"|pth?|onnx|h5|pkl|dmg|iso)$",
@@ -130,13 +131,16 @@ def add_folders(base: Path, items: list[tuple[str, object]], keep_old=None) -> d
             if (base / "context" / top.name).is_file():
                 raise BadFolder(f"there is already a file named {top.name!r}")
         folders = []
-        for top in tops:
+        for top in tops:  # compare first: the swap below does all folders or none
             dest = base / "context" / top.name
             old, new = _hashes(dest) if dest.is_dir() else {}, _hashes(top)
             changed = sorted(k for k, h in new.items() if old.get(k) != h)
             replaced = dest.is_dir()
-            _swap(stage, base, top.name, keep_old)
             folders.append({"path": f"context/{top.name}/", "files": len(new), "changed": changed, "replaced": replaced})
+        try:
+            _swap(stage, base, [top.name for top in tops], keep_old)
+        except OSError as e:
+            raise BadFolder(f"the folder could not be saved ({e.strerror or e}); nothing was changed") from e
         return {"folders": folders, "skipped": skipped, "warnings": warnings}
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -154,15 +158,15 @@ def _ignored(top: Path) -> list[str]:
         shutil.rmtree(top / ".git", ignore_errors=True)
 
 
-def _swap(stage: Path, base: Path, name: str, keep_old) -> None:
-    """Move stage/{context,originals}/<name> into base. What was there goes to keep_old, or away.
-    If a move fails, both are put back as they were."""
+def _swap(stage: Path, base: Path, names: list[str], keep_old) -> None:
+    """Move stage/{context,originals}/<name> into base, for every name. What was there goes to keep_old,
+    or away. If a move fails, everything is put back as it was."""
     undo, old = [], []
     try:
-        for sub in ("context", CV.ORIGINALS):
+        for name, sub in ((n, s) for n in names for s in ("context", CV.ORIGINALS)):
             new, dest, bak = stage / sub / name, base / sub / name, stage / "old" / sub / name
             if dest.is_dir():
-                bak.parent.mkdir(parents=True)
+                bak.parent.mkdir(parents=True, exist_ok=True)
                 dest.rename(bak)
                 undo.append((bak, dest))
                 old.append(bak)

@@ -236,10 +236,9 @@ def get_themes():
 def post_theme(body: NewTheme):
     if body.project:
         _project_or_404(body.project)
-    t = T.create_theme(body.title.strip(), body.brief)
-    if body.project:
-        t = PJ.set_chat_project(t["slug"], body.project)
-    return t
+        with runner.hold([_project_key(body.project)]):  # not while its shared files change or it is deleted
+            return PJ.set_chat_project(T.create_theme(body.title.strip(), body.brief)["slug"], body.project)
+    return T.create_theme(body.title.strip(), body.brief)
 
 
 @app.get("/api/themes/{slug}")
@@ -264,9 +263,9 @@ def get_theme(slug: str):
 def delete_theme(slug: str):
     """Move the chat to chats/.trash (not a permanent delete)."""
     _theme_or_404(slug)
-    _not_busy(slug)
-    dest = T.trash_theme(slug)
-    runner.HUBS.pop(slug, None)
+    with runner.hold([slug]):
+        dest = T.trash_theme(slug)
+        runner.HUBS.pop(slug, None)
     return {"ok": True, "trashed_to": T.display_path(dest)}
 
 
@@ -710,6 +709,8 @@ def apply_suggestion(slug: str, body: ApplyBody):
     notes: list[str] = []
     theme = ADV.apply(theme, sug, body.parts, list(answers.values()), notes)
     done = theme.pop("_applied_parts")
+    if "rounds" in done:
+        theme["suggested_from"] = len(T.load_rounds(slug))  # its round 1 is the next one to run
     T.save_theme(theme)
     sug["applied"] = sorted(set(sug.get("applied", [])) | set(done))
     sug["apply_notes"] = notes
@@ -915,7 +916,8 @@ async def project_upload_folder(pslug: str, request: Request):
         have = {f["path"] for f in PJ.project_files(pslug)}
         PJ.update_project(pslug, lambda p: p.update(pinned=[x for x in p.get("pinned", []) if x in have]))
         PJ.prune_chats(pslug)
-        PJ.note_new_files(pslug, [p for fo in r["folders"] for p in FO.new_paths(fo)])
+        PJ.note_new_files(pslug, [p for fo in r["folders"] for p in FO.new_paths(fo)],
+                          [fo["path"] for fo in r["folders"]])
         return r
     return await _folder_form(request, add)
 
@@ -980,13 +982,12 @@ def _project_delete_file(pslug: str, path: str) -> dict:
 @app.put("/api/themes/{slug}/project")
 def put_chat_project(slug: str, body: ChatProject):
     """Move a chat into a project, to another one, or out of it."""
-    _theme_or_404(slug)
-    _not_busy(slug)
+    old = _theme_or_404(slug).get("project")
     if body.project:
         _project_or_404(body.project)
-        _not_busy(_project_key(body.project))  # its shared files are being changed right now
-    try:
-        return PJ.set_chat_project(slug, body.project or None)
+    try:  # not while the shared files of either project are being changed
+        with runner.hold([slug, *{_project_key(p) for p in (old, body.project) if p}]):
+            return PJ.set_chat_project(slug, body.project or None)
     except ValueError as e:
         raise HTTPException(400, str(e))
 

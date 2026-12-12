@@ -1973,7 +1973,7 @@ def test_a_failed_swap_puts_everything_back(tmp_path, monkeypatch):
         return real(self, target)
     monkeypatch.setattr(FO.Path, "rename", rename)
     with pytest.raises(OSError):
-        FO._swap(stage, base, "app", None)
+        FO._swap(stage, base, ["app"], None)
     assert (base / "context/app/f").read_text() == (base / "originals/app/f").read_text() == "old"
 
 
@@ -2000,7 +2000,7 @@ def test_a_huge_file_list_stays_short():
     assert len(text) < 8000 and "- `context/app/pkg0/`: 50 files (module_name_0.py, " in text
     many = [{"path": f"context/app/package_number_{i}/{n}.py", "size": 1} for i in range(1000) for n in "abc"]
     text = T.file_listing(many)
-    assert len(text) < T.LIST_MAX + 300 and "more folders with" in text.splitlines()[-1]
+    assert len(text) < T.LIST_MAX + 400 and "more folders with" in text.splitlines()[-1]
 
 
 def test_a_pdf_converts_on_request_and_a_scan_says_why():
@@ -2016,3 +2016,185 @@ def test_a_pdf_converts_on_request_and_a_scan_says_why():
         r = cl.post(f"/api/themes/{s}/convert", json={"path": "context/scan.pdf"})
         assert r.status_code == 400 and "OCR" in r.json()["detail"]
         assert [f["path"] for f in T.list_files(s)] == ["context/scan.pdf"]
+
+
+# ---------- review 8 ----------
+
+def test_two_folders_are_replaced_together_or_not_at_all(monkeypatch):
+    from app import folders as FO
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "two"}).json()["slug"]
+        url, ctx = f"/api/themes/{s}/folder", T.theme_dir(s) / "context"
+        _send_folder(cl, url, {"a/1.py": b"1", "b/1.py": b"1"})
+        assert _send_folder(cl, url, {"a/1.py": b"2", "b/1.py": b"2"}).status_code == 200
+        assert (ctx / "a/1.py").read_text() == (ctx / "b/1.py").read_text() == "2"
+        real = FO.Path.rename
+
+        def rename(self, target):
+            if self.name == "b" and self.parent.parent.parent.name == "uploads":
+                raise OSError("disk full")
+            return real(self, target)
+        monkeypatch.setattr(FO.Path, "rename", rename)
+        r = _send_folder(cl, url, {"a/1.py": b"3", "b/1.py": b"3"})
+        assert r.status_code == 400 and "nothing was changed" in r.json()["detail"]
+        assert (ctx / "a/1.py").read_text() == (ctx / "b/1.py").read_text() == "2"
+
+
+def test_stop_during_the_fallback_starts_no_agy(monkeypatch):
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    h, real = runner.hub(t["slug"]), runner._fallback_plan
+
+    def plan(*a):
+        h.cancelled = True
+        return real(*a)
+    monkeypatch.setattr(runner, "_fallback_plan", plan)
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "paste"))
+    assert agy.calls == [] and turn["error"] == "Cancelled" and turn["text"] == ""
+
+
+def test_a_cli_that_starts_after_stop_is_ended(monkeypatch):
+    killed = []
+    monkeypatch.setattr(runner, "kill_proc", killed.append)
+    h = runner.hub("x")
+    h.procs.add("early")
+    h.cancelled = True
+    h.procs.add("late")
+    assert killed == ["late"] and h.procs == {"early", "late"}
+
+
+def test_no_fallback_for_a_prompt_over_agys_limit(monkeypatch):
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "ж" * 65_000, "paste"))  # 130 KB
+    assert agy.calls == [] and "130 KB" in turn["fallback_skipped"]
+    (T.theme_dir(t["slug"]) / "context/big.md").write_text("x" * 130_000)
+    T.update_theme(t["slug"], lambda th: th.update(pinned=["context/big.md"]))
+    e = runner.estimate(T.load_theme(t["slug"]), 1, [[p["id"]]])
+    assert "stops instead of falling back" in e["notes"][0] and p["name"] in e["notes"][0]
+    T.update_theme(t["slug"], lambda th: th.update(claude_fallback=False))
+    assert runner.estimate(T.load_theme(t["slug"]), 1, [[p["id"]]])["notes"] == []
+
+
+def test_claude_through_agy_is_asked_again_after_a_shell_call(monkeypatch):
+    from app.backends.base import Event
+
+    class Shell:
+        def __init__(self, good_at):
+            self.prompts, self.good_at = [], good_at
+
+        async def stream(self, req, procs):
+            self.prompts.append(req.prompt)
+            if len(self.prompts) < self.good_at:
+                yield Event("tool", "run_command grep x", {})
+                yield Event("done", "", {"input_tokens": 10, "output_tokens": 1})
+            else:
+                yield Event("done", "answer", {"input_tokens": 30, "output_tokens": 2})
+    t = T.create_theme("shell")
+    p = {**t["participants"][0], "backend": "agy", "model": "claude-opus-5-5"}
+
+    def turn(good_at, access="readonly", model=None):
+        be = Shell(good_at)
+        monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+        return be, _run(runner.run_turn(t["slug"], t, {**p, "model": model or p["model"]}, 1, "prompt", access))
+    be, r = turn(1)
+    assert "Never call run_command" in be.prompts[0] and r["text"] == "answer"
+    be, r = turn(2)
+    assert r["text"] == "answer" and r["error"] is None and r["usage"]["input_tokens"] == 40 and len(be.prompts) == 2
+    assert any("asking once more" in x for x in r["tools"]) and "previous attempt" in be.prompts[1]
+    be, r = turn(9)
+    assert len(be.prompts) == 2 and "shell command" in r["error"]  # one retry only
+    be, r = turn(9, access="full")
+    assert len(be.prompts) == 1
+    be, r = turn(1, model="gemini-4-neon")
+    assert be.prompts == ["prompt"]
+
+
+def test_advisor_pins_and_repeated_names():
+    from app import advisor as A
+    models = {"claude": {"claude-sonnet-5-5": ["low", "high"]}, "agy": {"gemini-4-neon": ["high"]}}
+    raw = {"participants": [{"name": "A", "backend": "claude", "model": "claude-sonnet-5-5"},
+                            {"name": "B", "backend": "agy", "model": "gemini-4-neon"}],
+           "rounds": [{"steps": [["A"], ["B"], ["A"]]}]}
+    files = ["context/src/x.py", "project/context/y.md"]
+    sug = A.normalize(raw, models, files)
+    assert sug["rounds"][0]["steps"] == [["A"], ["B"]] and any("more than once" in w for w in sug["warnings"])
+    assert sug["pinned"] is None
+    t = T.create_theme("pins") | {"pinned": ["context/mine.md"]}
+    assert A.apply(dict(t), sug, ["pinned"])["pinned"] == ["context/mine.md"]
+    assert A.normalize(raw | {"pinned": ["nope.md"]}, models, files)["pinned"] is None
+    assert A.normalize(raw | {"pinned": ["src/x.py", "y.md"]}, models, files)["pinned"] == files
+    none = A.normalize(raw | {"pinned": []}, models, files)
+    assert none["pinned"] == [] and A.apply(dict(t), none, ["pinned"])["pinned"] == []
+
+
+def test_a_failed_advisor_leaves_the_chat_where_it_was(monkeypatch):
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": FakeBackend([("done", "no json", {})])})
+    for status in ("idle", "finished", "awaiting_decision"):
+        t = T.create_theme(f"adv-{status}")
+        T.update_theme(t["slug"], lambda th: th.update(status=status))
+
+        async def go():
+            runner.start_advisor(t["slug"], {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"})
+            await runner.hub(t["slug"]).task
+        _run(go())
+        assert T.load_theme(t["slug"])["status"] == status
+
+
+def test_the_file_list_shares_its_space_between_folders():
+    big = [{"path": f"context/mono/package_number_{i}/{n}.py", "size": 1} for i in range(1000) for n in "abc"]
+    small = [{"path": "context/notes.md", "size": 1}, {"path": "project/context/specs/spec.md", "size": 1}]
+    text = T.file_listing([*big, *small])
+    assert "spec.md" in text and "notes.md" in text and "more folders with" in text and len(text) < T.LIST_MAX + 600
+
+
+def test_moving_a_chat_drops_marks_and_waits_for_file_changes():
+    from app.main import _project_key, app
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        c = cl.post("/api/themes", json={"title": "C", "project": ps}).json()["slug"]
+        T.save_round(c, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        url = f"/api/projects/{ps}/folder"
+        _send_folder(cl, url, {f"app/{i}.py": b"1" for i in range(12)})
+        assert T.load_theme(c)["file_added"] == {"project/context/app/": 2}
+        _send_folder(cl, url, {f"app/{i}.py": b"2" if i == 0 else b"1" for i in range(12)})
+        assert T.load_theme(c)["file_added"] == {"project/context/app/0.py": 2}  # not the whole folder any more
+        with runner.hold([_project_key(ps)]):
+            assert cl.put(f"/api/themes/{c}/project", json={"project": None}).status_code == 409
+            n = len(T.list_themes())
+            assert cl.post("/api/themes", json={"title": "D", "project": ps}).status_code == 409
+            assert len(T.list_themes()) == n
+        assert cl.put(f"/api/themes/{c}/project", json={"project": None}).json()["file_added"] == {}
+
+
+def test_estimate_scales_down_the_first_look_at_the_files(monkeypatch):
+    t = T.create_theme("est")
+    p = t["participants"][0]
+    (T.theme_dir(t["slug"]) / "context/big.md").write_text("x" * 400_000)
+    done = turn("A", "answer") | {"usage": {"input_tokens": 350_000}, "prompt": {"access": "readonly", "approx_tokens": 1000}}
+    done["participant"] = {"id": p["id"], "name": p["name"], "backend": p["backend"], "model": p["model"], "effort": p["effort"],
+                           "role_label": "x"}
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [done]})
+    est = lambda: runner.estimate(T.load_theme(t["slug"]), 1, [[p["id"]]])["input_tokens"]  # noqa: E731
+    assert 40_000 < est() < 70_000  # a later round reads much less than the first
+    done["fallback"] = {"to": "agy"}
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [done]})
+    assert est() > 300_000  # a turn through another CLI is no guide: back to the rough guess
+
+
+def test_small_review_8_rules(monkeypatch):
+    import app.backends.agy_cli as AC
+    from app.folders import skip_reason as why
+    monkeypatch.setattr(AC, "_cache", [{"id": "m", "label": "m", "efforts": ["low", "medium"]}, {"id": "k", "label": "k", "efforts": ["low", "high"]}])
+    assert [AC.resolve_model("m", e) for e in ("high", "max", "low")] == ["m-medium", "m-medium", "m-low"]
+    assert AC.resolve_model("k", "medium") == "k-low"
+    assert runner.is_limit_error("RESOURCE_EXHAUSTED") and runner.is_limit_error("Resource has been exhausted (e.g. check quota).")
+    assert not runner.is_limit_error("out of memory")
+    for n in (".envrc", "_netrc", "kubeconfig.yaml", "credentials.tfrc.json", "application_default_credentials.json",
+              "id_ed25519_work", "example_prod.env", ".vault-token"):
+        assert why(f"app/{n}") == "secret", n
+    for n in ("secrets.example.yaml", "secret.sample.json", "id_rsa.pub", "credentials.py", "example.env"):
+        assert why(f"app/{n}") is None, n
+    assert why("home/.docker/config.json") == "secret"
+    t = T.create_theme("left-out") | {"file_added": {"context/new.md": 2}}
+    args = (t, T.theme_dir(t["slug"]), t["participants"][0], [], 2, "", [], None)
+    assert "new.md" not in build_turn_prompt(*args, files="none") and "new.md" in build_turn_prompt(*args)

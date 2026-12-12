@@ -156,7 +156,7 @@ agy (Gemini) gets its prompt as one command-line argument, capped at about 120 K
 lean_system (short system prompt for Claude; keep true unless the task is coding inside the files), auto_paste_kb (paste all files when their text is at most this many KB), auto_digest (compress old rounds), digest_threshold (tokens), keep_rounds (last N rounds kept word for word).
 
 ### Rounds
-Each round has a plan of steps: participants in the same step answer in parallel (independently); later steps see earlier answers. Parallel first rounds give independent views; sequential rounds let them respond to each other. A Fact-checker or Judge usually goes in the last step. `pause_after` is how many rounds run before the moderator decides again.
+Each round has a plan of steps: participants in the same step answer in parallel (independently); later steps see earlier answers. Parallel first rounds give independent views; sequential rounds let them respond to each other. A Fact-checker or Judge usually goes in the last step. A participant can appear only once per round: for a revision after criticism, add another round. `pause_after` is how many rounds run before the moderator decides again; rounds that run without a pause share one plan and goal, so use more than 1 only when consecutive rounds are the same.
 
 ## Answer format
 Answer with ONE JSON object in a ```json fenced block, nothing else after it:
@@ -276,10 +276,12 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
     out["access"] = acc if acc in ACCESS_MODES else None
     if acc is not None and acc not in ACCESS_MODES:
         warn.append(f"Unknown access '{acc}': left out")
-    pins = [f"project/{p}" if p not in file_paths and f"project/{p}" in file_paths else p
+    pins = [next((q for q in (p, f"context/{p}", f"project/{p}", f"project/context/{p}") if q in file_paths), p)
             for p in _strs(raw.get("pinned"), 50)]
-    out["pinned"] = [p for p in pins if p in file_paths]
-    if len(out["pinned"]) < len(pins):
+    good = [p for p in pins if p in file_paths]
+    # None: nothing usable was suggested, so the current pins stay. An empty list means "pin nothing".
+    out["pinned"] = good if good or (isinstance(raw.get("pinned"), list) and not pins) else None
+    if len(good) < len(pins):
         warn.append("Dropped pinned files that don't exist: " + ", ".join(p for p in pins if p not in file_paths))
 
     ps, names = [], set()
@@ -315,12 +317,19 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
     for r in _list(raw.get("rounds"))[:20]:
         if not isinstance(r, dict):
             continue
-        steps = []
+        steps, spoke, twice = [], set(), []
         for step in _list(r.get("steps")):
             step = step if isinstance(step, list) else [step]
             got = [lookup[str(n).strip().lower()] for n in step if str(n).strip().lower() in lookup]
+            got = list(dict.fromkeys(got))
+            twice += [n for n in got if n in spoke]
+            got = [n for n in got if n not in spoke]  # one answer per participant and round: keep the first
+            spoke.update(got)
             if got:
-                steps.append(list(dict.fromkeys(got)))
+                steps.append(got)
+        if twice:
+            warn.append(f"Round {len(rounds) + 1}: {', '.join(dict.fromkeys(twice))} was planned more than once; a participant "
+                        "answers once per round, so only the first turn was kept. Add a round if you want a revision")
         if steps:
             rounds.append({"steps": steps, "goal": str(r.get("goal") or "").strip()[:GOAL_MAX]})
     out["rounds"] = rounds
@@ -435,7 +444,7 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
         theme["token_savers"] = {**(theme.get("token_savers") or {}), **sug["token_savers"]}
     if "access" in parts and sug.get("access"):
         theme["access"] = sug["access"]
-    if "pinned" in parts and "pinned" in sug:
+    if "pinned" in parts and sug.get("pinned") is not None:
         keep = [p for p in theme.get("pinned", []) if p == BRIEF]  # the scout's brief stays pinned
         theme["pinned"] = list(dict.fromkeys([*keep, *sug["pinned"]]))
     theme["_applied_parts"] = parts

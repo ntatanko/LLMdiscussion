@@ -110,13 +110,17 @@ def trash_file(slug: str, f: Path) -> Path | None:
     return out
 
 
-def note_new_files(slug: str, rels: list[str]) -> None:
-    """Flag files added to the project as new for the next round of each of its chats that has started."""
+def note_new_files(slug: str, rels: list[str], replaced: tuple | list = ()) -> None:
+    """Flag files added to the project as new for the next round of each of its chats that has started.
+    replaced: folders (context/app/) that were just replaced: earlier marks inside them are dropped."""
     for c in chats_of(slug):
         nums = T.list_round_numbers(T.theme_dir(c))
-        if nums:
-            T.update_theme(c, lambda th: th.setdefault("file_added", {}).update(
-                {f"{LINK}/{r}": nums[-1] + 1 for r in rels}))
+
+        def note(theme):
+            old = {p: n for p, n in (theme.get("file_added") or {}).items()
+                   if not any(p.startswith(f"{LINK}/{r}") for r in replaced)}
+            theme["file_added"] = old | ({f"{LINK}/{r}": nums[-1] + 1 for r in rels} if nums else {})
+        T.update_theme(c, note)
 
 
 def prune_chats(slug: str) -> None:
@@ -168,6 +172,7 @@ def set_chat_project(chat: str, slug: str | None) -> dict:
             link.unlink()
         if theme.get("project") != slug:  # pins of the old project's files no longer resolve
             theme["pinned"] = [x for x in theme.get("pinned", []) if not x.startswith(f"{LINK}/")]
+            theme["file_added"] = {x: n for x, n in (theme.get("file_added") or {}).items() if not x.startswith(f"{LINK}/")}
         if slug is None:
             theme.pop("project", None)
         else:

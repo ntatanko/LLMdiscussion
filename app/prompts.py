@@ -228,7 +228,7 @@ def build_turn_prompt(theme: dict, theme_path: Path, participant: dict, rounds: 
         )
     if round_n == 1 and not current_turns:
         task += " You are opening the discussion."
-    fresh = new_files(theme, round_n)
+    fresh = new_files(theme, round_n) if files != "none" else []
     if fresh:
         task += " The moderator added or updated these files for this round: " + ", ".join(f"`{p}`" for p in fresh) + \
             ". Take them into account."

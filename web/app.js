@@ -290,7 +290,7 @@ async function addFolder(url, items, have, left = {}) {
   for (const [k, v] of Object.entries(r.skipped)) WHY[k] = v.why;
   const rows = Object.keys(WHY).map((k) => {
     const mine = left[k] || [], s = r.skipped[k], n = mine.length + (s?.count || 0);
-    const ex = [...mine, ...(s?.examples || [])].slice(0, 3).join(", ");
+    const ex = [...mine, ...(s?.examples || [])].slice(0, k === "dirs" ? 8 : 3).join(", ");  // a folder called build may be code
     return n ? `• ${WHY[k]}: ${k === "dirs" ? "" : `${n} file${n === 1 ? "" : "s"}, `}e.g. ${ex}` : "";
   }).filter(Boolean);
   alert([...r.folders.map((f) => `Added ${f.path}: ${f.files} file${f.files === 1 ? "" : "s"}${f.replaced ? `, ${f.changed} new or changed` : ""}.`),
@@ -335,15 +335,22 @@ function saveProject(patch) {
 }
 // like save() for chats: one at a time, and only the newest answer is kept, with waiting edits on top
 let projectQueue = Promise.resolve(), projectN = 0;
+// The save on its way, if any: unlike the queues it fails when the save fails, so whoever waits for it
+// before leaving the page or changing files hears about it. Cleared once settled.
+const onItsWay = { chat: null, project: null };
+function track(kind, run) {
+  onItsWay[kind] = run;
+  run.catch(() => {}).then(() => { if (onItsWay[kind] === run) onItsWay[kind] = null; });
+}
 const withPending = (project, pslug) => pendingSave?.slug === pslug ? Object.assign(project, pendingSave.patch) : project;
 async function flushProjectSave() {
-  const ps = pendingSave; if (!ps) return projectQueue;
+  const ps = pendingSave; if (!ps) return onItsWay.project;
   pendingSave = null; clearTimeout(ps.timer);
   const n = ++projectN;
   let saved;
   try {
     const run = projectQueue.then(() => api("PUT", projectApi("", ps.slug), ps.patch));
-    projectQueue = run.catch(() => {});
+    projectQueue = run.catch(() => {}); track("project", run);
     saved = await run;
   }
   catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
@@ -889,7 +896,7 @@ function save(patch, slug = S.slug) {
     }
     return theme;
   });
-  saveQueue = run.catch(() => {});
+  saveQueue = run.catch(() => {}); track("chat", run);
   return run;
 }
 function debounceSave(patch, local) {
@@ -1033,7 +1040,7 @@ function advisorCard(t) {
       `<div class="adv-cur"><span class="muted">Now:</span>${helperText(TH.scout, TH.review)}</div>`, "helpers"));
   if (sug.access) secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}${sug.access === "full" ? ` <span class="warnline">· models can write files and run commands</span>` : ""}</p>${cur(esc(ACCESS[t.access]?.[0] || t.access))}`, "access"));
   const pinList = (l) => l.length ? l.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none";
-  secs.push(box("pinned", `<p>${pinList(sug.pinned)}</p>${cur(pinList(t.pinned || []))}`));
+  if (sug.pinned) secs.push(box("pinned", `<p>${pinList(sug.pinned)}</p>${cur(pinList(t.pinned || []))}`));
   const saverText = (ts) => `lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}`;
   const TS = { ...(S.catalog.token_saver_defaults || {}), ...(t.token_savers || {}) };
   if (Object.keys(sug.token_savers || {}).length) secs.push(box("token_savers",
@@ -1309,12 +1316,19 @@ function renderDecision() {
   const nR = S.d.rounds.length;
   ensurePlan();
   const ps = t.participants, nStepsMax = ps.length;
-  const sr = t.suggested_rounds?.[nR];  // the applied setup suggestion has a plan for this round
+  // the applied setup suggestion has a plan for this round (its rounds count from when it was applied)
+  const sAt = nR - (t.suggested_from || 0), sr = t.suggested_rounds?.[sAt];
   if (sr && S.dec.sugFor !== nR) {
     S.plan = {}; ps.forEach((p) => { S.plan[p.id] = 0; });
     sr.plan.forEach((step, k) => step.forEach((pid) => { if (pid in S.plan) S.plan[pid] = k + 1; }));
     if (!Object.values(S.plan).some((v) => v > 0)) { S.plan = null; ensurePlan(); }
-    if (nR === 0 && t.suggested_pause) S.dec.rounds = t.suggested_pause;
+    // rounds run together share one plan and note: stop before the first one that differs
+    const same = (r) => !r || (JSON.stringify(r.plan) === JSON.stringify(sr.plan) && (r.note || "") === (sr.note || ""));
+    if (sAt === 0 && t.suggested_pause) {
+      let k = 1;
+      while (k < t.suggested_pause && same(t.suggested_rounds[k])) k++;
+      S.dec.rounds = k;
+    }
   }
   const steps = planSteps();
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
@@ -1472,7 +1486,8 @@ function loadEstimate() {
   // everything the server-side estimate depends on: a stale number is worse than none
   const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers,
     t.claude_fallback, t.fallback_max_used, t.pinned, t.brief, t.instructions, t.digest_upto,
-    S.d.files.map((f) => [f.path, f.size])]);
+    S.d.files.map((f) => [f.path, f.size]), S.d.project?.pinned, S.d.project?.instructions,
+    S.d.rounds.map((r) => r.turns.map((x) => [x.dropped ? 1 : 0, (x.text || "").length]))]);
   if (S.est?.key === key) return;
   S.est = { key, html: S.est?.html || "" };
   clearTimeout(S.estT);
@@ -1496,7 +1511,8 @@ function loadEstimate() {
       !e.quota_ok && (e.by_backend.agy || S.d.theme.claude_fallback !== false) ? "Antigravity quota unknown" : ""].filter(Boolean).join(" · ");
     const cl = claudeCallsText(e);
     S.est.html = `<span title="${esc(tip)}">Estimate: ${e.calls} call${e.calls === 1 ? "" : "s"}${cl ? ` (Claude: ${esc(cl)})` : ""} · ~${k(e.input_tokens)} input tokens (${parts.join(", ")})${extra ? ` · ${esc(extra)}` : ""}</span>` +
-      e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("");
+      e.warnings.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("") +
+      (e.notes || []).map((w) => `<div class="muted">${esc(w)}</div>`).join("");
     const el = $("#estimate"); if (el) el.innerHTML = S.est.html;
   }, 300);
 }
@@ -1524,7 +1540,7 @@ function planSteps() {
 }
 
 async function flushSave() {
-  const p = S.pending; if (!p) return saveQueue;  // nothing waiting; one may still be on its way
+  const p = S.pending; if (!p) return onItsWay.chat;  // nothing waiting; one may still be on its way
   S.pending = null; clearTimeout(S.saveT);
   try { await save(p.patch, p.slug); }
   catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
@@ -1622,13 +1638,14 @@ async function loadQuota(refresh = false) {
       <div class="quota-group" title="${esc(g.models.join(", "))}">
         <div class="quota-name">${esc(QUOTA_SHORT[g.name] || g.name)}</div>
         ${g.buckets.map((b) => {
-          const pct = Math.round((1 - (b.remaining ?? 1)) * 100);  // used, not remaining
+          const known = typeof b.remaining === "number";
+          const pct = known ? Math.round((1 - b.remaining) * 100) : 0;  // used, not remaining
           const lvl = pct > 85 ? "low" : pct > 60 ? "mid" : "ok";
           const reset = b.reset_time ? new Date(b.reset_time).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
           return `<div class="quota-row" title="${esc(b.description || "")}${reset ? ` · resets ${esc(reset)}` : ""}">
-            <span class="quota-win">${b.window === "5h" ? "5 h" : "week"}</span>
+            <span class="quota-win">${esc({ "5h": "5 h", weekly: "week" }[b.window] || b.window || "?")}</span>
             <span class="quota-bar"><span class="${lvl}" style="width:${pct}%"></span></span>
-            <span class="quota-pct" title="used">${pct}%</span>
+            <span class="quota-pct" title="${known ? "used" : "agy didn't say how much is used"}">${known ? `${pct}%` : "?"}</span>
             <span class="quota-reset">${esc(untilText(b.reset_time))}</span></div>`;
         }).join("")}
       </div>`).join("");

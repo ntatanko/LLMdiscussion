@@ -25,6 +25,19 @@ BACKENDS: dict[str, Backend] = {"claude": ClaudeBackend(), "agy": AgyBackend()}
 GIT_ID = ["-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost"]
 
 
+class _Procs(set):
+    """The running CLIs of a chat. One that starts just after Stop was pressed is ended at once."""
+
+    def __init__(self, h: "Hub"):
+        super().__init__()
+        self.h = h
+
+    def add(self, proc) -> None:
+        super().add(proc)
+        if self.h.cancelled:
+            kill_proc(proc)
+
+
 @dataclass
 class Hub:
     subscribers: set[asyncio.Queue] = field(default_factory=set)
@@ -34,6 +47,9 @@ class Hub:
     cancelled: bool = False
     held: bool = False  # its files are being changed (see hold)
     activity: str = ""
+    def __post_init__(self):
+        self.procs = _Procs(self)
+
     claude_limited: set = field(default_factory=set)  # {"claude"} once the claude CLI hit its limit in this job
 
     def publish(self, ev: dict) -> None:
@@ -144,6 +160,8 @@ LIMIT_PATTERNS = re.compile(
     # 429 only as an HTTP status, not any "429" (e.g. "line 429" in a stack trace)
     r"usage limit|limit reached|hit your limit|rate[ _-]?limit|too many requests|"
     r"(?:status|http|error|code)[\s:=\"']{0,4}429\b|\b429 too many|quota exceeded|"
+    # Google's wording (RESOURCE_EXHAUSTED, "Resource has been exhausted"): expected, not yet seen from agy
+    r"resource[_ ](?:has been )?exhausted|quota (?:has been )?(?:exhausted|reached)|exceeded your (?:current )?quota|out of quota|"
     r"credit balance|out of (?:extra )?usage|weekly limit|5-hour limit|session limit",
     re.I,
 )
@@ -162,17 +180,21 @@ def is_limit_error(err: str | None, data: dict | None = None) -> bool:
     return bool(err) and bool(LIMIT_PATTERNS.search(err))
 
 
-def _fallback_plan(theme: dict, model: str) -> tuple[str | None, str | None]:
+def _fallback_plan(theme: dict, model: str, prompt_bytes: int = 0) -> tuple[str | None, str | None]:
     """(agy model family to use, reason not to). Checked only after a limit error.
 
     Refuses when agy has no matching model, or when the Antigravity quota of that
-    model's group is already at or above the chat's limit (default 80% used).
+    model's group is already at or above the chat's limit (default 80% used), or when the prompt is
+    over agy's argument limit: Claude takes it over stdin, agy would read it from a file for ~6x the tokens.
     """
     from .backends.agy_cli import agy_usage_cached, family_used_pct
 
     fam = fallback_model(model)
     if not fam:
         return None, "agy offers no matching Claude model"
+    if prompt_bytes > MAX_ARG_PROMPT:
+        return None, (f"the prompt is {prompt_bytes // 1000} KB; over {MAX_ARG_PROMPT // 1000} KB agy needs about "
+                      f"{OVERFLOW_READ:g}x the tokens. Pin fewer files, or continue when the Claude limit resets")
     max_used = int(theme.get("fallback_max_used", 80))
     used = family_used_pct(agy_usage_cached(), fam)
     if used is not None and used >= max_used:
@@ -195,6 +217,9 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
     """One CLI run; fills turn text/error/usage and streams events to the UI."""
     streamed: list[str] = []
     turn["text"], turn["error"], turn["usage"] = "", None, {}
+    if h.cancelled:  # Stop was pressed while this call was being set up
+        turn["error"] = "Cancelled"
+        return
     if backend == "agy" and len(req.prompt.encode()) > MAX_ARG_PROMPT:
         turn["prompt_via_file"] = True  # read from a file in parts: several times the tokens (shown on the card)
     try:
@@ -228,6 +253,41 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
     for k in ("text", "error"):
         if turn.get(k):
             turn[k] = scrub_secrets(turn[k])
+
+
+# Claude models in agy reach for the shell even when told it is blocked; agy then ends the turn with no answer.
+NO_SHELL = ("\n\nTool rule for this turn: there is no shell. Never call run_command: it is refused and ends your turn "
+            "without an answer. To look into files use only grep_search, find_by_name, list_dir and view_file.")
+SHELL_RETRY = ("\n\nYour previous attempt at this turn called run_command, which ended it without an answer. Answer now; "
+               "if you need a file, use only grep_search, find_by_name, list_dir or view_file.")
+
+
+def _for_agy(prompt: str, model: str, access: str) -> str:
+    return prompt + NO_SHELL if access == "readonly" and model.startswith("claude") else prompt
+
+
+def _blocked_by_shell(turn: dict) -> bool:
+    return (turn["error"] or "").startswith("Empty answer: it tried a shell command")
+
+
+async def _attempt_agy(h: Hub, tid: str, req: TurnRequest, turn: dict) -> None:
+    """_attempt through agy; a turn that ended empty because of a shell command gets one more try."""
+    from dataclasses import replace
+
+    await _attempt(h, tid, "agy", req, turn)
+    if req.access == "full" or h.cancelled or not _blocked_by_shell(turn):
+        return
+    first = turn["usage"]
+    turn["tools"].append("It tried a shell command and ended without an answer: asking once more")
+    seen = len(turn["tools"])
+    h.publish({"type": "reset", "turn_id": tid, "text": turn["tools"][-1]})
+    h.live[tid]["text"] = ""
+    before, turn["tools"] = turn["tools"], []  # so only this attempt's own tools explain an empty answer
+    await _attempt(h, tid, "agy", replace(req, prompt=req.prompt + SHELL_RETRY), turn)
+    turn["tools"] = before[:seen] + turn["tools"]
+    for k in ("input_tokens", "fresh_input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens"):
+        if first.get(k):  # both calls were paid for
+            turn["usage"][k] = (turn["usage"].get(k) or 0) + first[k]
 
 
 def scrub_secrets(text: str) -> str:
@@ -276,6 +336,8 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     h = hub(slug)
     tid = tid or uuid.uuid4().hex[:10]
     snap = participant_snapshot(p)
+    if p["backend"] == "agy":
+        prompt = _for_agy(prompt, p["model"], access)
     h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": []}
     h.publish({"type": "turn_start", **h.live[tid]})
     started = time.time()
@@ -300,18 +362,19 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
         elif not skip_claude:
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
                               access=access, timeout_s=timeout, system_prompt=sysp)
-            await _attempt(h, tid, p["backend"], req, turn)
+            await (_attempt_agy(h, tid, req, turn) if p["backend"] == "agy"
+                   else _attempt(h, tid, p["backend"], req, turn))
         hit = not h.cancelled and (skip_claude or (want_fb and is_limit_error(turn["error"], turn["usage"])))
         fb_model = blocked = None
         if hit and not h.cancelled:
             h.claude_limited.add("claude")
-            fb_model, blocked = await asyncio.to_thread(_fallback_plan, theme, p["model"])
+            fb_model, blocked = await asyncio.to_thread(_fallback_plan, theme, p["model"], len(prompt.encode()))
             if blocked:
                 turn["error"] = f"Claude CLI limit reached; not falling back to agy: {blocked}"
                 turn["fallback_skipped"] = blocked
                 h.publish({"type": "error", "message": f"{p['name']}: {turn['error']}"})
                 fb_model = None
-        if fb_model:
+        if fb_model and not h.cancelled:
             reason = "Claude CLI limit already reached in this run" if skip_claude else (turn["error"] or "")[:300]
             note = f"Claude CLI limit reached: retrying via agy ({fb_model})"
             h.live[tid]["text"] = ""
@@ -323,9 +386,9 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
                 stage_dir, baseline = await (asyncio.to_thread(empty_stage, f"{tid}-fb") if access == "paste"
                                              else asyncio.to_thread(prepare_stage, chat_dir, access, f"{tid}-fb"))
                 await asyncio.to_thread(finish_stage, old_stage, chat_dir, "paste")  # removes it, merges nothing
-            req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=fb_model, effort=p["effort"],
-                              access=access, timeout_s=timeout, system_prompt=sysp)
-            await _attempt(h, tid, "agy", req, turn)
+            req = TurnRequest(prompt=_for_agy(prompt, fb_model, access), cwd=stage_dir or chat_dir, model=fb_model,
+                              effort=p["effort"], access=access, timeout_s=timeout, system_prompt=sysp)
+            await _attempt_agy(h, tid, req, turn)
             from .backends.agy_cli import resolve_model
 
             turn["fallback"] = {"from": "claude CLI", "to": "agy", "model": resolve_model(fb_model, p["effort"]),
@@ -346,7 +409,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
                 turn["files_too_big"] = merged["too_big"]
             if merged.get("refused"):
                 turn["files_refused"] = merged["refused"]
-    if h.cancelled and not turn["error"] and not turn["text"]:
+    if h.cancelled and (is_limit_error(turn["error"]) or not turn["error"] and not turn["text"]):
         turn["error"] = "Cancelled"
     turn["usage"].setdefault("duration_s", round(time.time() - started, 1))
     turn["usage"]["wall_s"] = round(time.time() - started, 1)
@@ -611,10 +674,10 @@ def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None) -> N
     h.cancelled = False
     status = T.load_theme(slug).get("status", "idle")  # suggesting doesn't change where the chat is
     h.activity = "Advisor is reading the topic and files"  # set now, so the first refresh shows progress
-    h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers), status))
+    h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers), status, status))
 
 
-async def _job(slug: str, coro_factory, final_status: str) -> None:
+async def _job(slug: str, coro_factory, final_status: str, failed_status: str = "awaiting_decision") -> None:
     h = hub(slug)
     def start(theme):
         theme["status"] = "running"
@@ -628,11 +691,11 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         await coro_factory()
     except Exception as e:  # noqa: BLE001
         h.publish({"type": "error", "message": f"{type(e).__name__}: {e}"})
-        status = "awaiting_decision"
+        status = failed_status
     finally:
         for proc in list(h.procs):  # a CLI still running after the job failed has nobody to read its answer
             kill_proc(proc)
-        end = "awaiting_decision" if h.cancelled and status == "finished" else status
+        end = failed_status if h.cancelled and status == "finished" else status
         await asyncio.to_thread(T.update_theme, slug, lambda theme: theme.update(status=end))
         h.cancelled = False
         h.activity = ""
@@ -806,14 +869,25 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
     answers = [approx_tokens(t["text"]) for r in rounds for t in r["turns"] if t.get("text") and not t.get("dropped")]
     avg = round(sum(answers) / len(answers)) if answers else DEFAULT_ANSWER_TOKENS
     lean = savers(theme)["lean_system"]
-    measured: dict[str, int] = {}  # each participant's input tokens in its latest turn (same access mode)
+    # what each participant's latest comparable turn read on top of its prompt: CLI overhead and tool reads
+    measured: dict[str, int] = {}
+    now = {p["id"]: p["backend"] for p in theme["participants"]}
+    had_turn: set[str] = set()
     for r in rounds:
         if (r.get("files") or "all") != files:
             continue  # a round without the files says nothing about one with them, and vice versa
         for t in r["turns"]:
-            pid, u = t["participant"]["id"], t.get("usage") or {}
-            if u.get("input_tokens") and (t.get("prompt") or {}).get("access", access) == access:
-                measured[pid] = int(u["input_tokens"])
+            pid, u, pr = t["participant"]["id"], t.get("usage") or {}, t.get("prompt") or {}
+            if not u.get("input_tokens") or pr.get("access", access) != access or t["participant"]["backend"] != now.get(pid) \
+                    or t.get("fallback") or t.get("prompt_via_file"):
+                continue  # another CLI or way of reading the prompt: no guide for the next turn
+            extra = max(0, int(u["input_tokens"]) - int(pr.get("approx_tokens") or 0))
+            if access in ("readonly", "full") and pid not in had_turn:
+                # a first look at the files reads much more than later ones (see READ_FIRST)
+                over = OVERHEAD["agy"] if now[pid] == "agy" else OVERHEAD["claude_lean" if lean else "claude_full"]
+                extra = over + round(max(0, extra - over) * READ_LATER / READ_FIRST)
+            had_turn.add(pid)
+            measured[pid] = extra
     n = (rounds[-1]["n"] + 1) if rounds else 1
     per: dict[str, dict] = {}
     by_backend = {"claude": 0, "agy": 0}
@@ -872,8 +946,8 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
                     tok += extra_read
                     reads += extra_read
                     overflow.add(p["name"])
-                if pid in measured:  # real input last time (CLI overhead and tool reads included) + what's new since
-                    tok = max(tok, measured[pid] + avg * per_round + grown)
+                if pid in measured:
+                    tok += max(0, measured[pid] - over)
                 elif access in ("readonly", "full") and file_tok:
                     r_tok = round(file_tok * (READ_FIRST if i == 0 else READ_LATER))
                     tok += r_tok
@@ -927,7 +1001,11 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
     else:
         fb_fams = set()
     fb_max = int(theme.get("fallback_max_used", 80))
-    quota, warnings = [], []
+    quota, warnings, notes = [], [], []
+    big = [p["name"] for k, p in per.items() if p["backend"] == "claude" and p.get("bytes", 0) > MAX_ARG_PROMPT]
+    if big and fb_fams:  # same rule as _fallback_plan
+        notes.append(f"{', '.join(big)}: prompt over {MAX_ARG_PROMPT // 1000} KB. Fine for the claude CLI, but at a Claude "
+                     "limit the run stops instead of falling back to agy")
     if overflow:
         warnings.append(f"{', '.join(sorted(overflow))}: prompt over agy's {MAX_ARG_PROMPT // 1000} KB command-line limit, "
                         f"so agy reads it from a file (~{OVERFLOW_READ:g}x the tokens). Pin fewer files for Gemini.")
@@ -953,4 +1031,4 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
             "claude_calls": [{"model": k.split("|")[0], "effort": k.split("|")[1], "calls": v}
                              for k, v in sorted(claude_calls.items(), key=lambda kv: -kv[1])],
             "measured": bool(measured),
-            "quota": quota, "warnings": warnings, "quota_ok": usage.get("ok", False)}
+            "quota": quota, "warnings": warnings, "notes": notes, "quota_ok": usage.get("ok", False)}
