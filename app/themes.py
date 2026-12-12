@@ -347,6 +347,7 @@ def list_files(slug: str) -> list[dict]:
 
 
 LIST_BY_FOLDER = 60  # more files than this are listed by folder: the list goes into every prompt
+LIST_MAX = 12_000    # and above this many bytes, big folders only with a few of their names
 
 
 def file_listing(files: list[dict]) -> str:
@@ -358,7 +359,17 @@ def file_listing(files: list[dict]) -> str:
         d, _, name = f["path"].rpartition("/")
         big = f" ({f['size'] // 1024} KB)" if f["size"] >= 10_240 else ""
         dirs.setdefault(d, []).append(name + big)
-    return "\n".join(f"- `{d}/`: {', '.join(names)}" for d, names in dirs.items())
+    lines = [f"- `{d}/`: {', '.join(names)}" for d, names in dirs.items()]
+    if sum(map(nbytes, lines)) > LIST_MAX:
+        lines = [f"- `{d}/`: {len(names)} files ({', '.join(names[:3])}, ...)" if len(names) > 5 else ln
+                 for ln, (d, names) in zip(lines, dirs.items())]
+        size, counts = 0, [len(names) for names in dirs.values()]
+        for i, ln in enumerate(lines):
+            size += nbytes(ln)
+            if size > LIST_MAX:
+                return "\n".join([*lines[:i], f"- ... and {len(lines) - i} more folders with {sum(counts[i:])} files: "
+                                  "list the folders with your tools if you have them"])
+    return "\n".join(lines)
 
 
 def project_info(theme: dict) -> dict | None:

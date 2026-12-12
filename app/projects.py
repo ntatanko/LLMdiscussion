@@ -119,6 +119,19 @@ def note_new_files(slug: str, rels: list[str]) -> None:
                 {f"{LINK}/{r}": nums[-1] + 1 for r in rels}))
 
 
+def prune_chats(slug: str) -> None:
+    """After shared files went away or were renamed: the chats drop their pins and "new file" marks for them."""
+    for c in chats_of(slug):
+        have = [f["path"] for f in T.list_files(c)]
+        there = lambda p: not p.startswith(f"{LINK}/") or p in have or (  # noqa: E731
+            p.endswith("/") and any(h.startswith(p) for h in have))
+
+        def prune(theme):
+            theme["pinned"] = [p for p in theme.get("pinned", []) if there(p)]
+            theme["file_added"] = {p: n for p, n in (theme.get("file_added") or {}).items() if there(p)}
+        T.update_theme(c, prune)
+
+
 def chats_of(slug: str) -> list[str]:
     return [t["slug"] for t in T.list_themes() if t.get("project") == slug]
 

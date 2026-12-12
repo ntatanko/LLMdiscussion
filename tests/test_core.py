@@ -1870,3 +1870,149 @@ def test_a_project_folder_with_office_files(tmp_themes):
         cl.delete(f"/api/projects/{ps}/files", params={"path": "context/app/"})
         assert not (base / "context/app").exists()
         assert len(list((tmp_themes / ".trash/project-files" / ps).iterdir())) == 3  # two versions and the originals
+
+
+# ---------- review 7 ----------
+
+def test_a_hand_edited_file_stays_in_the_history_when_replaced_converted_or_deleted():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "edits"}).json()["slug"]
+        d = T.theme_dir(s)
+        up = lambda name, body: cl.post(f"/api/themes/{s}/files", files=[("files", (name, body))])  # noqa: E731
+        history = lambda: T.git(d, "log", "-p", "--all").stdout  # noqa: E731
+        up("a.docx", _office("docx"))
+        (d / "context/a.docx.md").write_text("EDIT-ONE")
+        up("a.docx", _office("docx"))
+        assert "Hello" in (d / "context/a.docx.md").read_text() and "EDIT-ONE" in history()
+        (d / "context/p.html").write_text("<p>EDIT-TWO</p>")
+        assert cl.post(f"/api/themes/{s}/convert", json={"path": "context/p.html"}).status_code == 200
+        assert "<p>EDIT-TWO</p>" in history()
+        (d / "context/a.docx.md").write_text("EDIT-THREE")
+        cl.delete(f"/api/themes/{s}/files", params={"path": "context/a.docx.md"})
+        assert "EDIT-THREE" in history()
+
+
+def test_nothing_starts_while_files_change(monkeypatch):
+    from app import folders as FO
+    from app.main import app
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        a = cl.post("/api/themes", json={"title": "A"}).json()["slug"]
+        b = cl.post("/api/themes", json={"title": "B", "project": ps}).json()["slug"]
+        real, seen, target = FO._swap, [], a
+
+        def swap(*args):
+            for s in [target]:
+                for start in (lambda: runner.start_rounds(s, 1, [["x"]], ""), lambda: runner.start_scout(s),
+                              lambda: runner.start_advisor(s, {}), lambda: runner.hold([s]).__enter__()):
+                    try:
+                        start()
+                        seen.append((s, "started"))
+                    except runner.Busy:
+                        seen.append((s, "refused"))
+                    except RuntimeError:  # it got as far as asyncio.create_task
+                        seen.append((s, "started"))
+            return real(*args)
+        monkeypatch.setattr(FO, "_swap", swap)
+        with runner.hold([a, b]):
+            for url in (f"/api/themes/{a}/folder", f"/api/projects/{ps}/folder"):
+                assert _send_folder(cl, url, {"app/a.py": b"1"}).status_code == 409
+            r = cl.post(f"/api/themes/{a}/run", json={})
+            assert r.status_code == 409 and "files" in r.json()["detail"]
+        assert seen == []
+        assert _send_folder(cl, f"/api/themes/{a}/folder", {"app/a.py": b"1"}).status_code == 200
+        assert seen == [(a, "refused")] * 4
+        seen.clear()
+        target = b  # a chat of the project whose shared files change
+        assert _send_folder(cl, f"/api/projects/{ps}/folder", {"app/a.py": b"1"}).status_code == 200
+        assert seen == [(b, "refused")] * 4
+        assert not runner.hub(b).held  # free again afterwards
+        # a failed upload frees the chat too
+        assert _send_folder(cl, f"/api/themes/{a}/folder", {"app/../x": b"1"}).status_code == 400
+        assert not runner.hub(a).held
+
+
+def test_folder_rules():
+    from app.folders import skip_reason as why
+    for n in (".env", ".env.local", "prod.env", "x.tfstate", "x.tfstate.backup", "a.tfvars", ".pgpass", "k.p8", "kubeconfig",
+              "client_secret_1.json", "service-account.json", "secrets.local.yaml", "ID_RSA"):
+        assert why(f"app/{n}") == "secret", n
+    for n in (".env.example", "example.env", "environment.py", "secrets.py", "credentials.md", "keys.ts", "tokenizer.json"):
+        assert why(f"app/{n}") is None, n
+    assert why(".ssh/config") == why("home/.aws/x") == why(".kube/cache/x") == "secret"
+    assert why("build/main.c") is None and why("app/build/x") == "dirs"  # the chosen folder itself may be called build
+    assert why("app/logo.PNG") == "binary" and why("app/a.py", 3_000_000) == "big"
+    assert why("app/a.pptx", 3_000_000) is None and why("app/a.pptx", 21_000_000) == "big"
+
+
+def test_folder_limits_are_checked_on_the_server(monkeypatch):
+    from app import folders as FO
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "big"}).json()["slug"]
+        monkeypatch.setitem(FO.RULES, "max_total", 10)
+        assert _send_folder(cl, f"/api/themes/{s}/folder", {"app/a.py": b"123456", "app/b.py": b"123456"}).status_code == 400
+        monkeypatch.setitem(FO.RULES, "max_files", 1)
+        assert _send_folder(cl, f"/api/themes/{s}/folder", {"app/a.py": b"1", "app/b.py": b"1"}).status_code == 400
+        assert T.list_files(s) == []
+
+
+def test_a_failed_swap_puts_everything_back(tmp_path, monkeypatch):
+    from app import folders as FO
+    stage, base = tmp_path / "stage", tmp_path / "base"
+    for root, text in ((stage, "new"), (base, "old")):
+        for sub in ("context", "originals"):
+            (root / sub / "app").mkdir(parents=True)
+            (root / sub / "app/f").write_text(text)
+    real = FO.Path.rename
+
+    def rename(self, target):
+        if self == stage / "originals/app":
+            raise OSError("no")
+        return real(self, target)
+    monkeypatch.setattr(FO.Path, "rename", rename)
+    with pytest.raises(OSError):
+        FO._swap(stage, base, "app", None)
+    assert (base / "context/app/f").read_text() == (base / "originals/app/f").read_text() == "old"
+
+
+def test_chats_forget_project_files_that_are_gone():
+    from app.main import app
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        c = cl.post("/api/themes", json={"title": "C", "project": ps}).json()["slug"]
+        T.save_round(c, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        cl.post(f"/api/projects/{ps}/files", files=[("files", ("p.html", b"<h1>x</h1>")), ("files", ("q.txt", b"q"))])
+        cl.put(f"/api/themes/{c}", json={"pinned": ["project/context/p.html", "project/context/q.txt"]})
+        cl.post(f"/api/projects/{ps}/convert", json={"path": "context/p.html"})
+        t = T.load_theme(c)
+        assert t["file_added"] == {"project/context/p.html.md": 2, "project/context/q.txt": 2}
+        assert t["pinned"] == ["project/context/p.html.md", "project/context/q.txt"]
+        cl.delete(f"/api/projects/{ps}/files", params={"path": "context/q.txt"})
+        t = T.load_theme(c)
+        assert t["file_added"] == {"project/context/p.html.md": 2} and t["pinned"] == ["project/context/p.html.md"]
+
+
+def test_a_huge_file_list_stays_short():
+    files = [{"path": f"context/app/pkg{i % 50}/module_name_{i}.py", "size": 1} for i in range(2500)]
+    text = T.file_listing(files)
+    assert len(text) < 8000 and "- `context/app/pkg0/`: 50 files (module_name_0.py, " in text
+    many = [{"path": f"context/app/package_number_{i}/{n}.py", "size": 1} for i in range(1000) for n in "abc"]
+    text = T.file_listing(many)
+    assert len(text) < T.LIST_MAX + 300 and "more folders with" in text.splitlines()[-1]
+
+
+def test_a_pdf_converts_on_request_and_a_scan_says_why():
+    import io
+    from pypdf import PdfWriter
+    from app.main import app
+    w, buf = PdfWriter(), io.BytesIO()
+    w.add_blank_page(200, 200)
+    w.write(buf)
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "pdf"}).json()["slug"]
+        cl.post(f"/api/themes/{s}/files", files=[("files", ("scan.pdf", buf.getvalue()))])
+        r = cl.post(f"/api/themes/{s}/convert", json={"path": "context/scan.pdf"})
+        assert r.status_code == 400 and "OCR" in r.json()["detail"]
+        assert [f["path"] for f in T.list_files(s)] == ["context/scan.pdf"]

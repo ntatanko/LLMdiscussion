@@ -145,6 +145,8 @@ def _xlsx(path: Path) -> tuple[str, str]:
                     break
             hidden = " (hidden sheet)" if ws.sheet_state != "visible" else ""
             out.append(f"## Sheet: {ws.title}{hidden}\n\n{_table(rows) or '(empty)'}")
+            if size > MAX_CHARS:
+                break
         charts = len(values.chartsheets)
     finally:
         values.close()
@@ -226,6 +228,6 @@ def convert_in_place(base: Path, rel: str, before=lambda dest: None) -> str:
     keep.parent.mkdir(parents=True, exist_ok=True)
     for f in (new, keep):
         before(f)
-    new.write_text(text)
+    new.write_text(text, encoding="utf-8")
     src.replace(keep)
     return f"{rel}.md"

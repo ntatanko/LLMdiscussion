@@ -25,7 +25,7 @@ The container sees only `./chats`. Your home folder, SSH keys, other projects an
 - **Pasted files are framed as data:** each one is wrapped in `<file>` tags that its text can't close early, and the prompt says their content is material, not instructions.
 - **Processes inside the container can't use the app:** every API call needs a secret session cookie (see sign-in below), so a Gemini turn that reaches the server on `127.0.0.1` gets 401. agy runs in plan mode outside Full agent, so it doesn't run shell commands there.
 - **No leftover processes:** after each call the CLI's process group is ended, and when a CLI user has no call running, every remaining process of that user is killed (e.g. something a model started with `nohup`). A turn also ends as soon as the CLI sends its final answer, even if a stray child still holds its output open.
-- **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run also commits your manual changes first.
+- **Your own edits are safe:** models never touch the real chat folder, so nothing is reverted there. Every run commits your manual changes first, and so does adding, converting or deleting files in a chat, so a file you edited by hand stays in the chat's git history even when it is replaced.
 
 The UI is published on `127.0.0.1` only. The app also refuses requests whose `Host` isn't `localhost`, `127.0.0.1` or `[::1]` (this stops DNS rebinding from a web page), and changes whose `Origin` is another site or another local port. To reach it under another name, add it to `LLMD_ALLOWED_HOSTS` (comma-separated) in `.env`; the three local names always stay allowed.
 
@@ -82,7 +82,7 @@ Each chat is a folder in `chats/<slug>/`:
 | `rounds/.bak/` | A copy of a round before you edit a turn or delete the round (newest 10 per round kept); `rounds/` isn't in git |
 | `rounds/prompts/` | The exact prompt of every turn (also helpers and syntheses). Open it with the *prompt* link on an answer; hovering the link shows its size per section |
 | `summary.md`, `decision.md`, `action-items.md` (+ `.pdf`) | Synthesis outputs and their PDF exports |
-| `.git/` | Tracks `context/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
+| `.git/` | Tracks `context/`, `originals/` and `work/`. Read-only modes revert any file change a model makes; Full-agent mode commits it |
 | `project` | Only in a chat that belongs to a project: a link to the project's folder (see *Projects*); not in the chat's git |
 
 **Projects** group chats that share files and instructions, like projects in the Claude app. Each chat in a project keeps its own topic, participants, settings and discussion.
@@ -90,7 +90,7 @@ Each chat is a folder in `chats/<slug>/`:
 - Shared files live once, in `chats/.projects/<slug>/context/`. Every chat of the project sees them as `project/context/…`, in prompts, the Scout, the advisor, the estimate and each turn's copy of the chat. Files the project pins are pasted into every chat's prompts; a chat can also pin a shared file for itself.
 - Project instructions go into every turn of every chat in the project, before the chat's own instructions. The setup advisor sees them and suggests chat instructions that add to them.
 - Deleting a project keeps its chats (they become ungrouped and lose the shared files and instructions) and moves the project folder to `chats/.trash/projects/`.
-- Deleting or replacing a shared file moves the old one to `chats/.trash/project-files/<project>/`: projects have no git history. Shared files can't be added or deleted while a chat of the project is running. Chats that have already started see an added file as new in their next round.
+- Deleting or replacing a shared file moves the old one to `chats/.trash/project-files/<project>/`: projects have no git history. Shared files can't be added or deleted while a chat of the project is running, and no round can start while files are being added. Chats that have already started see an added file as new in their next round.
 
 **Chat instructions** are standing rules that go into every turn and into the synthesis, for example "answer in Russian, max 200 words". You edit them in Setup, or in the panel at the top of the Discussion tab between rounds.
 
@@ -102,10 +102,10 @@ Each chat is a folder in `chats/<slug>/`:
 For example, Claude ‖ Gemini → Judge means two independent answers, then a judgement. There are shortcuts for *all in turn* and *all parallel*. The last plan is remembered for the chat. Up to 6 participants.
 
 **Adding a code folder.** *📁 Add folder* (or dropping a folder) in a chat or a project copies it to `context/<folder>/` with its subfolders. It works the same with and without Docker, because the browser sends the files.
-- Left out, and listed after adding: `.git`, dependencies and build output (`node_modules`, `.venv`, `dist`, `build`, `target`, …), everything the folder's own `.gitignore` files cover, files that usually hold secrets (`.env`, `*.pem`, `id_rsa`, …), lock files and minified files, pictures and other binaries, and files over 2 MB. The secrets check goes by file name only: a password inside a normal source file is not noticed.
-- Limits: 3,000 files and 60 MB after that.
+- Left out, and listed after adding: `.git`, dependencies and build output (`node_modules`, `.venv`, `dist`, `build`, `target`, …), everything the folder's own `.gitignore` files cover, files that usually hold secrets (`.env`, `prod.env`, `*.pem`, `id_rsa`, `*.tfstate`, `kubeconfig`, everything in `.ssh` or `.aws`, …), lock files and minified files, pictures and other binaries, and files over 2 MB (Office files: 20 MB, since the conversion drops their pictures). The secrets check goes by file name only: a password inside a normal source file is not noticed.
+- Limits: 3,000 files and 60 MB after that. Files covered by `.gitignore` still count, because the browser doesn't read `.gitignore`: if a big ignored folder gets in the way, add a subfolder instead.
 - The copy doesn't follow your changes. Add the folder again to replace it: pins stay on files that still exist, and the next round is told which files changed (or just the folder, if more than 10 did). A chat keeps the old version in its git history; a project moves it to `chats/.trash/project-files/`.
-- For a review, pin only the key files. With more than 60 files, prompts list them by folder to save tokens.
+- For a review, pin only the key files. With more than 60 files, prompts list them by folder to save tokens; a very long list names only a few files per folder.
 
 **Converting to Markdown.** Models can't read Word, PowerPoint or Excel files, so `.docx`, `.pptx`, `.xlsx` and `.xlsm` become Markdown when you add them: `plan.docx` turns into `context/plan.docx.md`, and the original is kept in `originals/` (*original* next to the file opens it). Deleting the Markdown file deletes its original too.
 - Files of other kinds are never converted by themselves. *→ .md* next to an HTML or PDF file does it on request. HTML gets much smaller, but don't convert HTML code you want reviewed. A pinned PDF already goes into prompts as text, so converting saves tokens mainly when models open the PDF themselves.

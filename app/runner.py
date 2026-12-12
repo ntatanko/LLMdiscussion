@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from . import themes as T
@@ -29,6 +32,7 @@ class Hub:
     procs: set = field(default_factory=set)
     live: dict[str, dict] = field(default_factory=dict)  # turn_id -> streaming state
     cancelled: bool = False
+    held: bool = False  # its files are being changed (see hold)
     activity: str = ""
     claude_limited: set = field(default_factory=set)  # {"claude"} once the claude CLI hit its limit in this job
 
@@ -45,11 +49,48 @@ HUBS: dict[str, Hub] = {}
 
 
 class Busy(Exception):
-    pass
+    """A job runs in the chat, or its files are being changed. Its text is shown to the user (HTTP 409)."""
 
 
 def hub(slug: str) -> Hub:
     return HUBS.setdefault(slug, Hub())
+
+
+# Jobs start on the event loop, file changes run in worker threads: this makes "is it free?" and
+# "now it's mine" one step for both.
+_CLAIM = threading.Lock()
+
+
+def _check_free(h: Hub) -> None:
+    if h.busy:
+        raise Busy("a round is running; stop it or wait")
+    if h.held:
+        raise Busy("files of this chat are being added or changed; try again in a moment")
+
+
+def _claims(start):
+    @functools.wraps(start)
+    def wrapper(*args, **kwargs):
+        with _CLAIM:
+            return start(*args, **kwargs)
+    return wrapper
+
+
+@contextmanager
+def hold(slugs: list[str]):
+    """While the files of these chats change, no round or helper can start in them, and no other file
+    change either. Raises Busy when one of them is in use."""
+    hubs = [hub(s) for s in slugs]
+    with _CLAIM:
+        for h in hubs:
+            _check_free(h)
+        for h in hubs:
+            h.held = True
+    try:
+        yield
+    finally:
+        for h in hubs:
+            h.held = False
 
 
 def recover_interrupted() -> None:
@@ -516,10 +557,10 @@ async def _review_round(slug: str, rnd: dict) -> dict | None:
     return review
 
 
+@_claims
 def start_scout(slug: str) -> None:
     h = hub(slug)
-    if h.busy:
-        raise Busy()
+    _check_free(h)
     h.cancelled = False
     h.task = asyncio.create_task(_job(slug, lambda: _run_scout(slug), "awaiting_decision"))
 
@@ -563,10 +604,10 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     h.publish({"type": "suggestion"})
 
 
+@_claims
 def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None) -> None:
     h = hub(slug)
-    if h.busy:
-        raise Busy()
+    _check_free(h)
     h.cancelled = False
     status = T.load_theme(slug).get("status", "idle")  # suggesting doesn't change where the chat is
     h.activity = "Advisor is reading the topic and files"  # set now, so the first refresh shows progress
@@ -600,10 +641,10 @@ async def _job(slug: str, coro_factory, final_status: str) -> None:
         h.publish({"type": "status", "status": end})
 
 
+@_claims
 def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all") -> None:
     h = hub(slug)
-    if h.busy:
-        raise Busy()
+    _check_free(h)
     h.cancelled = False
     h.task = asyncio.create_task(
         _job(slug, lambda: _run_batch(slug, n_rounds, plan, note, files), "awaiting_decision"))
@@ -617,10 +658,10 @@ def _pick(theme: dict, spec: dict) -> dict:
             "model": spec["model"], "effort": spec.get("effort", "high"), "role": "custom"}
 
 
+@_claims
 def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
     h = hub(slug)
-    if h.busy:
-        raise Busy()
+    _check_free(h)
     h.cancelled = False
 
     async def go():
@@ -647,10 +688,10 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
     h.task = asyncio.create_task(_job(slug, go, "finished"))
 
 
+@_claims
 def start_digest(slug: str, spec: dict, upto: int) -> None:
     h = hub(slug)
-    if h.busy:
-        raise Busy()
+    _check_free(h)
     h.cancelled = False
 
     h.task = asyncio.create_task(_job(slug, lambda: _digest_to(slug, spec, upto), "awaiting_decision"))

@@ -211,7 +211,9 @@ async function openProject(pslug) {
 }
 // files models can't read (Office), or that cost fewer tokens as Markdown
 const CONVERTIBLE = /\.(docx|pptx|xlsx|xlsm|html?|pdf)$/i;
-const CONVERT_TIP = "Convert to Markdown: the models get clean text. Pictures are left out; the original is kept in originals/";
+const CONVERT_TIP = "Convert to Markdown: the models get clean text. Pictures are left out; the original is kept in originals/. Don't convert HTML code you want reviewed: scripts and markup are lost.";
+// not offered for HTML inside an added folder: that is code
+const canConvert = (f, label) => CONVERTIBLE.test(f.path) && (label === f.path || !/\.html?$/i.test(f.path));
 const origLink = (f, url) => f.original ? `<a class="muted" href="${url(f.original)}" target="_blank" title="Converted to Markdown from this file. Models see only the Markdown.">original</a>` : "";
 const uploadWarnings = (r) => { if (r.warnings?.length) alert(r.warnings.join("\n\n")); };
 
@@ -221,15 +223,15 @@ const uploadWarnings = (r) => { if (r.warnings?.length) alert(r.warnings.join("\
 function folderSkip(rel, size) {
   const R = S.catalog.folder_rules, parts = rel.toLowerCase().split("/"), name = parts[parts.length - 1];
   if (parts.includes(".git") || parts.slice(1, -1).some((p) => R.dirs.includes(p))) return "dirs";
-  if (new RegExp(R.secret).test(name)) return "secret";
-  if (new RegExp(R.generated).test(name)) return "generated";
-  return size > R.max_file ? "big" : "";
+  if (parts.slice(0, -1).some((p) => R.secret_dirs.includes(p))) return "secret";
+  for (const k of ["secret", "generated", "binary"]) if (new RegExp(R[k]).test(name)) return k;
+  return size > (new RegExp(R.office).test(name) ? R.max_office : R.max_file) ? "big" : "";
 }
-// dropped items: [{ rel, file }] of the folders among them, and the plain files
+// dropped items: the plain files, and [{ rel, file }] of the folders among them
 async function readDropped(dt) {
   const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
-  if (!entries.some((e) => e.isDirectory)) return { files: [...dt.files], items: [], left: {} };
-  const files = [], items = [], left = {};
+  if (!entries.some((e) => e.isDirectory)) return { files: [...dt.files], items: [], left: {}, folder: false };
+  const files = [], items = [], left = {}, most = S.catalog.folder_rules.max_files * 10;
   const fileOf = (e) => new Promise((ok, no) => e.file(ok, no));
   const walk = async (dir, rel) => {
     const rd = dir.createReader();
@@ -239,13 +241,28 @@ async function readDropped(dt) {
       for (const e of part) {
         const r = `${rel}/${e.name}`;
         if (e.isDirectory) {
-          if (folderSkip(`${r}/x`, 0)) (left.dirs ||= []).push(`${r}/`); else await walk(e, r);
-        } else items.push({ rel: r, file: await fileOf(e) });
+          const why = folderSkip(`${r}/x`, 0);
+          if (why) (left[why] ||= []).push(`${r}/`); else await walk(e, r);
+          continue;
+        }
+        const why = folderSkip(r, 0);  // by name: no need to open it
+        if (why) { (left[why] ||= []).push(r); continue; }
+        if (items.length >= most) throw new Error(`This folder has more than ${most} files. Add a smaller folder.`);
+        try { items.push({ rel: r, file: await fileOf(e) }); }
+        catch { (left.unreadable ||= []).push(r); }  // e.g. a broken link
       }
     }
   };
   for (const e of entries) { if (e.isDirectory) await walk(e, e.name); else files.push(await fileOf(e)); }
-  return { files, items, left };
+  return { files, items, left, folder: true };
+}
+// Files first, then folders: a problem with one doesn't stop the other.
+async function dropInto(dt, addFiles, addFolders) {
+  let got;
+  try { got = await readDropped(dt); } catch (e) { alert(`Nothing was added. ${e.message || "The folder could not be read."}`); return; }
+  try { await addFiles(got.files); }
+  catch (e) { if (e instanceof TypeError) alert(`The files could not be sent: ${e.message}`); }  // api() has shown other errors
+  if (got.folder) await addFolders(got.items, got.left);
 }
 const pickedFolder = (input) => [...input.files].map((file) => ({ rel: file.webkitRelativePath, file }));
 // have: paths already in the chat or project. Returns true when something was added.
@@ -256,9 +273,9 @@ async function addFolder(url, items, have, left = {}) {
     if (why) (left[why] ||= []).push(it.rel); else send.push(it);
   }
   const R = S.catalog.folder_rules, total = send.reduce((n, it) => n + it.file.size, 0);
-  if (!send.length) { alert("There is nothing to add: the folder is empty, or everything in it is left out (dependencies, build output, secrets, generated files)."); return false; }
+  if (!send.length) { alert("There is nothing to add: the folder is empty, or everything in it is left out (dependencies, build output, possible secrets, generated files, pictures and other binaries)."); return false; }
   if (send.length > R.max_files || total > R.max_total) {
-    alert(`This folder is too big: ${send.length} files, ${fmtSize(total)} after leaving out dependencies and build output. The limit is ${R.max_files} files and ${fmtSize(R.max_total)}. Add a smaller folder.`);
+    alert(`This folder is too big: ${send.length} files, ${fmtSize(total)} after leaving out dependencies, build output and binaries. Files covered by .gitignore still count here. The limit is ${R.max_files} files and ${fmtSize(R.max_total)}. Add a smaller folder.`);
     return false;
   }
   const tops = [...new Set(send.map((it) => it.rel.split("/")[0]))];
@@ -268,7 +285,8 @@ async function addFolder(url, items, have, left = {}) {
   fd.append("paths", JSON.stringify(send.map((it) => it.rel)));
   for (const it of send) fd.append("files", it.file, "f");
   const r = await api("POST", url, fd);
-  const WHY = { dirs: "dependencies, build output, version control", secret: "may hold passwords or keys", generated: "lock files and generated files", big: "over 2 MB" };
+  const WHY = { dirs: "dependencies, build output, version control", secret: "may hold passwords or keys", generated: "lock files and generated files",
+    binary: "pictures and other binary files", big: "over 2 MB (Office files: over 20 MB)", unreadable: "could not be read" };
   for (const [k, v] of Object.entries(r.skipped)) WHY[k] = v.why;
   const rows = Object.keys(WHY).map((k) => {
     const mine = left[k] || [], s = r.skipped[k], n = mine.length + (s?.count || 0);
@@ -305,7 +323,7 @@ const ADD_FOLDER = (id) => `<p style="margin:8px 0"><button id="${id}">📁 Add 
   <span class="muted">or drop it above. Subfolders are kept; dependencies, build output, secrets and binaries are left out.</span>
   <input type="file" id="${id}-in" webkitdirectory hidden></p>`;
 
-const projectApi = (path = "") => `/api/projects/${encodeURIComponent(S.pslug)}${path}`;
+const projectApi = (path = "", pslug = S.pslug) => `/api/projects/${encodeURIComponent(pslug)}${path}`;
 // edits are merged per project and sent after a pause; leaving the page sends them at once
 let pendingSave = null;   // { slug, patch, timer }
 function saveProject(patch) {
@@ -315,21 +333,29 @@ function saveProject(patch) {
   clearTimeout(pendingSave.timer);
   pendingSave.timer = setTimeout(flushProjectSave, 400);
 }
+// like save() for chats: one at a time, and only the newest answer is kept, with waiting edits on top
+let projectQueue = Promise.resolve(), projectN = 0;
+const withPending = (project, pslug) => pendingSave?.slug === pslug ? Object.assign(project, pendingSave.patch) : project;
 async function flushProjectSave() {
-  const ps = pendingSave; if (!ps) return;
+  const ps = pendingSave; if (!ps) return projectQueue;
   pendingSave = null; clearTimeout(ps.timer);
+  const n = ++projectN;
   let saved;
-  try { saved = await api("PUT", `/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch); }
+  try {
+    const run = projectQueue.then(() => api("PUT", projectApi("", ps.slug), ps.patch));
+    projectQueue = run.catch(() => {});
+    saved = await run;
+  }
   catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
     if (!pendingSave || pendingSave.slug === ps.slug) pendingSave = { ...ps, ...pendingSave, patch: { ...ps.patch, ...pendingSave?.patch } };
     throw e;
   }
-  if (S.pslug === ps.slug && S.pd) S.pd.project = saved;
+  if (S.pslug === ps.slug && S.pd && n === projectN) S.pd.project = withPending(saved, ps.slug);
   if (ps.patch.title) loadThemes();
 }
 async function reloadProject(pslug) {
   const pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
-  if (S.pslug === pslug) { S.pd = pd; renderProject(); }
+  if (S.pslug === pslug) { withPending(pd.project, pslug); S.pd = pd; renderProject(); }
 }
 function renderProject() {
   const { project: p, files, chats } = S.pd;
@@ -357,7 +383,7 @@ function renderProject() {
           <a class="name" href="${projectApi(`/raw?path=${encodeURIComponent(f.path)}`)}" target="_blank" title="${esc(f.path)}">${esc(label)}</a>
           <span class="muted">${fmtSize(f.size)}</span>
           ${origLink(f, (o) => projectApi(`/raw?path=${encodeURIComponent(o)}`))}
-          ${CONVERTIBLE.test(f.path) ? `<button class="link" data-pconv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
+          ${canConvert(f, label) ? `<button class="link" data-pconv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
           <button class="link" data-pdel="${esc(f.path)}" title="Delete">✕</button>
         </div>`, "data-pdel") || `<div class="muted">No shared files yet.</div>`}</div>
       <p class="muted">Every chat in the project sees these as <span class="mono">project/context/…</span>. ☑ = pinned for all of them: the full text goes into every prompt.</p>
@@ -379,33 +405,34 @@ function renderProject() {
   const up = async (fl) => {
     if (!fl?.length) return;
     const fd = new FormData(); for (const f of fl) fd.append("files", f);
-    uploadWarnings(await api("POST", projectApi("/files"), fd));
+    await flushProjectSave();  // pins ticked just before
+    uploadWarnings(await api("POST", projectApi("/files", p.slug), fd));
     await reloadProject(p.slug);
   };
   drop.onclick = () => fin.click(); fin.onchange = () => up(fin.files);
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove("over");
-    const got = await readDropped(e.dataTransfer);
-    await up(got.files); await upFolder(got.items, got.left);
-  };
+  // p and files belong to this page, also if another one is opened while a folder is being read
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); return dropInto(e.dataTransfer, up, upFolder); };
   const upFolder = async (items, left) => {
-    if (items.length && await addFolder(projectApi("/folder"), items, S.pd.files.map((f) => f.path), left)) await reloadProject(p.slug);
+    await flushProjectSave();
+    if (await addFolder(projectApi("/folder", p.slug), items, files.map((f) => f.path), left)) await reloadProject(p.slug);
   };
   $("#pfolder").onclick = () => $("#pfolder-in").click();
   $("#pfolder-in").onchange = async (e) => { const items = pickedFolder(e.target); e.target.value = ""; await upFolder(items); };
-  document.querySelectorAll("[data-ppin]").forEach((c) => c.onchange = async () => {
+  document.querySelectorAll("[data-ppin]").forEach((c) => c.onchange = () => {
     const pinned = new Set(S.pd.project.pinned || []); c.checked ? pinned.add(c.dataset.ppin) : pinned.delete(c.dataset.ppin);
-    const saved = await api("PUT", projectApi(), { pinned: [...pinned] });
-    if (S.pslug === p.slug) S.pd.project = saved;
+    S.pd.project.pinned = [...pinned];  // at once: the next tick may come before the server answers
+    saveProject({ pinned: [...pinned] });
   });
   document.querySelectorAll("[data-pconv]").forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = "converting…";
-    try { await api("POST", projectApi("/convert"), { path: b.dataset.pconv }); } finally { await reloadProject(p.slug); }
+    try { await flushProjectSave(); await api("POST", projectApi("/convert", p.slug), { path: b.dataset.pconv }); } finally { await reloadProject(p.slug); }
   });
   document.querySelectorAll("[data-pdel]").forEach((b) => b.onclick = async () => {
     if (!confirm(`Delete ${b.dataset.pdel} from the project? Every chat in it loses this file. It is moved to chats/.trash/project-files.`)) return;
-    await api("DELETE", projectApi(`/files?path=${encodeURIComponent(b.dataset.pdel)}`));
+    await flushProjectSave();
+    await api("DELETE", projectApi(`/files?path=${encodeURIComponent(b.dataset.pdel)}`, p.slug));
     await reloadProject(p.slug);
   });
   document.querySelectorAll("[data-open]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openTheme(a.dataset.open); });
@@ -418,7 +445,7 @@ function renderProject() {
   $("#pdelete").onclick = async () => {
     if (!confirm(`Delete the project "${p.title}"? Its ${chats.length} chat(s) are kept and become ungrouped, but they lose the shared files and instructions. The project folder goes to chats/.trash.`)) return;
     if (pendingSave) { clearTimeout(pendingSave.timer); pendingSave = null; }
-    await api("DELETE", projectApi());
+    await api("DELETE", projectApi("", p.slug));
     S.pslug = null; await loadThemes();
     if (chats[0]) openTheme(chats[0].slug); else if (S.themes[0]) openTheme(S.themes[0].slug);
     else { $("#project").hidden = true; $("#empty").hidden = false; }
@@ -598,7 +625,7 @@ function renderSetup() {
       <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank" title="${esc(f.path)}">${esc(label)}</a>
       <span class="muted">${fmtSize(f.size)}</span>
       ${origLink(f, (o) => `/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(o)}`)}
-      ${f.area === "context" && CONVERTIBLE.test(f.path) ? `<button class="link" data-conv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
+      ${f.area === "context" && canConvert(f, label) ? `<button class="link" data-conv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
       ${f.area === "context" ? `<button class="link" data-del="${esc(f.path)}" title="Delete">✕</button>` : ""}
     </div>`;
   $("#tab-setup").innerHTML = `
@@ -729,16 +756,15 @@ function wireSetup() {
   const drop = $("#drop"), fin = $("#file-in");
   drop.onclick = () => fin.click();
   fin.onchange = () => upload(fin.files);
+  const slug = S.slug, have = S.d.files.map((f) => f.path);  // of this chat, also if another one is opened meanwhile
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove("over");
-    const got = await readDropped(e.dataTransfer);
-    await upload(got.files); await upFolder(got.items, got.left);
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over");
+    return dropInto(e.dataTransfer, (files) => upload(files, false, slug), upFolder);
   };
   const upFolder = async (items, left) => {
-    if (items.length && await addFolder(`/api/themes/${encodeURIComponent(S.slug)}/folder`, items, S.d.files.map((f) => f.path), left)) {
-      await refresh(); renderSetup(); renderDecision();
-    }
+    await flushSave();
+    if (await addFolder(`/api/themes/${encodeURIComponent(slug)}/folder`, items, have, left)) await redrawFiles(slug);
   };
   $("#folder").onclick = () => $("#folder-in").click();
   $("#folder-in").onchange = async (e) => { const items = pickedFolder(e.target); e.target.value = ""; await upFolder(items); };
@@ -749,13 +775,14 @@ function wireSetup() {
   });
   document.querySelectorAll("[data-conv]").forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = "converting…";
-    try { await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/convert`, { path: b.dataset.conv }); }
-    finally { await refresh(); renderSetup(); renderDecision(); }
+    try { await flushSave(); await api("POST", `/api/themes/${encodeURIComponent(slug)}/convert`, { path: b.dataset.conv }); }
+    finally { await redrawFiles(slug); }
   });
   document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
     if (!confirm(`Delete ${b.dataset.del}? (It stays in the chat's git history.)`)) return;
-    await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/files?path=${encodeURIComponent(b.dataset.del)}`);
-    await refresh(); renderSetup();
+    await flushSave();
+    await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/files?path=${encodeURIComponent(b.dataset.del)}`);
+    await redrawFiles(slug);
   });
   $("#add-p").onclick = () => {
     const ps = structuredClone(S.d.theme.participants);
@@ -872,12 +899,19 @@ function debounceSave(patch, local) {
   S.pending = { slug: S.slug, patch: { ...(S.pending?.patch || {}), ...patch } };
   S.saveT = setTimeout(flushSave, 500);
 }
-async function upload(fileList, pin = false) {
+// after a chat's files changed: draw them, unless another page was opened meanwhile
+async function redrawFiles(slug) {
+  if (S.slug !== slug) return;
+  await refresh();
+  if (S.slug === slug && S.d) { renderSetup(); renderDecision(); }
+}
+async function upload(fileList, pin = false, slug = S.slug) {
   if (!fileList?.length) return;
   const fd = new FormData(); for (const f of fileList) fd.append("files", f);
   if (pin) fd.append("pin", "true");
-  uploadWarnings(await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/files`, fd));
-  await refresh(); renderSetup(); renderDecision();
+  await flushSave();  // pins ticked just before
+  uploadWarnings(await api("POST", `/api/themes/${encodeURIComponent(slug)}/files`, fd));
+  await redrawFiles(slug);
 }
 const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 
@@ -1488,7 +1522,7 @@ function planSteps() {
 }
 
 async function flushSave() {
-  const p = S.pending; if (!p) return;
+  const p = S.pending; if (!p) return saveQueue;  // nothing waiting; one may still be on its way
   S.pending = null; clearTimeout(S.saveT);
   try { await save(p.patch, p.slug); }
   catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
@@ -1499,7 +1533,8 @@ async function flushSave() {
 // Before leaving a chat or project page: send pending edits. Returns false to stay on the page,
 // when an edit couldn't be saved and the user doesn't want to lose it.
 async function flushAll() {
-  try { await flushSave(); await flushProjectSave(); return true; } catch {}
+  const sent = await Promise.allSettled([flushSave(), flushProjectSave()]);  // one failing doesn't stop the other
+  if (sent.every((r) => r.status === "fulfilled")) return true;
   if (!document.getElementById("signin") && !confirm("Your last edit couldn't be saved. Leave this page and lose it?")) return false;
   clearTimeout(S.saveT); S.pending = null;
   if (pendingSave) { clearTimeout(pendingSave.timer); pendingSave = null; }

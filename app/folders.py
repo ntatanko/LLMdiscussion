@@ -24,18 +24,27 @@ from . import themes as T
 RULES = {
     "dirs": [".git", ".hg", ".svn", "node_modules", "bower_components", ".venv", "venv", "__pycache__", "site-packages",
              ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle", ".idea", ".vs", ".next", ".nuxt", ".cache",
-             ".terraform", "dist", "build", "target", "deriveddata", "pods", "coverage", ".ssh", ".aws", ".gnupg"],
-    "secret": r"^(\.env(?!\.(example|sample|template)$)(\..*)?|.*\.(pem|key|p12|pfx|jks|keystore|kdbx)|id_(rsa|dsa|ecdsa|ed25519)"
-              r"|\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.htpasswd|credentials(\.json)?|\.app-secret|secrets?\.(json|ya?ml|toml|env))$",
+             ".terraform", "dist", "build", "target", "deriveddata", "pods", "coverage"],
+    "secret_dirs": [".ssh", ".aws", ".gnupg", ".kube", ".azure"],  # also when one of them is the chosen folder
+    "secret": r"^(\.env(?!\.(example|sample|template)$)(\..*)?|(?!example|sample|template).+\.env"
+              r"|.*\.(pem|key|p8|p12|pfx|ppk|jks|keystore|kdbx|ovpn)|.*\.(tfstate|tfvars)(\.(backup|json))?"
+              r"|id_(rsa|dsa|ecdsa|ed25519)|\.npmrc|\.pypirc|\.netrc|\.pgpass|\.my\.cnf|\.dockercfg|\.git-credentials"
+              r"|\.htpasswd|\.app-secret|kubeconfig|credentials(\.json)?|client_secret.*\.json|service[-_]?account.*\.json"
+              r"|secrets?(\..+)?\.(json|ya?ml|toml|env))$",
+    "binary": r"\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic|psd|mp3|wav|ogg|flac|m4a|mp4|mov|avi|mkv|webm|woff2?|ttf|otf|eot"
+              r"|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|o|a|so|dylib|dll|exe|bin|pyc|pyd|wasm|db|sqlite3?|parquet|npy|npz"
+              r"|pth?|onnx|h5|pkl|dmg|iso)$",
     "generated": r"^(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|pipfile\.lock"
                  r"|cargo\.lock|composer\.lock|gemfile\.lock|go\.sum|.*\.min\.(js|css)|.*\.map|\.ds_store|thumbs\.db)$",
     "max_file": 2_000_000,
+    "office": r"\.(docx|pptx|xlsx|xlsm)$",  # mostly pictures, which the conversion drops: these may be bigger
+    "max_office": 20_000_000,
     "max_files": 3000,
     "max_total": 60_000_000,
 }
 DOCS = CV.OFFICE | {".pdf"}  # binary, but worth keeping
 WHY = {"dirs": "dependencies, build output and version control", "secret": "may hold passwords or keys",
-       "generated": "lock files and generated files", "big": "over 2 MB", "ignored": "listed in .gitignore",
+       "generated": "lock files and generated files", "big": "over 2 MB (Office files: over 20 MB)", "ignored": "listed in .gitignore",
        "binary": "pictures and other binary files"}
 
 
@@ -44,14 +53,18 @@ class BadFolder(ValueError):
 
 
 def skip_reason(rel: str, size: int = 0) -> str | None:
-    """Why this path (folder/sub/name) is left out, as a key of WHY. The chosen folder itself is never skipped."""
+    """Why this path (folder/sub/name) is left out, as a key of WHY. The chosen folder itself may be named
+    like build output, but not like a folder of keys. The page has the same function (folderSkip)."""
     parts = rel.lower().split("/")
     if ".git" in parts or any(p in RULES["dirs"] for p in parts[1:-1]):
         return "dirs"
-    for k in ("secret", "generated"):
+    if any(p in RULES["secret_dirs"] for p in parts[:-1]):
+        return "secret"
+    for k in ("secret", "generated", "binary"):
         if re.search(RULES[k], parts[-1]):
             return k
-    return "big" if size > RULES["max_file"] else None
+    limit = RULES["max_office"] if re.search(RULES["office"], parts[-1]) else RULES["max_file"]
+    return "big" if size > limit else None
 
 
 def _clean(rel: str) -> str:
@@ -82,7 +95,7 @@ def add_folders(base: Path, items: list[tuple[str, object]], keep_old=None) -> d
         for rel, f in items:
             rel = _clean(rel)
             why = skip_reason(rel)
-            data = b"" if why else f.read(RULES["max_file"] + 1)
+            data = b"" if why else f.read(RULES["max_office"] + 1)
             why = why or skip_reason(rel, len(data))
             if not why and b"\0" in data[:4096] and Path(rel).suffix.lower() not in DOCS:
                 why = "binary"
@@ -122,8 +135,7 @@ def add_folders(base: Path, items: list[tuple[str, object]], keep_old=None) -> d
             old, new = _hashes(dest) if dest.is_dir() else {}, _hashes(top)
             changed = sorted(k for k, h in new.items() if old.get(k) != h)
             replaced = dest.is_dir()
-            for sub in ("context", CV.ORIGINALS):
-                _swap(stage, base, sub, top.name, keep_old)
+            _swap(stage, base, top.name, keep_old)
             folders.append({"path": f"context/{top.name}/", "files": len(new), "changed": changed, "replaced": replaced})
         return {"folders": folders, "skipped": skipped, "warnings": warnings}
     finally:
@@ -142,24 +154,31 @@ def _ignored(top: Path) -> list[str]:
         shutil.rmtree(top / ".git", ignore_errors=True)
 
 
-def _swap(stage: Path, base: Path, sub: str, name: str, keep_old) -> None:
-    """Move stage/<sub>/<name> to base/<sub>/<name>; what was there goes to keep_old, or away."""
-    new, dest, bak = stage / sub / name, base / sub / name, stage / f"old-{sub}-{name}"
-    had = dest.is_dir()
-    if had:
-        dest.rename(bak)
-    if new.is_dir():
-        try:
-            dest.parent.mkdir(exist_ok=True)
-            new.rename(dest)
-        except OSError:
-            if had:
-                bak.rename(dest)
-            raise
-    if had and keep_old:
-        named = bak.with_name(name)
-        bak.rename(named)
-        keep_old(named)
+def _swap(stage: Path, base: Path, name: str, keep_old) -> None:
+    """Move stage/{context,originals}/<name> into base. What was there goes to keep_old, or away.
+    If a move fails, both are put back as they were."""
+    undo, old = [], []
+    try:
+        for sub in ("context", CV.ORIGINALS):
+            new, dest, bak = stage / sub / name, base / sub / name, stage / "old" / sub / name
+            if dest.is_dir():
+                bak.parent.mkdir(parents=True)
+                dest.rename(bak)
+                undo.append((bak, dest))
+                old.append(bak)
+            if new.is_dir():
+                dest.parent.mkdir(exist_ok=True)
+                new.rename(dest)
+                undo.append((dest, new))
+    except OSError:
+        for now, before in reversed(undo):
+            now.rename(before)
+        raise
+    for bak in old:
+        if keep_old:
+            keep_old(bak)
+        else:
+            shutil.rmtree(bak)
 
 
 def new_paths(folder: dict) -> list[str]:

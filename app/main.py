@@ -58,6 +58,11 @@ async def bad_path(request: Request, exc: ValueError):
     return JSONResponse({"detail": str(exc)}, status_code=400)
 
 
+@app.exception_handler(runner.Busy)
+async def busy_chat(request: Request, exc: runner.Busy):
+    return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
 @app.exception_handler(T.NotFound)
 async def no_theme(request: Request, exc: T.NotFound):
     return JSONResponse({"detail": f"not found: {exc}"}, status_code=404)
@@ -83,8 +88,7 @@ def _theme_or_404(slug: str) -> dict:
 
 
 def _not_busy(slug: str) -> None:
-    if runner.hub(slug).busy:
-        raise HTTPException(409, "a round is running; stop it or wait")
+    runner._check_free(runner.hub(slug))  # Busy becomes a 409, see busy_chat
 
 
 # ---------- catalog ----------
@@ -277,8 +281,8 @@ def put_theme(slug: str, body: ThemeUpdate):
         cur = theme.get("helpers") or {}
         upd["helpers"] = {k: {**(cur.get(k) or {}), **(upd["helpers"].get(k) or {})}
                           for k in {*cur, *upd["helpers"]}}
-    if "participants" in upd or "access" in upd:
-        _not_busy(slug)
+    if ("participants" in upd or "access" in upd) and runner.hub(slug).busy:
+        raise HTTPException(409, "a round is running; stop it or wait")
     if "pinned" in upd:  # only files the app lists: a pinned file's text goes into prompts
         have = {f["path"] for f in T.list_files(slug)}
         upd["pinned"] = [x for x in dict.fromkeys(upd["pinned"]) if x in have]
@@ -325,7 +329,12 @@ def _save_uploads(base: Path, files: list[UploadFile], path_for, before=lambda d
 def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
     """Add files to context/. Files added after round 1 are flagged as new for the next round."""
     _theme_or_404(slug)
-    _not_busy(slug)
+    with runner.hold([slug]):
+        return _upload(slug, files, pin)
+
+
+def _upload(slug: str, files: list[UploadFile], pin: bool) -> dict:
+    runner.snapshot(slug, "Moderator changes")  # a file edited by hand may be about to be replaced
     saved, warnings = _save_uploads(T.theme_dir(slug), files, lambda name: T.safe_context_path(slug, name))
     rounds = T.load_rounds(slug)
 
@@ -369,8 +378,12 @@ async def upload_folder(slug: str, request: Request):
     _not_busy(slug)
 
     def add(items):
+        with runner.hold([slug]):
+            return swap_in(items)
+
+    def swap_in(items):
         d = T.theme_dir(slug)
-        runner.snapshot(slug, "Before adding a folder")  # the version being replaced stays in the git history
+        runner.snapshot(slug, "Moderator changes")  # the version being replaced stays in the git history
         r = FO.add_folders(d, items)
         nums = T.list_round_numbers(d)
 
@@ -404,13 +417,18 @@ def _convertible(p: Path, path: str) -> None:
 def convert_file(slug: str, body: ConvertBody):
     """Turn a file in context/ into Markdown; the original moves to originals/."""
     _theme_or_404(slug)
-    _not_busy(slug)
+    with runner.hold([slug]):
+        return _convert(slug, body)
+
+
+def _convert(slug: str, body: ConvertBody) -> dict:
     if not body.path.startswith("context/"):
         raise HTTPException(400, "only files in context/ can be converted here")
     p = T.safe_context_path(slug, body.path.removeprefix("context/"))
     _convertible(p, body.path)
     d = T.theme_dir(slug)
     old = str(p.relative_to(d.resolve()))
+    runner.snapshot(slug, "Moderator changes")
     try:
         new = CV.convert_in_place(d, old)
     except CV.CantConvert as e:
@@ -431,10 +449,15 @@ def convert_file(slug: str, body: ConvertBody):
 @locked
 def delete_file(slug: str, path: str):
     theme = _theme_or_404(slug)
-    _not_busy(slug)
+    with runner.hold([slug]):
+        return _delete_file(slug, theme, path)
+
+
+def _delete_file(slug: str, theme: dict, path: str) -> dict:
     if not path.startswith("context/"):
         raise HTTPException(400, "only files in context/ can be deleted here")
     p = T.safe_context_path(slug, path.removeprefix("context/"))
+    runner.snapshot(slug, "Moderator changes")  # so the history has the file as it was
     if p.is_file():
         orig = CV.original_of(T.theme_dir(slug), path)
         p.unlink()
@@ -536,8 +559,8 @@ async def run(slug: str, body: RunBody):
     await asyncio.to_thread(T.update_theme, slug, lambda th: th.update(round_plan=plan))  # remembered as the default for the next run
     try:
         runner.start_rounds(slug, body.rounds, plan, body.note.strip(), body.files)
-    except runner.Busy:
-        raise HTTPException(409, "already running")
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
@@ -571,8 +594,8 @@ async def synthesize(slug: str, body: SynthBody):
         raise HTTPException(400, f"unknown agy model {body.model!r}")
     try:
         runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip())
-    except runner.Busy:
-        raise HTTPException(409, "already running")
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
@@ -589,8 +612,8 @@ async def digest(slug: str, body: DigestBody):
     _theme_or_404(slug)
     try:
         runner.start_digest(slug, body.model_dump(), body.upto)
-    except runner.Busy:
-        raise HTTPException(409, "already running")
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
@@ -628,8 +651,8 @@ async def scout(slug: str):
     _theme_or_404(slug)
     try:
         runner.start_scout(slug)
-    except runner.Busy:
-        raise HTTPException(409, "already running")
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
@@ -647,8 +670,8 @@ async def suggest(slug: str, body: SuggestBody):
     answers = [{"q": str(a.get("q", ""))[:2000], "a": str(a.get("a", ""))[:5000]} for a in body.answers or []]
     try:
         runner.start_advisor(slug, {"backend": body.backend, "model": body.model, "effort": body.effort}, answers)
-    except runner.Busy:
-        raise HTTPException(409, "already running")
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
@@ -840,8 +863,8 @@ def put_project(pslug: str, body: ProjectUpdate):
 def delete_project(pslug: str):
     """Chats leave the project (they keep their own files and discussions); the project goes to chats/.trash."""
     _project_or_404(pslug)
-    _project_not_busy(pslug)
-    return {"ungrouped": PJ.delete_project(pslug)}
+    with _hold_project(pslug):
+        return {"ungrouped": PJ.delete_project(pslug)}
 
 
 def _project_not_busy(pslug: str) -> None:
@@ -850,11 +873,25 @@ def _project_not_busy(pslug: str) -> None:
         raise HTTPException(409, f"a round is running in {', '.join(busy)}; stop it or wait")
 
 
+def _project_key(pslug: str) -> str:
+    return f"{PJ.PROJECTS}/{pslug}"  # the project's own entry among the chats' hubs; no chat can have this name
+
+
+def _hold_project(pslug: str):
+    """No round starts in any chat of the project while its shared files change (see runner.hold)."""
+    _project_not_busy(pslug)  # names the chat
+    return runner.hold([_project_key(pslug), *PJ.chats_of(pslug)])
+
+
 @app.post("/api/projects/{pslug}/files")
 def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False)):
     """Add shared files. A replaced file goes to chats/.trash, and chats that have started see the new ones as new."""
     _project_or_404(pslug)
-    _project_not_busy(pslug)
+    with _hold_project(pslug):
+        return _project_upload(pslug, files, pin)
+
+
+def _project_upload(pslug: str, files: list[UploadFile], pin: bool) -> dict:
     saved, warnings = _save_uploads(PJ.project_dir(pslug), files, lambda name: PJ.safe_file(pslug, name),
                                     lambda dest: PJ.trash_file(pslug, dest))
     PJ.note_new_files(pslug, saved)
@@ -870,9 +907,14 @@ async def project_upload_folder(pslug: str, request: Request):
     _project_not_busy(pslug)
 
     def add(items):
+        with _hold_project(pslug):
+            return swap_in(items)
+
+    def swap_in(items):
         r = FO.add_folders(PJ.project_dir(pslug), items, lambda old: PJ.trash_file(pslug, old))
         have = {f["path"] for f in PJ.project_files(pslug)}
         PJ.update_project(pslug, lambda p: p.update(pinned=[x for x in p.get("pinned", []) if x in have]))
+        PJ.prune_chats(pslug)
         PJ.note_new_files(pslug, [p for fo in r["folders"] for p in FO.new_paths(fo)])
         return r
     return await _folder_form(request, add)
@@ -882,7 +924,11 @@ async def project_upload_folder(pslug: str, request: Request):
 def project_convert_file(pslug: str, body: ConvertBody):
     """The same for a shared file. Chats of the project that pinned it keep it pinned."""
     _project_or_404(pslug)
-    _project_not_busy(pslug)
+    with _hold_project(pslug):
+        return _project_convert(pslug, body)
+
+
+def _project_convert(pslug: str, body: ConvertBody) -> dict:
     try:
         p = PJ.safe_file(pslug, body.path)
     except ValueError:
@@ -900,6 +946,7 @@ def project_convert_file(pslug: str, body: ConvertBody):
     PJ.update_project(pslug, lambda pr: swap(pr, old, new))
     for c in PJ.chats_of(pslug):
         T.update_theme(c, lambda th: swap(th, f"{PJ.LINK}/{old}", f"{PJ.LINK}/{new}"))
+    PJ.prune_chats(pslug)
     PJ.note_new_files(pslug, [new])
     return {"path": new}
 
@@ -908,7 +955,11 @@ def project_convert_file(pslug: str, body: ConvertBody):
 def project_delete_file(pslug: str, path: str):
     """Take a shared file out of the project; it is moved to chats/.trash/project-files/."""
     _project_or_404(pslug)
-    _project_not_busy(pslug)
+    with _hold_project(pslug):
+        return _project_delete_file(pslug, path)
+
+
+def _project_delete_file(pslug: str, path: str) -> dict:
     try:
         p = PJ.safe_file(pslug, path)
     except ValueError:
@@ -922,6 +973,7 @@ def project_delete_file(pslug: str, path: str):
         PJ.trash_file(pslug, PJ.project_dir(pslug) / CV.ORIGINALS / rel.removeprefix("context/"))
     PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", [])
                                                            if x != rel and not _in_folder(x, rel)]))
+    PJ.prune_chats(pslug)
     return {"ok": True}
 
 
@@ -932,6 +984,7 @@ def put_chat_project(slug: str, body: ChatProject):
     _not_busy(slug)
     if body.project:
         _project_or_404(body.project)
+        _not_busy(_project_key(body.project))  # its shared files are being changed right now
     try:
         return PJ.set_chat_project(slug, body.project or None)
     except ValueError as e:
