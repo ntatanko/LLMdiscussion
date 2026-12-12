@@ -6,7 +6,6 @@ whole lineup: name, role, role prompt, CLI, model and effort of each seat.
 """
 from __future__ import annotations
 
-import json
 import re
 import time
 
@@ -21,20 +20,15 @@ def _file():
 
 
 def list_presets() -> dict:
-    f = _file()
-    if not f.exists():
-        return {}
     try:
-        return json.loads(f.read_text())
-    except (OSError, json.JSONDecodeError):
+        return T.read_json(_file(), {}, tries=3)
+    except (OSError, ValueError):
         return {}
 
 
 def _write(data: dict) -> None:
     T.THEMES_DIR.mkdir(exist_ok=True)
-    tmp = _file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
-    tmp.replace(_file())
+    T.write_json(_file(), data)
 
 
 def save_preset(label: str, participants: list[dict]) -> dict:

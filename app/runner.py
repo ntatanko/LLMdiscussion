@@ -646,7 +646,7 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
     fams = await asyncio.to_thread(list_agy_families, False)
     models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
     prev_path = d / A.SUGGESTION
-    last = json.loads(prev_path.read_text()) if prev_path.exists() else None
+    last = T.read_json(prev_path, None, tries=3)
     answers = A.merge_answers(last, answers)  # every answer so far, not only the newest ones
     # "Suggest again" starts over, but still knows the answers; an update also revises the last suggestion
     previous = None if fresh or not answers else last
@@ -669,7 +669,7 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
             "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "answers": answers}
     prev_path.parent.mkdir(exist_ok=True)
-    prev_path.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
+    T.write_json(prev_path, sug)
     h.publish({"type": "suggestion"})
 
 

@@ -681,7 +681,7 @@ async def suggest(slug: str, body: SuggestBody):
 def get_suggestion(slug: str):
     _theme_or_404(slug)
     p = T.theme_dir(slug) / ADV.SUGGESTION
-    return json.loads(p.read_text()) if p.exists() else None
+    return T.read_json(p, None, tries=3)
 
 
 @app.delete("/api/themes/{slug}/suggestion")
@@ -702,11 +702,11 @@ def apply_suggestion(slug: str, body: ApplyBody):
     """Write the chosen parts of the saved suggestion into the chat settings."""
     theme = _theme_or_404(slug)
     p = T.theme_dir(slug) / ADV.SUGGESTION
-    if not p.exists():
+    if not T.present(p):
         raise HTTPException(404, "no suggestion")
     if {"participants", "access"} & set(body.parts):
         _not_busy(slug)
-    sug = json.loads(p.read_text())
+    sug = T.read_json(p)
     # every answer so far, also to questions this suggestion no longer asks
     answers = ADV.merge_answers(sug, body.answers)
     notes: list[str] = []
@@ -717,7 +717,7 @@ def apply_suggestion(slug: str, body: ApplyBody):
     T.save_theme(theme)
     sug["applied"] = sorted(set(sug.get("applied", [])) | set(done))
     sug["apply_notes"] = notes
-    p.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
+    T.write_json(p, sug)
     return theme
 
 

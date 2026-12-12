@@ -2291,3 +2291,41 @@ def test_the_advisor_remembers_every_answer(monkeypatch):
         brief = cl.post(f"/api/themes/{s}/suggestion/apply", json={"parts": ["brief"], "answers": [
             {"q": A.OTHER, "a": "Prices in shekels"}]}).json()["brief"]
         assert "- One engineer" in brief and "- **Also**: Prices in shekels" in brief and "H743" not in brief
+
+
+def test_a_file_that_is_missing_for_an_instant_is_read_again(monkeypatch):
+    """On Docker Desktop's shared folders a file can look missing while it is being replaced."""
+    from pathlib import Path
+    t = T.create_theme("blink")
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+    real_read, real_exists, misses = Path.read_text, Path.exists, {"n": 0}
+
+    def blink(p):
+        if p.suffix == ".json" and "chats" in p.parts and misses["n"] % 3 != 2:  # two misses, then a hit
+            misses["n"] += 1
+            return True
+        misses["n"] += 1
+        return False
+
+    def read_text(self, *a, **k):
+        if blink(self):
+            raise FileNotFoundError(self)
+        return real_read(self, *a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", read_text)
+        m.setattr(Path, "exists", lambda self, **k: False if blink(self) else real_exists(self, **k))
+        assert T.load_theme(t["slug"])["title"] == "blink" and len(T.load_rounds(t["slug"])) == 1
+        assert [x["slug"] for x in T.list_themes()] == [t["slug"]]
+    assert T.read_json(T.theme_dir(t["slug"]) / "nope.json", None) is None
+    with pytest.raises(T.NotFound):
+        T.load_theme("never-there")
+
+
+def test_a_round_missing_from_the_listing_still_counts(monkeypatch):
+    from pathlib import Path
+    t = T.create_theme("listing")
+    for n in (1, 2):
+        T.save_round(t["slug"], {"n": n, "order": "sequential", "turns": [turn("A", "1")]})
+    real = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pat, **k: [f for f in real(self, pat, **k) if f.name != "round-02.json"])
+    assert T.list_round_numbers(T.theme_dir(t["slug"])) == [1, 2]

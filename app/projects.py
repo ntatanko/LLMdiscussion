@@ -11,7 +11,6 @@ project/context/..., and the files exist once. themes.py reads project.json thro
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import threading
@@ -36,22 +35,20 @@ def projects_root() -> Path:
 def project_dir(slug: str) -> Path:
     root = projects_root().resolve()
     d = (root / slug).resolve()
-    if d.parent != root or not (d / META).exists():
+    if d.parent != root or not d.is_dir() or not T.present(d / META):
         raise T.NotFound(slug)
     return d
 
 
 def load_project(slug: str) -> dict:
     d = project_dir(slug)
-    return json.loads((d / META).read_text()) | {"slug": d.name}  # the folder name is the id, as for chats
+    return T.read_json(d / META) | {"slug": d.name}  # the folder name is the id, as for chats
 
 
 def save_project(p: dict) -> None:
     d = projects_root() / p["slug"]
     with _LOCK:
-        tmp = d / f".{META}.{uuid.uuid4().hex[:8]}.tmp"
-        tmp.write_text(json.dumps(p, indent=2, ensure_ascii=False))
-        tmp.replace(d / META)
+        T.write_json(d / META, p)
 
 
 def create_project(title: str, instructions: str = "") -> dict:
@@ -147,9 +144,9 @@ def list_projects() -> list[dict]:
     chats = T.list_themes()
     out = []
     for d in sorted(root.iterdir()):
-        if (d / META).exists():
+        if d.is_dir() and T.present(d / META):
             try:
-                p = json.loads((d / META).read_text())
+                p = T.read_json(d / META)
                 out.append({"slug": d.name, "title": p["title"], "created": p.get("created", ""),
                             "chats": [t["slug"] for t in chats if t.get("project") == d.name]})
             except (OSError, ValueError, KeyError, TypeError) as e:

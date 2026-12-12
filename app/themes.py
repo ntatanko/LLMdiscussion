@@ -104,9 +104,47 @@ def slugify(title: str) -> str:
     return s or "theme"
 
 
+# The app's JSON files are replaced as a whole (write_json). On a folder shared with Docker Desktop a
+# file can look missing for an instant while that happens, so "not there" is checked a few times.
+_RETRY_S = 0.01
+
+
+def present(p: Path, tries: int = 6) -> bool:
+    for i in range(tries):
+        if p.exists():
+            return True
+        if i < tries - 1:
+            time.sleep(_RETRY_S)
+    return False
+
+
+_RAISE = object()
+
+
+def read_json(p: Path, default=_RAISE, tries: int = 6):
+    """Read a JSON file that may be replaced at this very moment. default: returned when it doesn't exist."""
+    for i in range(tries):
+        try:
+            return json.loads(p.read_text())
+        except (FileNotFoundError, ValueError) as e:
+            if i < tries - 1:
+                time.sleep(_RETRY_S)
+            elif default is not _RAISE and isinstance(e, FileNotFoundError):
+                return default
+            else:
+                raise
+
+
+def write_json(p: Path, data) -> None:
+    """Replace the file in one step: a reader gets the old or the new version, never half of one."""
+    tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    tmp.replace(p)
+
+
 def theme_dir(slug: str) -> Path:
     d = (THEMES_DIR / slug).resolve()
-    if d.parent != THEMES_DIR.resolve() or not (d / META).exists():
+    if d.parent != THEMES_DIR.resolve() or not d.is_dir() or not present(d / META):
         raise NotFound(slug)
     return d
 
@@ -177,7 +215,7 @@ def load_theme(slug: str) -> dict:
     d = theme_dir(slug)
     # the folder name is the chat's id: a folder restored or copied under another name must not
     # write into the chat it came from
-    return json.loads((d / META).read_text()) | {"slug": d.name}
+    return read_json(d / META) | {"slug": d.name}
 
 
 # chat.json is written by API routes (thread pool) and by running jobs (event loop). Each
@@ -195,9 +233,7 @@ def theme_lock(slug: str) -> threading.RLock:
 def save_theme(theme: dict) -> None:
     d = THEMES_DIR / theme["slug"]
     with theme_lock(theme["slug"]):
-        tmp = d / f".{META}.{uuid.uuid4().hex[:8]}.tmp"
-        tmp.write_text(json.dumps(theme, indent=2, ensure_ascii=False))
-        tmp.replace(d / META)
+        write_json(d / META, theme)
 
 
 def update_theme(slug: str, change) -> dict:
@@ -224,9 +260,9 @@ def list_themes() -> list[dict]:
         return out
     for p in sorted(THEMES_DIR.iterdir()):
         f = p / META
-        if f.exists():
+        if not p.name.startswith(".") and p.is_dir() and present(f):
             try:
-                t = json.loads(f.read_text())
+                t = read_json(f)
                 out.append({"slug": p.name, "title": t["title"], "status": t["status"],
                             "created": t.get("created", ""), "rounds": len(list_round_numbers(p)),
                             "project": t.get("project")})
@@ -244,12 +280,17 @@ def list_round_numbers(d: Path) -> list[int]:
         m = re.match(r"round-(\d+)\.json$", f.name)
         if m:
             nums.append(int(m.group(1)))
+    # a round that is being saved right now may be missing from the listing; its .md file tells
+    for f in (d / "rounds").glob("round-*.md"):
+        m = re.match(r"round-(\d+)\.md$", f.name)
+        if m and int(m.group(1)) not in nums and present(f.with_suffix(".json")):
+            nums.append(int(m.group(1)))
     return sorted(nums)
 
 
 def load_rounds(slug: str) -> list[dict]:
     d = theme_dir(slug)
-    return [json.loads((d / "rounds" / f"round-{n:02d}.json").read_text()) for n in list_round_numbers(d)]
+    return [read_json(d / "rounds" / f"round-{n:02d}.json") for n in list_round_numbers(d)]
 
 
 BACKUPS_KEPT = 10  # per round
@@ -259,7 +300,7 @@ def backup_round(slug: str, n: int, why: str) -> Path | None:
     """Copy round n's JSON to rounds/.bak/ before an edit or delete (rounds/ is not in git).
     Keeps the newest BACKUPS_KEPT copies."""
     src = theme_dir(slug) / "rounds" / f"round-{n:02d}.json"
-    if not src.exists():
+    if not present(src):
         return None
     bak = src.parent / ".bak"
     bak.mkdir(exist_ok=True)
@@ -274,9 +315,7 @@ def backup_round(slug: str, n: int, why: str) -> Path | None:
 def save_round(slug: str, rnd: dict, theme: dict | None = None) -> None:
     d = theme_dir(slug)
     f = d / "rounds" / f"round-{rnd['n']:02d}.json"
-    tmp = f.with_name(f".{f.name}.{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(json.dumps(rnd, indent=2, ensure_ascii=False))
-    tmp.replace(f)
+    write_json(f, rnd)
     (d / "rounds" / f"round-{rnd['n']:02d}.md").write_text(render_round_md(rnd))
 
 
@@ -392,7 +431,7 @@ def project_info(theme: dict) -> dict | None:
     if not theme.get("project"):
         return None
     try:
-        return json.loads((theme_dir(theme["slug"]) / "project" / "project.json").read_text())
+        return read_json(theme_dir(theme["slug"]) / "project" / "project.json")
     except (OSError, ValueError, KeyError):
         return None  # link broken (project deleted by hand): behave as a plain chat
 
