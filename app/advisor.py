@@ -54,6 +54,30 @@ def _models_text(models: dict) -> str:
     return "\n".join(rows)
 
 
+OTHER = "Other"  # the free box under the questions: whatever else the moderator wants to say
+
+
+def merge_answers(previous: dict | None, new: list[dict] | None) -> list[dict]:
+    """Everything asked and answered so far, so the advisor doesn't ask again: the answers kept with the last
+    suggestion, its questions (unanswered ones too) and the new answers, which win."""
+    previous = previous or {}
+    out = {a["q"]: str(a.get("a") or "").strip() for a in previous.get("answers") or [] if a.get("q")}
+    for q in previous.get("questions_for_moderator") or []:
+        out.setdefault(q, "")
+    for a in new or []:
+        if a.get("q"):
+            out[a["q"]] = str(a.get("a") or "").strip()
+    return [{"q": q, "a": a} for q, a in out.items() if a or q != OTHER]
+
+
+def _same_question(a: str, b: str) -> bool:
+    from difflib import SequenceMatcher
+
+    def norm(s: str) -> str:
+        return " ".join(re.findall(r"\w+", s.lower()))
+    return SequenceMatcher(None, norm(a), norm(b)).ratio() > 0.8
+
+
 def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None = None,
                          previous: dict | None = None, backend: str = "claude") -> tuple[str, str]:
     """Return (prompt, access). Small file sets are pasted; larger ones are read with tools.
@@ -102,12 +126,20 @@ def _advisor_prompt(theme: dict, models: dict, answers: list[dict] | None, previ
     sv = savers(theme)
     qa = ""
     if answers:
-        rows = "\n".join(f"- Q: {a.get('q', '')}\n  A: {a.get('a', '').strip() or '(not answered)'}" for a in answers)
-        qa = f"\n## The moderator's answers to your earlier questions\n{rows}\n"
+        rows = "\n".join(f"- Q: {a.get('q', '')}\n  A: {a.get('a', '').strip() or '(not answered)'}"
+                         for a in answers if a.get("q") != OTHER)
+        other = next((a["a"] for a in answers if a.get("q") == OTHER and str(a.get("a", "")).strip()), "")
+        if other:
+            qa += f"\n## The moderator also tells you (takes priority over your own assumptions)\n{other}\n"
+        if rows:
+            qa += f"\n## All questions you asked before, with the moderator's answers\n{rows}\n"
+        qa += """
+These are settled. Do not ask any of them again, also not reworded, split up or narrowed to a detail. "I don't know", "unknown" and "(not answered)" are final answers: the moderator can't tell you more, so state a reasonable assumption or have the participants cover the variants. If the moderator said that the documents are all there is, ask nothing more about the facts of the project. Ask a new question only if it is about something else, only the moderator can decide it, and the setup would really change; otherwise return an empty list for `questions_for_moderator`, which is the expected result by now.
+"""
     prev = ""
     if previous:
         keep = {k: previous.get(k) for k in ("summary", "participants", "rounds", "helpers") if previous.get(k)}
-        prev = f"\n## Your previous suggestion (revise it using the answers)\n```json\n{json.dumps(keep, ensure_ascii=False, indent=1)[:12000]}\n```\n"
+        prev = f"\n## Your previous suggestion (revise it using what the moderator told you)\n```json\n{json.dumps(keep, ensure_ascii=False, indent=1)[:12000]}\n```\n"
     cur = [{k: p.get(k) for k in ("name", "backend", "model", "effort", "role")} for p in theme.get("participants", [])]
     prompt = f"""# Suggest a discussion setup
 
@@ -166,7 +198,8 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
 ```json
 {{
   "summary": "2-4 sentences: how you understand the task and what a good outcome is",
-  "questions_for_moderator": ["questions whose answers would change the setup or the discussion, most important first (0-6)"],
+  "questions_for_moderator": ["only what the files don't say, the moderator is likely to know, and would change the setup or the discussion; most important first (0-6, an empty list is fine)"],
+  "moderator_facts": ["what the moderator told you in answers that the participants need to know, merged and short, without 'unknown' items or anything about this app's settings (0-8; empty if nothing was answered)"],
   "discussion_questions": ["the concrete questions the discussion must answer (3-8)"],
   "instructions": "standing rules for every turn (language, length, format, evidence, what to avoid); keep anything useful from the current instructions",
   "access": "readonly | paste | full",
@@ -264,12 +297,15 @@ def _cheap(model: str) -> bool:
     return any(k in model for k in ("haiku", "sonnet", "hydrogen", "flash"))
 
 
-def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
+def normalize(raw: dict, models: dict, file_paths: list[str], answers: list[dict] | None = None) -> dict:
     """Check a raw suggestion against the real lists; fix or drop what doesn't fit, with warnings."""
     warn: list[str] = []
     out: dict = {
         "summary": str(raw.get("summary") or "").strip(),
-        "questions_for_moderator": _strs(raw.get("questions_for_moderator"), 8),
+        # a question that was already asked is dropped, even if the model asks it again
+        "questions_for_moderator": [q for q in _strs(raw.get("questions_for_moderator"), 8)
+                                    if not any(_same_question(q, a["q"]) for a in answers or [])],
+        "moderator_facts": _strs(raw.get("moderator_facts"), 12) if any(a.get("a") for a in answers or []) else [],
         "discussion_questions": _strs(raw.get("discussion_questions"), 10),
         "instructions": str(raw.get("instructions") or "").strip()[:20_000],
         "why": {k: str(v).strip() for k, v in (raw.get("why") or {}).items() if str(v).strip()}
@@ -410,9 +446,14 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
         extra = []
         if sug.get("discussion_questions"):
             extra.append("## Questions to answer\n" + "\n".join(f"{i + 1}. {q}" for i, q in enumerate(sug["discussion_questions"])))
-        answered = [a for a in (answers or []) if str(a.get("a", "")).strip()]
-        if answered:
-            extra.append("## Moderator's answers\n" + "\n".join(f"- **{a['q']}** {a['a'].strip()}" for a in answered))
+        # the advisor's short version of the answers it knew, and word for word what was typed after that
+        facts = sug.get("moderator_facts") or []
+        known = {a["q"]: a.get("a") for a in sug.get("answers") or []} if facts else {}
+        answered = [a for a in (answers or []) if str(a.get("a", "")).strip() and known.get(a["q"]) != a["a"].strip()]
+        rows = [f"- {f}" for f in facts] + [f"- **{'Also' if a['q'] == OTHER else a['q']}**{':' if a['q'] == OTHER else ''} {a['a'].strip()}"
+                                            for a in answered]
+        if rows:
+            extra.append("## Moderator's answers\n" + "\n".join(rows))
         if extra:
             theme["brief"] = _put_block(theme.get("brief", ""), "\n\n".join(extra))
     if "instructions" in parts and sug.get("instructions"):

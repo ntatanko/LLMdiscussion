@@ -631,7 +631,7 @@ def start_scout(slug: str) -> None:
     h.task = asyncio.create_task(_job(slug, lambda: _run_scout(slug), "awaiting_decision"))
 
 
-async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> None:
+async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh: bool = False) -> None:
     """Setup advisor: reads the topic and files, saves a checked suggestion to rounds/setup-suggestion.json."""
     import json
 
@@ -646,7 +646,10 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     fams = await asyncio.to_thread(list_agy_families, False)
     models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
     prev_path = d / A.SUGGESTION
-    previous = json.loads(prev_path.read_text()) if answers and prev_path.exists() else None
+    last = json.loads(prev_path.read_text()) if prev_path.exists() else None
+    answers = A.merge_answers(last, answers)  # every answer so far, not only the newest ones
+    # "Suggest again" starts over, but still knows the answers; an update also revises the last suggestion
+    previous = None if fresh or not answers else last
     prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous,
                                            spec["backend"])
     # like the other helpers: never spend Antigravity quota on a Claude limit
@@ -658,26 +661,26 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     _require_ok(h, t, "Setup suggestion")
     try:
         raw = A.parse_json(t["text"])
-        sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)])
+        sug = A.normalize(raw, models, [f["path"] for f in T.list_files(slug)], answers)
     except Exception as e:  # noqa: BLE001 - any odd shape: keep the answer, report, don't crash
         raise RuntimeError(f"Setup suggestion not usable ({type(e).__name__}: {e}). "
                            f"The answer is saved in {A.RAW_ANSWER}.") from e
     sug |= {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
             "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "answers": answers or []}
+            "answers": answers}
     prev_path.parent.mkdir(exist_ok=True)
     prev_path.write_text(json.dumps(sug, ensure_ascii=False, indent=1))
     h.publish({"type": "suggestion"})
 
 
 @_claims
-def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None) -> None:
+def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None, fresh: bool = False) -> None:
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
     status = T.load_theme(slug).get("status", "idle")  # suggesting doesn't change where the chat is
     h.activity = "Advisor is reading the topic and files"  # set now, so the first refresh shows progress
-    h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers), status, status))
+    h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers, fresh), status, status))
 
 
 async def _job(slug: str, coro_factory, final_status: str, failed_status: str = "awaiting_decision") -> None:

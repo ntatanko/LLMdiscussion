@@ -660,7 +660,8 @@ class SuggestBody(BaseModel):
     backend: Literal["claude", "agy"] = ADV.DEFAULT_ADVISOR["backend"]
     model: str = ADV.DEFAULT_ADVISOR["model"]
     effort: str = ADV.DEFAULT_ADVISOR["effort"]
-    answers: list[dict] | None = None  # [{q, a}]: revise the last suggestion with these answers
+    answers: list[dict] | None = None  # [{q, a}]: new answers; earlier ones are remembered
+    fresh: bool = False  # start over instead of revising the last suggestion (the answers still count)
 
 
 @app.post("/api/themes/{slug}/suggest")
@@ -669,7 +670,8 @@ async def suggest(slug: str, body: SuggestBody):
     _theme_or_404(slug)
     answers = [{"q": str(a.get("q", ""))[:2000], "a": str(a.get("a", ""))[:5000]} for a in body.answers or []]
     try:
-        runner.start_advisor(slug, {"backend": body.backend, "model": body.model, "effort": body.effort}, answers)
+        runner.start_advisor(slug, {"backend": body.backend, "model": body.model, "effort": body.effort}, answers,
+                             fresh=body.fresh)
     except runner.Busy as e:
         raise HTTPException(409, str(e))
     return {"ok": True}
@@ -705,10 +707,10 @@ def apply_suggestion(slug: str, body: ApplyBody):
     if {"participants", "access"} & set(body.parts):
         _not_busy(slug)
     sug = json.loads(p.read_text())
-    # answers given before a revision belong to questions the new suggestion no longer asks: keep them too
-    answers = {a["q"]: a for a in [*(sug.get("answers") or []), *(body.answers or [])] if str(a.get("a", "")).strip()}
+    # every answer so far, also to questions this suggestion no longer asks
+    answers = ADV.merge_answers(sug, body.answers)
     notes: list[str] = []
-    theme = ADV.apply(theme, sug, body.parts, list(answers.values()), notes)
+    theme = ADV.apply(theme, sug, body.parts, answers, notes)
     done = theme.pop("_applied_parts")
     if "rounds" in done:
         theme["suggested_from"] = len(T.load_rounds(slug))  # its round 1 is the next one to run

@@ -2243,3 +2243,51 @@ def test_web_search_is_a_chat_setting(monkeypatch):
     assert A.normalize({}, {}, [])["web_search"] is None
     sug = A.normalize({"web_search": False}, {}, [])
     assert A.apply(dict(t), sug, ["web_search"])["web_search"] is False and A.apply(dict(t), sug, ["access"])["web_search"] is True
+
+
+def test_the_advisor_remembers_every_answer(monkeypatch):
+    import json as _json
+    from app import advisor as A
+    from app.backends.base import Event
+    from app.main import app
+
+    class Advisor:
+        prompts, questions = [], []
+
+        async def stream(self, req, procs):
+            self.prompts.append(req.prompt)
+            yield Event("done", "```json\n" + _json.dumps({
+                "questions_for_moderator": self.questions, "discussion_questions": ["What is best?"],
+                "moderator_facts": ["One engineer"]}) + "\n```", {})
+    be = Advisor()
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "memory", "brief": "b"}).json()["slug"]
+
+        def ask(questions, answers=None, fresh=False):
+            be.questions = questions
+
+            async def go():
+                runner.start_advisor(s, {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, answers, fresh)
+                await runner.hub(s).task
+            _run(go())
+            return _json.loads((T.theme_dir(s) / A.SUGGESTION).read_text())
+        sug = ask(["How many engineers are planned?", "What is the budget?"])
+        assert "asked before" not in be.prompts[-1] and sug["moderator_facts"] == []  # nothing was answered yet
+        sug = ask(["Which chip is it?", "How many engineers are planned"], [
+            {"q": "How many engineers are planned?", "a": "One"}, {"q": "What is the budget?", "a": ""},
+            {"q": A.OTHER, "a": "Only the document"}])
+        p = be.prompts[-1]
+        assert "The moderator also tells you" in p and "Only the document" in p and "A: (not answered)" in p
+        assert "Your previous suggestion" in p
+        assert sug["questions_for_moderator"] == ["Which chip is it?"]  # the repeated one is dropped
+        sug = ask([], [{"q": "Which chip is it?", "a": "H743"}])
+        assert all(x in be.prompts[-1] for x in ("A: One", "A: H743", "What is the budget?", "Only the document"))
+        sug = ask([], None, fresh=True)  # "Suggest again": starts over, still knows the answers
+        assert "Your previous suggestion" not in be.prompts[-1] and "A: One" in be.prompts[-1]
+        assert {a["q"]: a["a"] for a in sug["answers"]} == {
+            "How many engineers are planned?": "One", "What is the budget?": "", A.OTHER: "Only the document", "Which chip is it?": "H743"}
+        # applied: the short facts, and word for word only what was typed after the suggestion
+        brief = cl.post(f"/api/themes/{s}/suggestion/apply", json={"parts": ["brief"], "answers": [
+            {"q": A.OTHER, "a": "Prices in shekels"}]}).json()["brief"]
+        assert "- One engineer" in brief and "- **Also**: Prices in shekels" in brief and "H743" not in brief

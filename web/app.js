@@ -1008,6 +1008,7 @@ function advTicks() {
   if (S.advTick?.key !== key) S.advTick = { key, own: {} };
   return S.advTick.own;
 }
+const OTHER = "Other";  // the same name as advisor.py:OTHER
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
   const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
@@ -1015,7 +1016,7 @@ function advisorCard(t) {
       <h2 class="grow" style="margin:0">✨ Suggest the setup</h2>
       <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${opts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>
       <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
-      <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? "One call; nothing changes until you apply it" : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
+      <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? (sug ? "Start over with a new suggestion; your answers are remembered. One call; nothing changes until you apply it" : "One call; nothing changes until you apply it") : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
     </div>`;
   if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">${advisorProgress()}</div></div>`;
   if (!sug) return `<div class="card span2 advisor">${head}
@@ -1027,7 +1028,10 @@ function advisorCard(t) {
       <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${ticked(part) ? "checked" : ""} ${busy ? "disabled" : ""}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
       ${body}${whyKey ? why(whyKey) : ""}</div>`;
   const cur = (html) => `<p class="adv-cur"><span class="muted">Now:</span> ${html}</p>`;
-  const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
+  // one box per question, and a last one for anything else
+  const asked = [...sug.questions_for_moderator, OTHER];
+  const ans = S.advAnswers || (S.advAnswers = asked.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
+  const earlier = (sug.answers || []).filter((a) => a.a && !asked.includes(a.q));
   const ps = sug.participants || [];
   const pname = (n) => esc(n);
   // the suggestion holds only what the advisor gave; the rest stays as it is now
@@ -1037,8 +1041,10 @@ function advisorCard(t) {
   const sc = { ...(TH.scout || {}), ...(H.scout || {}) }, rv = { ...(TH.review || {}), ...(H.review || {}) };
   const u = sug.usage || {};
   const secs = [];
+  const facts = sug.moderator_facts || [];
   if (sug.discussion_questions.length) secs.push(box("brief", `<ol class="adv-list">${sug.discussion_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>
-      <p class="muted">Added to the topic under “Questions to answer”${sug.questions_for_moderator.length ? ", with your answers to the questions above" : ""}.</p>`));
+      ${facts.length ? `<p class="muted">From your answers:</p><ul class="adv-list">${facts.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}
+      <p class="muted">Added to the topic under “Questions to answer”, with ${facts.length ? "these facts and anything you type above before applying" : "your answers"}.</p>`));
   if (sug.instructions) secs.push(box("instructions", `<pre class="adv-pre">${esc(sug.instructions)}</pre>
       ${(t.instructions || "").trim() ? `<details class="adv-cur"><summary class="muted">Now: your current instructions (replaced if ticked)</summary><pre class="adv-pre">${esc(t.instructions)}</pre></details>` : cur("none")}`));
   if (ps.length) secs.push(box("participants", `<table class="adv-table"><tr><th>Name</th><th>Model · effort</th><th>Role</th><th>Why</th></tr>
@@ -1067,9 +1073,10 @@ function advisorCard(t) {
     <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
     ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
     ${[...(sug.warnings || []), ...(sug.apply_notes || [])].length ? `<p class="warn-note">⚠ ${[...(sug.warnings || []), ...(sug.apply_notes || [])].map(esc).join("<br>")}</p>` : ""}
-    ${sug.questions_for_moderator.length ? `<div class="adv-sec adv-qs"><b>Questions for you</b> <span class="muted">· optional: answer any, then update the suggestion</span>
-      ${sug.questions_for_moderator.map((q, i) => `<label>${i + 1}. ${esc(q)}<textarea data-ans="${i}" rows="1" placeholder="Your answer">${esc(ans[i])}</textarea></label>`).join("")}
-      <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion with my answers</button></div>` : ""}
+    <div class="adv-sec adv-qs"><b>${sug.questions_for_moderator.length ? "Questions for you" : "Anything to add?"}</b> <span class="muted">· optional: ${sug.questions_for_moderator.length ? "answer any, then update the suggestion" : "the advisor has no questions"}</span>
+      ${asked.map((q, i) => `<label>${q === OTHER ? "Other" : `${i + 1}. ${esc(q)}`}<textarea data-ans="${i}" rows="1" placeholder="${q === OTHER ? "Anything else the advisor should know or do differently, e.g. “All I know is in the pinned document, don't ask for more”" : "Your answer"}">${esc(ans[i] || "")}</textarea></label>`).join("")}
+      ${earlier.length ? `<details class="adv-cur"><summary class="muted">The advisor also remembers ${earlier.length} earlier answer${earlier.length === 1 ? "" : "s"}</summary><ul class="adv-list">${earlier.map((a) => `<li>${esc(a.q)} <b>${esc(a.a)}</b></li>`).join("")}</ul></details>` : ""}
+      <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion</button></div>
     <div class="adv-grid">${secs.join("")}</div>
     ${why("cost")}
     ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by ${esc(sug.synthesis.by)}.</p>` : ""}
@@ -1086,13 +1093,13 @@ function wireAdvisor() {
   const store = (sp) => { try { localStorage.setItem("ld.advisor", JSON.stringify(sp)); } catch {} };
   m.onchange = () => { const [backend, model] = m.value.split(":"); store({ ...advisorSpec(), backend, model }); renderSetup(); };
   $("#adv-effort").onchange = (e) => { store({ ...advisorSpec(), effort: e.target.value }); };
-  const go = async (answers) => {
+  const go = async (answers, fresh = false) => {
     await flushSave();
-    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggest`, { ...advisorSpec(), answers });
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggest`, { ...advisorSpec(), answers, fresh });
     await refresh(); renderSetup(); renderDecision();
   };
-  const answers = () => (S.sug?.questions_for_moderator || []).map((q, i) => ({ q, a: S.advAnswers?.[i] || "" }));
-  $("#adv-run").onclick = () => go(null);
+  const answers = () => S.sug ? [...(S.sug.questions_for_moderator || []), OTHER].map((q, i) => ({ q, a: S.advAnswers?.[i] || "" })) : null;
+  $("#adv-run").onclick = () => go(answers(), true);
   document.querySelectorAll("[data-ans]").forEach((el) => {
     const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
     fit(); el.oninput = () => { S.advAnswers[+el.dataset.ans] = el.value; fit(); };
@@ -1122,6 +1129,7 @@ function wireAdvisor() {
     await refresh(); renderSetup(); renderDecision();
   };
   $("#adv-drop").onclick = async () => {
+    if ((S.sug?.answers || []).some((a) => a.a) && !confirm("Discard the suggestion? The advisor then forgets your answers too.")) return;
     await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/suggestion`);
     S.advAnswers = null; await refresh(); renderSetup();
   };
