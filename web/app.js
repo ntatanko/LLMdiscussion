@@ -526,10 +526,11 @@ function connect() {
       case "hello":
         S.live = {}; for (const l of ev.live) S.live[l.turn_id] = l;
         if (ev.live.length) renderDiscussion();
+        paintAdvisor();
         break;
       case "turn_start":
         S.live[ev.turn_id] = { ...ev, text: "", tools: [] };
-        renderDiscussion(); scrollToEnd();
+        renderDiscussion(); scrollToEnd(); paintAdvisor();
         break;
       case "delta": {
         const l = S.live[ev.turn_id]; if (!l) break;
@@ -538,7 +539,7 @@ function connect() {
       }
       case "reset": {  // e.g. falling back from the claude CLI to agy: clear the partial text
         const l = S.live[ev.turn_id]; if (!l) break;
-        l.text = ""; l.tools.push(ev.text); paintLive(ev.turn_id);
+        l.text = ""; l.tools.push(ev.text); paintLive(ev.turn_id); paintAdvisor();
         break;
       }
       case "tool": {
@@ -574,6 +575,10 @@ function connect() {
   };
 }
 
+// how long a model has been at it: a model that is thinking sends nothing, so the clock shows it is alive
+const elapsed = (since) => { const s = Math.max(0, Math.round(Date.now() / 1000 - since)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const sinceHtml = (l) => l.since ? `<span class="muted" data-since="${+l.since}" title="minutes:seconds since it started">${elapsed(l.since)}</span>` : "";
+setInterval(() => document.querySelectorAll("[data-since]").forEach((el) => { el.textContent = elapsed(+el.dataset.since); }), 1000);
 const paintTimers = {};
 function paintLive(tid) {
   if (paintTimers[tid]) return;
@@ -583,7 +588,7 @@ function paintLive(tid) {
     if (!l || !el) return;
     const nearBottom = isNearBottom();
     $(".tools", el).innerHTML = l.tools.slice(-4).map((t) => `<div>⚙ ${esc(t)}</div>`).join("");
-    $(".body", el).innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking…</div>`;
+    $(".body", el).innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking… ${sinceHtml(l)}</div>`;
     $(".body", el).classList.toggle("typing", !!l.text);
     if (nearBottom) scrollToEnd();
   }, (S.live[tid]?.text.length || 0) > 20000 ? 500 : 120);  // a long answer is re-rendered whole each time
@@ -976,13 +981,15 @@ function advisorSpec() {
   return sp;
 }
 const advRunning = () => S.d.busy && /^Advisor/.test(S.d.activity || "");
-function paintAdvisor() {
-  const el = $("#adv-progress"); if (!el) return;
-  const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor"); if (!l) return;
-  el.innerHTML = `${l.tools.slice(-3).map((x) => `<div>⚙ ${esc(x)}</div>`).join("")}<div>${l.text ? `Writing the suggestion… ${l.text.length.toLocaleString()} characters` : "Thinking…"}</div>`;
+function advisorProgress() {
+  const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor");
+  if (!l) return "Starting…";  // the chat is being prepared, no model is called yet
+  return `${l.tools.slice(-3).map((x) => `<div>⚙ ${esc(x)}</div>`).join("")}<div><span class="dot running"></span> ${l.text ? `Writing the suggestion… ${l.text.length.toLocaleString()} characters` : "Reading the topic and files, thinking…"} ${sinceHtml(l)}</div>`;
 }
-// Every part starts unticked: you pick what to take (text in your files could steer the advisor).
-// These replace what you set yourself, so they say so.
+function paintAdvisor() {
+  const el = $("#adv-progress"); if (el) el.innerHTML = advisorProgress();
+}
+// These parts replace what you set yourself, so they say so.
 const ADV_REPLACES = new Set(["instructions", "participants", "helpers", "token_savers", "access", "web_search", "pinned"]);
 // Round-plan names that won't match a participant after applying (participants ticked or not).
 function roundNameWarn(sug, t, withParticipants) {
@@ -1010,7 +1017,7 @@ function advisorCard(t) {
       <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
       <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? "One call; nothing changes until you apply it" : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
     </div>`;
-  if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">Starting…</div></div>`;
+  if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">${advisorProgress()}</div></div>`;
   if (!sug) return `<div class="card span2 advisor">${head}
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
@@ -1300,7 +1307,7 @@ function liveCard(l) {
   <article class="turn ${l.participant.backend}" id="live-${l.turn_id}">
     <div class="turn-head">${head(l.participant)}<span class="sp"></span><span class="dot running"></span></div>
     <div class="tools"></div>
-    <div class="body"><div class="waiting">thinking…</div></div>
+    <div class="body"><div class="waiting">thinking… ${sinceHtml(l)}</div></div>
   </article>`;
 }
 

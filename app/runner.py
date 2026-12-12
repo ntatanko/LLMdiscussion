@@ -340,7 +340,8 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     snap = participant_snapshot(p)
     if p["backend"] == "agy":
         prompt = _for_agy(prompt, p["model"], access)
-    h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": []}
+    h.live[tid] = {"turn_id": tid, "round": round_n, "stage": stage, "participant": snap, "text": "", "tools": [],
+                   "since": time.time()}  # the page shows how long it has been at it
     h.publish({"type": "turn_start", **h.live[tid]})
     started = time.time()
     turn = {"id": tid, "stage": stage, "participant": snap, "text": "", "error": None, "usage": {},
