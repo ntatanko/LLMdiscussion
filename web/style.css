@@ -99,6 +99,11 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .drop.over { border-color: var(--accent); color: var(--accent); }
 .files { margin-top: 10px; display: flex; flex-direction: column; gap: 2px; }
 .file { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+.folder > summary { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.folder > summary:hover { background: var(--panel-2); }
+.folder > summary .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 12.5px; }
+.folder[open] { max-height: 420px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+.folder .file { padding-left: 22px; }
 .file:hover { background: var(--panel-2); }
 .file .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; font-size: 12.5px; }
 .file input { width: auto; }

@@ -82,7 +82,7 @@ def test_instructions_and_new_files_in_prompt():
     p = t["participants"][0]
     pr3 = build_turn_prompt(t, d, p, [], 3, "", [], None)
     assert "Answer in Russian." in pr3 and "Standing instructions" in pr3
-    assert "added new files for this round: `context/late.md`" in pr3
+    assert "added or updated these files for this round: `context/late.md`" in pr3
     pr4 = build_turn_prompt(t, d, p, [], 4, "", [], None)
     assert "added new files" not in pr4
 
@@ -768,10 +768,11 @@ def test_raw_files_that_could_run_are_not_served_as_pages():
     t = T.create_theme("raw")
     d = T.theme_dir(t["slug"]) / "context"
     for name in ("x.html", "x.svg", "x.bin", "x.png", "x.md"):
-        (d / name).write_bytes(b"<script>alert(1)</script>")
+        (d / name).write_bytes(b"<script>alert(1)</script>" + (b"\0" if name == "x.bin" else b""))
+    (d / "x.rs").write_text("fn main() {}")
     with signed_in(app) as cl:
         get = lambda n: cl.get(f"/api/themes/{t['slug']}/raw", params={"path": f"context/{n}"})
-        for n in ("x.html", "x.svg", "x.md"):
+        for n in ("x.html", "x.svg", "x.md", "x.rs"):
             r = get(n)
             assert r.headers["content-type"].startswith("text/plain") and "sandbox" in r.headers["content-security-policy"]
         r = get("x.bin")
@@ -1793,3 +1794,79 @@ def test_project_files_convert_and_models_dont_get_originals(tmp_path, tmp_theme
         cl.delete(f"/api/projects/{ps}/files", params={"path": "context/s.xlsx.md"})
         names = sorted(x.name.split("-")[0] + x.suffix for x in (tmp_themes / ".trash/project-files" / ps).iterdir())
         assert names == ["s.xlsx", "s.xlsx", "s.xlsx.md", "s.xlsx.md"]
+
+
+# ---------- adding a folder ----------
+
+def _send_folder(cl, url, files: dict):
+    import json as _json
+    return cl.post(url, data={"paths": _json.dumps(list(files))},
+                   files=[("files", ("f", b)) for b in files.values()])
+
+
+CODE = {"app/src/main.py": b"print(1)", "app/src/util.py": b"u", "app/README.md": b"# hi", "app/.env": b"KEY=1",
+        "app/.env.example": b"KEY=", "app/node_modules/x/i.js": b"x", "app/uv.lock": b"l", "app/logo.png": b"\x89PNG\0\0",
+        "app/.gitignore": b"*.log\n/data/\n", "app/run.log": b"log", "app/data/d.csv": b"1", "app/src/data/keep.csv": b"2",
+        "app/.git/config": b"c", "app/server.pem": b"k", "app/build/o.txt": b"o"}
+
+
+def test_a_code_folder_is_added_clean_and_replaced():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "code"}).json()["slug"]
+        url, d = f"/api/themes/{s}/folder", T.theme_dir(s)
+        r = _send_folder(cl, url, CODE).json()
+        have = lambda: {f["path"].removeprefix("context/app/") for f in T.list_files(s)}  # noqa: E731
+        assert have() == {"src/main.py", "src/util.py", "README.md", ".env.example", ".gitignore", "src/data/keep.csv"}
+        assert r["folders"] == [{"path": "context/app/", "files": 6, "changed": 6, "replaced": False}]
+        assert {k: v["count"] for k, v in r["skipped"].items()} == \
+            {"secret": 2, "dirs": 3, "generated": 1, "binary": 1, "ignored": 2}
+        assert not (d / "context/app/.git").exists() and T.git(d, "status", "--porcelain").stdout == ""
+        assert T.load_theme(s)["file_added"] == {}  # before round 1 nothing is "new"
+        # the next version: one file changed, one gone, one added
+        T.save_round(s, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        cl.put(f"/api/themes/{s}", json={"pinned": ["context/app/src/main.py", "context/app/src/util.py"]})
+        v2 = {k: v for k, v in CODE.items() if k != "app/src/util.py"} | {"app/src/main.py": b"print(2)", "app/new.py": b"n"}
+        assert _send_folder(cl, url, v2).json()["folders"][0] == {"path": "context/app/", "files": 6, "changed": 2, "replaced": True}
+        t = T.load_theme(s)
+        assert "src/util.py" not in have() and t["pinned"] == ["context/app/src/main.py"]
+        assert t["file_added"] == {"context/app/new.py": 2, "context/app/src/main.py": 2}
+        assert T.git(d, "show", "HEAD~1:context/app/src/util.py").stdout == "u"  # the old version is in the history
+        cl.delete(f"/api/themes/{s}/files", params={"path": "context/app/"})
+        t = T.load_theme(s)
+        assert T.list_files(s) == [] and t["pinned"] == [] and t["file_added"] == {}
+
+
+def test_a_bad_folder_changes_nothing(tmp_themes):
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "bad"}).json()["slug"]
+        url = f"/api/themes/{s}/folder"
+        _send_folder(cl, url, {"app/a.py": b"1"})
+        for bad in ("app/../../chat.json", "/etc/x", "app//x", "../x/y", "just-a-file", "app\\..\\..\\x"):
+            assert _send_folder(cl, url, {"app/a.py": b"2", bad: b"x"}).status_code == 400, bad
+        assert _send_folder(cl, url, {"app/.env": b"x"}).status_code == 400  # nothing left to add
+        assert cl.post(url, data={"paths": '["app/a.py"]'}).status_code == 400
+        assert (T.theme_dir(s) / "context/app/a.py").read_bytes() == b"1"
+        assert not list((tmp_themes / ".trash/uploads").iterdir())
+
+
+def test_a_project_folder_with_office_files(tmp_themes):
+    from app.main import app
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        c = cl.post("/api/themes", json={"title": "C", "project": ps}).json()["slug"]
+        url, base = f"/api/projects/{ps}/folder", tmp_themes / ".projects" / ps
+        many = {f"app/d/{i}.py": b"x" for i in range(1200)}  # more files than a form normally allows
+        assert _send_folder(cl, url, many | {"app/docs/a.docx": _office("docx")}).status_code == 200
+        f = next(f for f in T.list_files(c) if f["path"].endswith(".docx.md"))
+        assert f["path"] == "project/context/app/docs/a.docx.md" and f["original"] == "project/originals/app/docs/a.docx"
+        text = T.file_listing(T.list_files(c))
+        assert len(text.splitlines()) == 2 and "- `project/context/app/docs/`: a.docx.md" in text
+        T.save_round(c, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        _send_folder(cl, url, {k: b"y" for k in many})
+        assert T.load_theme(c)["file_added"] == {"project/context/app/": 2}  # too many changes to name each
+        assert not (base / "originals/app").exists()
+        cl.delete(f"/api/projects/{ps}/files", params={"path": "context/app/"})
+        assert not (base / "context/app").exists()
+        assert len(list((tmp_themes / ".trash/project-files" / ps).iterdir())) == 3  # two versions and the originals

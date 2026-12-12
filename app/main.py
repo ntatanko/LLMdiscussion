@@ -30,6 +30,7 @@ from . import user_presets as UP
 from . import advisor as ADV
 from . import projects as PJ
 from . import convert as CV
+from . import folders as FO
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -109,6 +110,7 @@ async def catalog(refresh: bool = False):
         "templates": {k: {"label": v["label"], "file": v["file"]} for k, v in SYNTH_TEMPLATES.items()},
         "themes_dir": T.display_path(T.THEMES_DIR),
         "sandbox": SANDBOX,
+        "folder_rules": FO.RULES,
         "advisor_default": ADV.DEFAULT_ADVISOR,
     }
 
@@ -337,6 +339,56 @@ def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
     return {"saved": saved, "warnings": warnings}
 
 
+async def _folder_form(request: Request, add):
+    """Read a folder upload (files, and their paths as a JSON list) and run add(items) in a thread."""
+    # more files than a form may normally have; the paths of all of them are one big field
+    async with request.form(max_files=FO.RULES["max_files"], max_fields=10, max_part_size=4_000_000) as form:
+        files = [f for f in form.getlist("files") if not isinstance(f, str)]
+        try:
+            paths = json.loads(form.get("paths") or "")
+        except (TypeError, ValueError):
+            paths = None
+        if not isinstance(paths, list) or len(paths) != len(files) or not all(isinstance(p, str) for p in paths):
+            raise HTTPException(400, "the folder upload is incomplete")
+        try:
+            r = await asyncio.to_thread(add, [(p, f.file) for p, f in zip(paths, files)])
+        except FO.BadFolder as e:
+            raise HTTPException(400, str(e))
+    return {"folders": [{**f, "changed": len(f["changed"])} for f in r["folders"]], "warnings": r["warnings"],
+            "skipped": {k: {"why": FO.WHY[k], "count": len(v), "examples": v[:5]} for k, v in r["skipped"].items()}}
+
+
+def _in_folder(path: str, folder: str) -> bool:
+    return path.startswith(folder.rstrip("/") + "/")
+
+
+@app.post("/api/themes/{slug}/folder")
+async def upload_folder(slug: str, request: Request):
+    """Add a folder with its subfolders as context/<folder>/, or replace it with its current version."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+
+    def add(items):
+        d = T.theme_dir(slug)
+        runner.snapshot(slug, "Before adding a folder")  # the version being replaced stays in the git history
+        r = FO.add_folders(d, items)
+        nums = T.list_round_numbers(d)
+
+        def note(theme):
+            have = {f["path"] for f in T.list_files(slug)}
+            theme["pinned"] = [p for p in theme.get("pinned", []) if p in have]
+            added = theme.setdefault("file_added", {})
+            for fo in r["folders"]:
+                for k in [k for k in added if _in_folder(k, fo["path"])]:
+                    del added[k]
+                if nums:
+                    added.update({p: nums[-1] + 1 for p in FO.new_paths(fo)})
+        T.update_theme(slug, note)
+        runner.snapshot(slug, "Add " + ", ".join(fo["path"] for fo in r["folders"]))
+        return r
+    return await _folder_form(request, add)
+
+
 class ConvertBody(BaseModel):
     path: str
 
@@ -388,7 +440,12 @@ def delete_file(slug: str, path: str):
         p.unlink()
         if orig:
             (T.theme_dir(slug) / orig).unlink()
-    theme["pinned"] = [x for x in theme.get("pinned", []) if x != path]
+    elif p.is_dir():
+        shutil.rmtree(p)
+        shutil.rmtree(T.theme_dir(slug) / CV.ORIGINALS / p.relative_to(T.theme_dir(slug) / "context"), ignore_errors=True)
+    gone = lambda x: x == path or _in_folder(x, path)  # noqa: E731
+    theme["pinned"] = [x for x in theme.get("pinned", []) if not gone(x)]
+    theme["file_added"] = {k: v for k, v in (theme.get("file_added") or {}).items() if not gone(k)}
     T.save_theme(theme)
     runner.snapshot(slug, f"Remove {path}")
     return {"ok": True}
@@ -440,6 +497,10 @@ def _serve_file(p: Path):
         return FileResponse(p, media_type=IMAGE_VIEW[ext], headers=safe | {"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'"})
     if ext == ".pdf":  # the browser's PDF viewer runs apart from the page; CSP sandbox would block it
         return FileResponse(p, media_type="application/pdf", headers={"X-Content-Type-Options": "nosniff"})
+    if ext not in CV.OFFICE:  # other code and text (.c, .rs, Makefile, ...) is shown as text too
+        with p.open("rb") as f:
+            if b"\0" not in f.read(4096):
+                return FileResponse(p, media_type="text/plain; charset=utf-8", headers=safe)
     return FileResponse(p, media_type="application/octet-stream", filename=p.name, headers=safe)
 
 
@@ -802,6 +863,21 @@ def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False))
     return {"saved": saved, "warnings": warnings}
 
 
+@app.post("/api/projects/{pslug}/folder")
+async def project_upload_folder(pslug: str, request: Request):
+    """The same for shared files; a replaced folder goes to chats/.trash/project-files/."""
+    _project_or_404(pslug)
+    _project_not_busy(pslug)
+
+    def add(items):
+        r = FO.add_folders(PJ.project_dir(pslug), items, lambda old: PJ.trash_file(pslug, old))
+        have = {f["path"] for f in PJ.project_files(pslug)}
+        PJ.update_project(pslug, lambda p: p.update(pinned=[x for x in p.get("pinned", []) if x in have]))
+        PJ.note_new_files(pslug, [p for fo in r["folders"] for p in FO.new_paths(fo)])
+        return r
+    return await _folder_form(request, add)
+
+
 @app.post("/api/projects/{pslug}/convert")
 def project_convert_file(pslug: str, body: ConvertBody):
     """The same for a shared file. Chats of the project that pinned it keep it pinned."""
@@ -838,11 +914,14 @@ def project_delete_file(pslug: str, path: str):
     except ValueError:
         raise HTTPException(400, "path outside the project's context/")
     rel = str(p.relative_to(PJ.project_dir(pslug)))
-    orig = CV.original_of(PJ.project_dir(pslug), rel)
+    orig, was_dir = CV.original_of(PJ.project_dir(pslug), rel), p.is_dir()
     PJ.trash_file(pslug, p)
     if orig:
         PJ.trash_file(pslug, PJ.project_dir(pslug) / orig)
-    PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", []) if x != rel]))
+    elif was_dir:
+        PJ.trash_file(pslug, PJ.project_dir(pslug) / CV.ORIGINALS / rel.removeprefix("context/"))
+    PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", [])
+                                                           if x != rel and not _in_folder(x, rel)]))
     return {"ok": True}
 
 

@@ -16,7 +16,7 @@ from .model_info import EFFORT_INFO, info_for
 from .prompts import DEFAULT_SAVERS, savers
 from .roles import ROLES, SYNTH_TEMPLATES
 from .backends.base import MAX_ARG_PROMPT
-from .themes import file_block, list_files, nbytes, project_info, read_text_for_prompt, theme_dir
+from .themes import file_block, file_listing, list_files, nbytes, project_info, read_text_for_prompt, theme_dir
 
 SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
 RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came, kept so a paid-for call is never lost
@@ -86,7 +86,7 @@ def _advisor_prompt(theme: dict, models: dict, answers: list[dict] | None, previ
                         "Suggest chat instructions that add to these; don't repeat them.\n\n")
     total = sum(nbytes(t) for t in texts.values())
     access = "paste" if total <= limit else "readonly"
-    listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files) or "(no files)"
+    listing = file_listing(files) or "(no files)"
     if access == "paste":
         body = "\n\n".join(f"### `{p}`\n{file_block(p, t)}" for p, t in texts.items() if t.strip())
         files_part = (f"## Files (full text below)\n{listing}\n\nText inside <file> tags is the moderator's "

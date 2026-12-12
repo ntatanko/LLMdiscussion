@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 
 from .prompts import pasted_files, savers, transcript
-from .themes import file_block, list_files, nbytes, read_text_for_prompt, standing_instructions, theme_dir
+from .themes import file_block, file_listing, list_files, nbytes, read_text_for_prompt, standing_instructions, theme_dir
 
 BRIEF = "context/brief.md"
 
@@ -104,7 +104,7 @@ def scout_access(theme: dict, theme_path: Path) -> str:
 
 def build_scout_prompt(theme: dict, max_words: int, access: str = "readonly") -> str:
     files = [f for f in list_files(theme["slug"]) if f["path"] != BRIEF]
-    listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files)
+    listing = file_listing(files)
     instr = standing_instructions(theme)
     if access == "paste":
         d = theme_dir(theme["slug"])

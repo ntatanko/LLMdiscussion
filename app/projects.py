@@ -99,9 +99,9 @@ def safe_file(slug: str, rel: str) -> Path:
 
 
 def trash_file(slug: str, f: Path) -> Path | None:
-    """Move a shared file to chats/.trash/project-files/<project>/ before it is deleted or replaced
+    """Move a shared file or folder to chats/.trash/project-files/<project>/ before it is deleted or replaced
     (a project has no git history)."""
-    if not f.is_file():
+    if not f.exists():
         return None
     dest = T.THEMES_DIR / T.TRASH / "project-files" / slug
     dest.mkdir(parents=True, exist_ok=True)

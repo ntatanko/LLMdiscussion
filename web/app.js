@@ -214,6 +214,97 @@ const CONVERTIBLE = /\.(docx|pptx|xlsx|xlsm|html?|pdf)$/i;
 const CONVERT_TIP = "Convert to Markdown: the models get clean text. Pictures are left out; the original is kept in originals/";
 const origLink = (f, url) => f.original ? `<a class="muted" href="${url(f.original)}" target="_blank" title="Converted to Markdown from this file. Models see only the Markdown.">original</a>` : "";
 const uploadWarnings = (r) => { if (r.warnings?.length) alert(r.warnings.join("\n\n")); };
+
+// ---------- adding a folder ----------
+// The browser reads the folder and sends its files. S.catalog.folder_rules (app/folders.py) says what
+// to leave out, so node_modules and the like are never read; the server checks again.
+function folderSkip(rel, size) {
+  const R = S.catalog.folder_rules, parts = rel.toLowerCase().split("/"), name = parts[parts.length - 1];
+  if (parts.includes(".git") || parts.slice(1, -1).some((p) => R.dirs.includes(p))) return "dirs";
+  if (new RegExp(R.secret).test(name)) return "secret";
+  if (new RegExp(R.generated).test(name)) return "generated";
+  return size > R.max_file ? "big" : "";
+}
+// dropped items: [{ rel, file }] of the folders among them, and the plain files
+async function readDropped(dt) {
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.some((e) => e.isDirectory)) return { files: [...dt.files], items: [], left: {} };
+  const files = [], items = [], left = {};
+  const fileOf = (e) => new Promise((ok, no) => e.file(ok, no));
+  const walk = async (dir, rel) => {
+    const rd = dir.createReader();
+    for (;;) {  // readEntries gives at most 100 at a time
+      const part = await new Promise((ok, no) => rd.readEntries(ok, no));
+      if (!part.length) return;
+      for (const e of part) {
+        const r = `${rel}/${e.name}`;
+        if (e.isDirectory) {
+          if (folderSkip(`${r}/x`, 0)) (left.dirs ||= []).push(`${r}/`); else await walk(e, r);
+        } else items.push({ rel: r, file: await fileOf(e) });
+      }
+    }
+  };
+  for (const e of entries) { if (e.isDirectory) await walk(e, e.name); else files.push(await fileOf(e)); }
+  return { files, items, left };
+}
+const pickedFolder = (input) => [...input.files].map((file) => ({ rel: file.webkitRelativePath, file }));
+// have: paths already in the chat or project. Returns true when something was added.
+async function addFolder(url, items, have, left = {}) {
+  const send = [];
+  for (const it of items) {
+    const why = folderSkip(it.rel, it.file.size);
+    if (why) (left[why] ||= []).push(it.rel); else send.push(it);
+  }
+  const R = S.catalog.folder_rules, total = send.reduce((n, it) => n + it.file.size, 0);
+  if (!send.length) { alert("There is nothing to add: the folder is empty, or everything in it is left out (dependencies, build output, secrets, generated files)."); return false; }
+  if (send.length > R.max_files || total > R.max_total) {
+    alert(`This folder is too big: ${send.length} files, ${fmtSize(total)} after leaving out dependencies and build output. The limit is ${R.max_files} files and ${fmtSize(R.max_total)}. Add a smaller folder.`);
+    return false;
+  }
+  const tops = [...new Set(send.map((it) => it.rel.split("/")[0]))];
+  const again = tops.filter((t) => have.some((p) => p.startsWith(`context/${t}/`)));
+  if (again.length && !confirm(`Replace ${again.map((t) => `context/${t}/`).join(", ")} with the version you are adding? Files that are no longer in the folder are removed from the copy.`)) return false;
+  const fd = new FormData();
+  fd.append("paths", JSON.stringify(send.map((it) => it.rel)));
+  for (const it of send) fd.append("files", it.file, "f");
+  const r = await api("POST", url, fd);
+  const WHY = { dirs: "dependencies, build output, version control", secret: "may hold passwords or keys", generated: "lock files and generated files", big: "over 2 MB" };
+  for (const [k, v] of Object.entries(r.skipped)) WHY[k] = v.why;
+  const rows = Object.keys(WHY).map((k) => {
+    const mine = left[k] || [], s = r.skipped[k], n = mine.length + (s?.count || 0);
+    const ex = [...mine, ...(s?.examples || [])].slice(0, 3).join(", ");
+    return n ? `• ${WHY[k]}: ${k === "dirs" ? "" : `${n} file${n === 1 ? "" : "s"}, `}e.g. ${ex}` : "";
+  }).filter(Boolean);
+  alert([...r.folders.map((f) => `Added ${f.path}: ${f.files} file${f.files === 1 ? "" : "s"}${f.replaced ? `, ${f.changed} new or changed` : ""}.`),
+    ...(rows.length ? ["", "Left out:", ...rows] : []), ...(r.warnings.length ? ["", ...r.warnings] : [])].join("\n"));
+  return true;
+}
+// file rows, with the files of each folder in context/ folded under one line
+const openFolders = new Set();
+function fileList(files, row, delAttr) {
+  const top = (p) => p.match(/^((?:project\/)?context\/[^/]+\/)/)?.[1];
+  const groups = new Map(), out = [];
+  for (const f of files) {
+    const d = top(f.path);
+    if (!d) { out.push(row(f, f.path)); continue; }
+    if (!groups.has(d)) { groups.set(d, []); out.push(d); }
+    groups.get(d).push(f);
+  }
+  return out.map((x) => !groups.has(x) ? x : `
+    <details class="folder" data-folder="${esc(x)}" ${openFolders.has(x) ? "open" : ""}>
+      <summary><span class="name">📁 ${esc(x)}</span>
+        <span class="muted">${groups.get(x).length} file${groups.get(x).length === 1 ? "" : "s"} · ${fmtSize(groups.get(x).reduce((n, f) => n + f.size, 0))}</span>
+        ${delAttr ? `<button class="link" ${delAttr}="${esc(x)}" title="Delete the folder">✕</button>` : ""}</summary>
+      ${groups.get(x).map((f) => row(f, f.path.slice(x.length))).join("")}
+    </details>`).join("");
+}
+document.addEventListener("toggle", (e) => {
+  const d = e.target.dataset?.folder; if (d) e.target.open ? openFolders.add(d) : openFolders.delete(d);
+}, true);
+const ADD_FOLDER = (id) => `<p style="margin:8px 0"><button id="${id}">📁 Add folder</button>
+  <span class="muted">or drop it above. Subfolders are kept; dependencies, build output, secrets and binaries are left out.</span>
+  <input type="file" id="${id}-in" webkitdirectory hidden></p>`;
+
 const projectApi = (path = "") => `/api/projects/${encodeURIComponent(S.pslug)}${path}`;
 // edits are merged per project and sent after a pause; leaving the page sends them at once
 let pendingSave = null;   // { slug, patch, timer }
@@ -259,15 +350,16 @@ function renderProject() {
     <div class="card">
       <h2>Shared files</h2>
       <div class="drop" id="pdrop">Drop files here or click to add<br><span class="muted">Word, PowerPoint and Excel files are converted to Markdown</span><input type="file" id="pfile-in" multiple hidden></div>
-      <div class="files">${files.map((f) => `
+      ${ADD_FOLDER("pfolder")}
+      <div class="files">${fileList(files, (f, label) => `
         <div class="file">
           <input type="checkbox" data-ppin="${esc(f.path)}" ${(p.pinned || []).includes(f.path) ? "checked" : ""} title="Pin for every chat: paste into every prompt">
-          <a class="name" href="${projectApi(`/raw?path=${encodeURIComponent(f.path)}`)}" target="_blank">${esc(f.path)}</a>
+          <a class="name" href="${projectApi(`/raw?path=${encodeURIComponent(f.path)}`)}" target="_blank" title="${esc(f.path)}">${esc(label)}</a>
           <span class="muted">${fmtSize(f.size)}</span>
           ${origLink(f, (o) => projectApi(`/raw?path=${encodeURIComponent(o)}`))}
           ${CONVERTIBLE.test(f.path) ? `<button class="link" data-pconv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
           <button class="link" data-pdel="${esc(f.path)}" title="Delete">✕</button>
-        </div>`).join("") || `<div class="muted">No shared files yet.</div>`}</div>
+        </div>`, "data-pdel") || `<div class="muted">No shared files yet.</div>`}</div>
       <p class="muted">Every chat in the project sees these as <span class="mono">project/context/…</span>. ☑ = pinned for all of them: the full text goes into every prompt.</p>
     </div>
     <div class="card span2">
@@ -293,7 +385,15 @@ function renderProject() {
   drop.onclick = () => fin.click(); fin.onchange = () => up(fin.files);
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); up(e.dataTransfer.files); };
+  drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove("over");
+    const got = await readDropped(e.dataTransfer);
+    await up(got.files); await upFolder(got.items, got.left);
+  };
+  const upFolder = async (items, left) => {
+    if (items.length && await addFolder(projectApi("/folder"), items, S.pd.files.map((f) => f.path), left)) await reloadProject(p.slug);
+  };
+  $("#pfolder").onclick = () => $("#pfolder-in").click();
+  $("#pfolder-in").onchange = async (e) => { const items = pickedFolder(e.target); e.target.value = ""; await upFolder(items); };
   document.querySelectorAll("[data-ppin]").forEach((c) => c.onchange = async () => {
     const pinned = new Set(S.pd.project.pinned || []); c.checked ? pinned.add(c.dataset.ppin) : pinned.delete(c.dataset.ppin);
     const saved = await api("PUT", projectApi(), { pinned: [...pinned] });
@@ -485,17 +585,17 @@ function renderSetup() {
   const ctx = S.d.files.filter((f) => f.area === "context"), work = S.d.files.filter((f) => f.area === "work");
   const shared = S.d.files.filter((f) => f.area === "project"), pr = S.d.project;
   const prPins = new Set((pr?.pinned || []).map((x) => `project/${x}`));
-  const sharedRow = (f) => `
+  const sharedRow = (f, label) => `
     <div class="file">
       <input type="checkbox" data-pin="${esc(f.path)}" ${prPins.has(f.path) || t.pinned.includes(f.path) ? "checked" : ""} ${prPins.has(f.path) ? `disabled title="Pinned by the project for all its chats"` : `title="Pin in this chat only"`}>
-      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
+      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank" title="${esc(f.path)}">${esc(label)}</a>
       <span class="muted">${fmtSize(f.size)}</span>
       ${origLink(f, (o) => `/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(o)}`)}
     </div>`;
-  const fileRow = (f) => `
+  const fileRow = (f, label) => `
     <div class="file">
       <input type="checkbox" data-pin="${esc(f.path)}" ${t.pinned.includes(f.path) ? "checked" : ""} title="Pin: paste into every prompt">
-      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
+      <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank" title="${esc(f.path)}">${esc(label)}</a>
       <span class="muted">${fmtSize(f.size)}</span>
       ${origLink(f, (o) => `/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(o)}`)}
       ${f.area === "context" && CONVERTIBLE.test(f.path) ? `<button class="link" data-conv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
@@ -519,10 +619,11 @@ function renderSetup() {
     <div class="card">
       <h2>Context files</h2>
       <div class="drop" id="drop">Drop files here or click to add<br><span class="muted">Word, PowerPoint and Excel files are converted to Markdown</span><input type="file" id="file-in" multiple hidden></div>
-      <div class="files">${ctx.map(fileRow).join("") || `<div class="muted">No files yet.</div>`}</div>
-      ${work.length ? `<p class="muted" style="margin:10px 0 2px">Written by models (work/):</p><div class="files">${work.map(fileRow).join("")}</div>` : ""}
+      ${ADD_FOLDER("folder")}
+      <div class="files">${fileList(ctx, fileRow, "data-del") || `<div class="muted">No files yet.</div>`}</div>
+      ${work.length ? `<p class="muted" style="margin:10px 0 2px">Written by models (work/):</p><div class="files">${work.map((f) => fileRow(f, f.path)).join("")}</div>` : ""}
       ${pr ? `<p class="muted" style="margin:10px 0 2px">Shared by the project <a href="#project/${esc(t.project)}" data-goproject>${esc(pr.title)}</a>:</p>
-        <div class="files">${shared.map(sharedRow).join("") || `<div class="muted">No shared files.</div>`}</div>` : ""}
+        <div class="files">${fileList(shared, sharedRow) || `<div class="muted">No shared files.</div>`}</div>` : ""}
       <p class="muted">☑ = pinned: the full text goes into every prompt (PDFs are converted to text).</p>
     </div>
     <div class="card">
@@ -630,7 +731,17 @@ function wireSetup() {
   fin.onchange = () => upload(fin.files);
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
-  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files); };
+  drop.ondrop = async (e) => { e.preventDefault(); drop.classList.remove("over");
+    const got = await readDropped(e.dataTransfer);
+    await upload(got.files); await upFolder(got.items, got.left);
+  };
+  const upFolder = async (items, left) => {
+    if (items.length && await addFolder(`/api/themes/${encodeURIComponent(S.slug)}/folder`, items, S.d.files.map((f) => f.path), left)) {
+      await refresh(); renderSetup(); renderDecision();
+    }
+  };
+  $("#folder").onclick = () => $("#folder-in").click();
+  $("#folder-in").onchange = async (e) => { const items = pickedFolder(e.target); e.target.value = ""; await upFolder(items); };
   document.querySelectorAll("[data-pin]").forEach((c) => c.onchange = () => {
     const pinned = new Set(S.d.theme.pinned); c.checked ? pinned.add(c.dataset.pin) : pinned.delete(c.dataset.pin);
     S.d.theme.pinned = [...pinned];  // at once: the next tick may come before the server answers

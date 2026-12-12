@@ -346,6 +346,21 @@ def list_files(slug: str) -> list[dict]:
     return out
 
 
+LIST_BY_FOLDER = 60  # more files than this are listed by folder: the list goes into every prompt
+
+
+def file_listing(files: list[dict]) -> str:
+    """The files as a Markdown list for prompts; a long list is grouped by folder to save tokens."""
+    if len(files) <= LIST_BY_FOLDER:
+        return "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files)
+    dirs: dict[str, list[str]] = {}
+    for f in files:
+        d, _, name = f["path"].rpartition("/")
+        big = f" ({f['size'] // 1024} KB)" if f["size"] >= 10_240 else ""
+        dirs.setdefault(d, []).append(name + big)
+    return "\n".join(f"- `{d}/`: {', '.join(names)}" for d, names in dirs.items())
+
+
 def project_info(theme: dict) -> dict | None:
     """The chat's project settings (title, instructions, pinned), read through its project link."""
     if not theme.get("project"):
