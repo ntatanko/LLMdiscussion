@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 
 from . import themes as T
+from .convert import original_of
 
 PROJECTS = ".projects"
 META = "project.json"
@@ -79,8 +80,13 @@ def update_project(slug: str, change) -> dict:
 
 def project_files(slug: str) -> list[dict]:
     base = project_dir(slug) / "context"
-    return [{"path": str(f.relative_to(base.parent)), "size": f.stat().st_size}
-            for f in sorted(base.rglob("*")) if f.is_file() and f.name not in (".keep", ".DS_Store")]
+    out = []
+    for f in sorted(base.rglob("*")):
+        if f.is_file() and f.name not in (".keep", ".DS_Store"):
+            rel = str(f.relative_to(base.parent))
+            o = original_of(base.parent, rel)
+            out.append({"path": rel, "size": f.stat().st_size} | ({"original": o} if o else {}))
+    return out
 
 
 def safe_file(slug: str, rel: str) -> Path:

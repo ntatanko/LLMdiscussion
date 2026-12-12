@@ -24,6 +24,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .convert import original_of
+
 ROOT = Path(__file__).resolve().parent.parent
 THEMES_DIR = Path(os.environ.get("LLMD_CHATS_DIR") or ROOT / "chats")
 # In Docker, where the chats folder lives on the host (for display only).
@@ -336,7 +338,11 @@ def list_files(slug: str) -> list[dict]:
             continue
         for p in sorted(base.rglob("*")):
             if p.is_file() and p.name not in (".keep", ".DS_Store"):
-                out.append({"path": str(p.relative_to(d)), "size": p.stat().st_size, "area": area})
+                f = {"path": str(p.relative_to(d)), "size": p.stat().st_size, "area": area}
+                root = base.parent  # the chat folder, or its project's
+                if area != "work" and (o := original_of(root, str(p.relative_to(root)))):
+                    f["original"] = f"project/{o}" if area == "project" else o
+                out.append(f)
     return out
 
 

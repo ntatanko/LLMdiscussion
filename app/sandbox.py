@@ -159,12 +159,15 @@ def _work_hashes(work: Path) -> dict[str, str]:
 
 # Not copied into a turn's folder: git history, and the app's own records. The transcript
 # is already in the prompt; rounds/ would grow every round and show agy the saved prompts.
-STAGE_SKIP_TOP = {".git", "rounds", "chat.json"}
+STAGE_SKIP_TOP = {".git", "rounds", "chat.json", "originals"}  # originals: models get the converted .md
 
 
 def _stage_ignore(top: str):
     def ignore(d: str, names: list[str]) -> set[str]:
-        skip = STAGE_SKIP_TOP if os.path.samefile(d, top) else {".git"}
+        if os.path.samefile(d, top):
+            skip = STAGE_SKIP_TOP
+        else:
+            skip = {".git", "originals"} if os.path.normpath(d) == os.path.join(os.path.normpath(top), "project") else {".git"}
         # a link whose target is gone (e.g. a chat restored after its project was deleted)
         # would make copytree fail the whole turn: leave it out
         return {n for n in names if n in skip

@@ -1660,3 +1660,136 @@ def test_claude_gets_only_file_tools():
         return cmd[cmd.index("--tools") + 1]
     assert tools("paste") == "" and tools("readonly") == "Read,Grep,Glob"
     assert tools("full") == "Read,Grep,Glob,Write,Edit"  # no shell and no web, even in Full agent
+
+
+# ---------- converting documents to Markdown ----------
+
+def _office(kind: str) -> bytes:
+    """A small real Office file."""
+    import io
+    buf = io.BytesIO()
+    if kind == "xlsx":
+        import datetime
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Costs"
+        for row in (["Part", None, "Price"], ["A|B", None, 0.1 + 0.2], [], ["Sum", None, "=SUM(C2:C2)"],
+                    ["Due", None, datetime.datetime(2026, 12, 17)]):
+            ws.append(row)
+        wb.save(buf)
+    elif kind == "pptx":
+        from pptx import Presentation
+        from pptx.util import Inches
+        pr = Presentation()
+        s = pr.slides.add_slide(pr.slide_layouts[1])
+        s.shapes.title.text = "Plan"
+        s.placeholders[1].text = "First\nSecond"
+        s.shapes.add_table(1, 2, 0, 0, Inches(2), Inches(1)).table.cell(0, 1).text = "cell"
+        s.notes_slide.notes_text_frame.text = "say hello"
+        pr.save(buf)
+    else:  # docx: the parts mammoth needs
+        import zipfile
+        w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        p = lambda t, st="": f'<w:p>{st}<w:r><w:t>{t}</w:t></w:r></w:p>'  # noqa: E731
+        head = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        tc = lambda t: f"<w:tc>{p(t)}</w:tc>"  # noqa: E731
+        body = p("Scope", head) + p("Hello") + f"<w:tbl><w:tr>{tc('a|b')}{tc('c')}</w:tr><w:tr>{tc('1')}{tc('2')}</w:tr></w:tbl>"
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ct = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                       f'<Override PartName="/word/document.xml" ContentType="{ct}.document.main+xml"/>'
+                       f'<Override PartName="/word/styles.xml" ContentType="{ct}.styles+xml"/></Types>')
+            z.writestr("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       f'<Relationship Id="r1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>')
+            z.writestr("word/_rels/document.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       f'<Relationship Id="r1" Type="{rel}/styles" Target="styles.xml"/></Relationships>')
+            z.writestr("word/styles.xml", f'<w:styles {w}><w:style w:type="paragraph" w:styleId="Heading1">'
+                       '<w:name w:val="heading 1"/></w:style></w:styles>')
+            z.writestr("word/document.xml", f"<w:document {w}><w:body>{body}</w:body></w:document>")
+    return buf.getvalue()
+
+
+def test_office_files_convert_to_markdown(tmp_path):
+    from app.convert import to_markdown
+    md = {}
+    for k in ("docx", "xlsx", "pptx"):
+        (tmp_path / f"f.{k}").write_bytes(_office(k))
+        md[k] = to_markdown(tmp_path / f"f.{k}")
+        assert md[k].startswith(f"<!-- Converted from f.{k}.")
+    assert "# Scope\n\nHello" in md["docx"] and "| a\\|b | c |" in md["docx"] and "| 1 | 2 |" in md["docx"]
+    # the empty column and row are gone, numbers and dates are readable, an uncalculated formula is shown
+    assert "## Sheet: Costs\n\n| Part | Price |\n|---|---|\n| A\\|B | 0.3 |\n| Sum | =SUM(C2:C2) |\n| Due | 2026-12-17 |" in md["xlsx"]
+    assert "## Slide 1: Plan\n\n- First\n- Second" in md["pptx"] and "Speaker notes: say hello" in md["pptx"]
+    assert "| cell |" in md["pptx"]
+
+
+def test_html_converts_without_scripts_and_images(tmp_path):
+    from app.convert import CantConvert, to_markdown
+    f = tmp_path / "p.html"
+    f.write_text('<head><title>t</title><style>x{}</style></head><body><h1>Привет</h1><script>evil()</script>'
+                 '<img src="data:image/png;base64,AAAA" alt="a plot"><a href="#x">jump</a> <a href="https://e.org">site</a>')
+    md = to_markdown(f)
+    assert "# Привет" in md and "[image: a plot]" in md and "jump" in md and "[site](https://e.org)" in md
+    assert "evil" not in md and "base64" not in md and "#x" not in md and "Left out: 1 image." in md
+    f.write_text("<script>only()</script>")
+    with pytest.raises(CantConvert):
+        to_markdown(f)
+
+
+def test_an_uploaded_office_file_becomes_markdown_and_keeps_its_original():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "conv"}).json()["slug"]
+        T.save_round(s, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        r = cl.post(f"/api/themes/{s}/files", data={"pin": "true"}, files=[
+            ("files", ("a.docx", _office("docx"))), ("files", ("bad.xlsx", b"nope")), ("files", ("old.doc", b"\0")),
+            ("files", ("page.html", b"<h1>Hi</h1>"))]).json()
+        assert r["saved"] == ["context/a.docx.md", "context/bad.xlsx", "context/old.doc", "context/page.html"]
+        assert len(r["warnings"]) == 2 and "bad.xlsx" in r["warnings"][0] and ".docx" in r["warnings"][1]
+        t = T.load_theme(s)
+        assert "context/a.docx.md" in t["pinned"] and t["file_added"]["context/a.docx.md"] == 2
+        files = {f["path"]: f for f in T.list_files(s)}
+        assert files["context/a.docx.md"]["original"] == "originals/a.docx" and "context/a.docx" not in files
+        assert cl.get(f"/api/themes/{s}/raw", params={"path": "originals/a.docx"}).content == \
+            (T.theme_dir(s) / "originals/a.docx").read_bytes()
+        assert "Hello" in build_turn_prompt(t, T.theme_dir(s), t["participants"][0], [], 2, "", [], None)
+        # on request: the pin follows the file
+        assert cl.post(f"/api/themes/{s}/convert", json={"path": "context/page.html"}).json() == {"path": "context/page.html.md"}
+        t = T.load_theme(s)
+        assert "context/page.html.md" in t["pinned"] and "context/page.html" not in t["pinned"] + list(t["file_added"])
+        for bad, code in (("context/bad.xlsx", 400), ("context/none.pdf", 404), ("context/old.doc", 400), ("chat.json", 400)):
+            assert cl.post(f"/api/themes/{s}/convert", json={"path": bad}).status_code == code
+        assert (T.theme_dir(s) / "context/bad.xlsx").read_bytes() == b"nope"
+        assert T.git(T.theme_dir(s), "status", "--porcelain").stdout == ""
+        cl.delete(f"/api/themes/{s}/files", params={"path": "context/a.docx.md"})
+        assert not (T.theme_dir(s) / "originals/a.docx").exists()
+
+
+def test_project_files_convert_and_models_dont_get_originals(tmp_path, tmp_themes):
+    from app.main import app
+    from app.sandbox import _stage_ignore
+    import shutil
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        c = cl.post("/api/themes", json={"title": "C", "project": ps}).json()["slug"]
+        up = lambda name, body: cl.post(f"/api/projects/{ps}/files", files=[("files", (name, body))]).json()  # noqa: E731
+        assert up("s.xlsx", _office("xlsx"))["saved"] == ["context/s.xlsx.md"]
+        up("p.html", b"<h1>Hi</h1>")
+        cl.put(f"/api/themes/{c}", json={"pinned": ["project/context/p.html"]})
+        assert cl.post(f"/api/projects/{ps}/convert", json={"path": "context/p.html"}).status_code == 200
+        assert T.load_theme(c)["pinned"] == ["project/context/p.html.md"]
+        f = next(f for f in T.list_files(c) if f["path"] == "project/context/s.xlsx.md")
+        assert f["original"] == "project/originals/s.xlsx"
+        assert cl.get(f"/api/themes/{c}/raw", params={"path": f["original"]}).status_code == 200
+        assert cl.get(f"/api/projects/{ps}/raw", params={"path": "originals/s.xlsx"}).status_code == 200
+        assert cl.get(f"/api/projects/{ps}/raw", params={"path": "originals/../project.json"}).status_code == 404
+        src = T.theme_dir(c)
+        shutil.copytree(src, tmp_path / "stage", ignore=_stage_ignore(str(src)), symlinks=False)
+        assert (tmp_path / "stage/project/context/s.xlsx.md").exists() and not (tmp_path / "stage/project/originals").exists()
+        up("s.xlsx", _office("xlsx"))  # replaced: the old Markdown and original are kept in the trash
+        cl.delete(f"/api/projects/{ps}/files", params={"path": "context/s.xlsx.md"})
+        names = sorted(x.name.split("-")[0] + x.suffix for x in (tmp_themes / ".trash/project-files" / ps).iterdir())
+        assert names == ["s.xlsx", "s.xlsx", "s.xlsx.md", "s.xlsx.md"]

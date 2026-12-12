@@ -209,6 +209,11 @@ async function openProject(pslug) {
   renderProject();
   loadThemes();
 }
+// files models can't read (Office), or that cost fewer tokens as Markdown
+const CONVERTIBLE = /\.(docx|pptx|xlsx|xlsm|html?|pdf)$/i;
+const CONVERT_TIP = "Convert to Markdown: the models get clean text. Pictures are left out; the original is kept in originals/";
+const origLink = (f, url) => f.original ? `<a class="muted" href="${url(f.original)}" target="_blank" title="Converted to Markdown from this file. Models see only the Markdown.">original</a>` : "";
+const uploadWarnings = (r) => { if (r.warnings?.length) alert(r.warnings.join("\n\n")); };
 const projectApi = (path = "") => `/api/projects/${encodeURIComponent(S.pslug)}${path}`;
 // edits are merged per project and sent after a pause; leaving the page sends them at once
 let pendingSave = null;   // { slug, patch, timer }
@@ -253,12 +258,14 @@ function renderProject() {
     </div>
     <div class="card">
       <h2>Shared files</h2>
-      <div class="drop" id="pdrop">Drop files here or click to add<input type="file" id="pfile-in" multiple hidden></div>
+      <div class="drop" id="pdrop">Drop files here or click to add<br><span class="muted">Word, PowerPoint and Excel files are converted to Markdown</span><input type="file" id="pfile-in" multiple hidden></div>
       <div class="files">${files.map((f) => `
         <div class="file">
           <input type="checkbox" data-ppin="${esc(f.path)}" ${(p.pinned || []).includes(f.path) ? "checked" : ""} title="Pin for every chat: paste into every prompt">
           <a class="name" href="${projectApi(`/raw?path=${encodeURIComponent(f.path)}`)}" target="_blank">${esc(f.path)}</a>
           <span class="muted">${fmtSize(f.size)}</span>
+          ${origLink(f, (o) => projectApi(`/raw?path=${encodeURIComponent(o)}`))}
+          ${CONVERTIBLE.test(f.path) ? `<button class="link" data-pconv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
           <button class="link" data-pdel="${esc(f.path)}" title="Delete">✕</button>
         </div>`).join("") || `<div class="muted">No shared files yet.</div>`}</div>
       <p class="muted">Every chat in the project sees these as <span class="mono">project/context/…</span>. ☑ = pinned for all of them: the full text goes into every prompt.</p>
@@ -280,7 +287,7 @@ function renderProject() {
   const up = async (fl) => {
     if (!fl?.length) return;
     const fd = new FormData(); for (const f of fl) fd.append("files", f);
-    await api("POST", projectApi("/files"), fd);
+    uploadWarnings(await api("POST", projectApi("/files"), fd));
     await reloadProject(p.slug);
   };
   drop.onclick = () => fin.click(); fin.onchange = () => up(fin.files);
@@ -291,6 +298,10 @@ function renderProject() {
     const pinned = new Set(S.pd.project.pinned || []); c.checked ? pinned.add(c.dataset.ppin) : pinned.delete(c.dataset.ppin);
     const saved = await api("PUT", projectApi(), { pinned: [...pinned] });
     if (S.pslug === p.slug) S.pd.project = saved;
+  });
+  document.querySelectorAll("[data-pconv]").forEach((b) => b.onclick = async () => {
+    b.disabled = true; b.textContent = "converting…";
+    try { await api("POST", projectApi("/convert"), { path: b.dataset.pconv }); } finally { await reloadProject(p.slug); }
   });
   document.querySelectorAll("[data-pdel]").forEach((b) => b.onclick = async () => {
     if (!confirm(`Delete ${b.dataset.pdel} from the project? Every chat in it loses this file. It is moved to chats/.trash/project-files.`)) return;
@@ -479,12 +490,15 @@ function renderSetup() {
       <input type="checkbox" data-pin="${esc(f.path)}" ${prPins.has(f.path) || t.pinned.includes(f.path) ? "checked" : ""} ${prPins.has(f.path) ? `disabled title="Pinned by the project for all its chats"` : `title="Pin in this chat only"`}>
       <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
       <span class="muted">${fmtSize(f.size)}</span>
+      ${origLink(f, (o) => `/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(o)}`)}
     </div>`;
   const fileRow = (f) => `
     <div class="file">
       <input type="checkbox" data-pin="${esc(f.path)}" ${t.pinned.includes(f.path) ? "checked" : ""} title="Pin: paste into every prompt">
       <a class="name" href="/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(f.path)}" target="_blank">${esc(f.path)}</a>
       <span class="muted">${fmtSize(f.size)}</span>
+      ${origLink(f, (o) => `/api/themes/${encodeURIComponent(S.slug)}/raw?path=${encodeURIComponent(o)}`)}
+      ${f.area === "context" && CONVERTIBLE.test(f.path) ? `<button class="link" data-conv="${esc(f.path)}" title="${CONVERT_TIP}">→ .md</button>` : ""}
       ${f.area === "context" ? `<button class="link" data-del="${esc(f.path)}" title="Delete">✕</button>` : ""}
     </div>`;
   $("#tab-setup").innerHTML = `
@@ -504,7 +518,7 @@ function renderSetup() {
     </div>
     <div class="card">
       <h2>Context files</h2>
-      <div class="drop" id="drop">Drop files here or click to add<input type="file" id="file-in" multiple hidden></div>
+      <div class="drop" id="drop">Drop files here or click to add<br><span class="muted">Word, PowerPoint and Excel files are converted to Markdown</span><input type="file" id="file-in" multiple hidden></div>
       <div class="files">${ctx.map(fileRow).join("") || `<div class="muted">No files yet.</div>`}</div>
       ${work.length ? `<p class="muted" style="margin:10px 0 2px">Written by models (work/):</p><div class="files">${work.map(fileRow).join("")}</div>` : ""}
       ${pr ? `<p class="muted" style="margin:10px 0 2px">Shared by the project <a href="#project/${esc(t.project)}" data-goproject>${esc(pr.title)}</a>:</p>
@@ -621,6 +635,11 @@ function wireSetup() {
     const pinned = new Set(S.d.theme.pinned); c.checked ? pinned.add(c.dataset.pin) : pinned.delete(c.dataset.pin);
     S.d.theme.pinned = [...pinned];  // at once: the next tick may come before the server answers
     save({ pinned: [...pinned] });
+  });
+  document.querySelectorAll("[data-conv]").forEach((b) => b.onclick = async () => {
+    b.disabled = true; b.textContent = "converting…";
+    try { await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/convert`, { path: b.dataset.conv }); }
+    finally { await refresh(); renderSetup(); renderDecision(); }
   });
   document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
     if (!confirm(`Delete ${b.dataset.del}? (It stays in the chat's git history.)`)) return;
@@ -746,7 +765,7 @@ async function upload(fileList, pin = false) {
   if (!fileList?.length) return;
   const fd = new FormData(); for (const f of fileList) fd.append("files", f);
   if (pin) fd.append("pin", "true");
-  await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/files`, fd);
+  uploadWarnings(await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/files`, fd));
   await refresh(); renderSetup(); renderDecision();
 }
 const fmtSize = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;

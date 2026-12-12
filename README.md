@@ -73,6 +73,7 @@ Each chat is a folder in `chats/<slug>/`:
 |---|---|
 | `chat.json` | Title, topic, participants, file-access mode, pinned files, status |
 | `context/` | Your files (drag and drop in Setup). Pinned ones are pasted into every prompt; PDFs are converted to text |
+| `originals/` | Files that were converted to Markdown, as you added them. Models never get these |
 | `work/` | Drafts the models write in *Full agent* mode |
 | `rounds/round-NN.json` / `.md` | Each round's turns: JSON is the source of truth, Markdown is the readable copy |
 | `rounds/digest.md` | Optional compressed history that replaces rounds 1–N in later prompts |
@@ -99,6 +100,12 @@ Each chat is a folder in `chats/<slug>/`:
 - **skip** leaves a participant out of that round.
 
 For example, Claude ‖ Gemini → Judge means two independent answers, then a judgement. There are shortcuts for *all in turn* and *all parallel*. The last plan is remembered for the chat. Up to 6 participants.
+
+**Converting to Markdown.** Models can't read Word, PowerPoint or Excel files, so `.docx`, `.pptx`, `.xlsx` and `.xlsm` become Markdown when you add them: `plan.docx` turns into `context/plan.docx.md`, and the original is kept in `originals/` (*original* next to the file opens it). Deleting the Markdown file deletes its original too.
+- Files of other kinds are never converted by themselves. *→ .md* next to an HTML or PDF file does it on request. HTML gets much smaller, but don't convert HTML code you want reviewed. A pinned PDF already goes into prompts as text, so converting saves tokens mainly when models open the PDF themselves.
+- Pictures, charts, drawings, page headers and footers, and formatting are left out; the first line of the file says what was left out where the converter can tell. Excel shows calculated values, not formulas. Check important tables after converting.
+- A scanned PDF has no text to convert (it needs OCR first). Old `.doc`, `.ppt` and `.xls` files must be saved in the new format. A file that can't be converted is added as it is, with a warning.
+- Files added before this feature have the *→ .md* button too.
 
 **Adding files mid-discussion.** Use 📎 *Add files* in the decision bar (pinned by default). The next round's prompt tells the models which files are new.
 

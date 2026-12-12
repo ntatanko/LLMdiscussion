@@ -29,6 +29,7 @@ from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
 from . import user_presets as UP
 from . import advisor as ADV
 from . import projects as PJ
+from . import convert as CV
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -286,9 +287,10 @@ def put_theme(slug: str, body: ThemeUpdate):
 
 # ---------- files ----------
 
-def _save_uploads(files: list[UploadFile], path_for, before=lambda dest: None) -> list[str]:
-    """Write uploaded files; path_for(name) is the checked target. Returns their context/... paths."""
-    saved = []
+def _save_uploads(base: Path, files: list[UploadFile], path_for, before=lambda dest: None) -> tuple[list[str], list[str]]:
+    """Write uploaded files into base/context; path_for(name) is the checked target. Office files become
+    Markdown (see convert.py). Returns the context/... paths, and warnings about files left as they are."""
+    saved, warnings = [], []
     for f in files:
         name = Path(f.filename or "file").name  # flatten client paths
         dest = path_for(name)
@@ -304,8 +306,16 @@ def _save_uploads(files: list[UploadFile], path_for, before=lambda dest: None) -
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
-        saved.append(f"context/{name}")
-    return saved
+        rel, ext = f"context/{name}", Path(name).suffix.lower()
+        if ext in CV.OFFICE:
+            try:
+                rel = CV.convert_in_place(base, rel, before)
+            except CV.CantConvert as e:
+                warnings.append(f"{e}. It was added as it is, but models can't read it.")
+        elif ext in CV.OLD_OFFICE:
+            warnings.append(f"{name}: models can't read this old format. Save it as {CV.OLD_OFFICE[ext]} and add that.")
+        saved.append(rel)
+    return saved, warnings
 
 
 # the upload routes are plain functions, so FastAPI runs their copying in a worker thread
@@ -314,7 +324,7 @@ def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
     """Add files to context/. Files added after round 1 are flagged as new for the next round."""
     _theme_or_404(slug)
     _not_busy(slug)
-    saved = _save_uploads(files, lambda name: T.safe_context_path(slug, name))
+    saved, warnings = _save_uploads(T.theme_dir(slug), files, lambda name: T.safe_context_path(slug, name))
     rounds = T.load_rounds(slug)
 
     def note_files(theme):
@@ -324,7 +334,45 @@ def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
             theme["pinned"] = list(dict.fromkeys([*theme.get("pinned", []), *saved]))
     T.update_theme(slug, note_files)
     runner.snapshot(slug, f"Add {', '.join(saved)}")
-    return {"saved": saved}
+    return {"saved": saved, "warnings": warnings}
+
+
+class ConvertBody(BaseModel):
+    path: str
+
+
+def _convertible(p: Path, path: str) -> None:
+    if not p.is_file():
+        raise HTTPException(404, "no such file")
+    if not CV.can_convert(path):
+        raise HTTPException(400, "only Word, PowerPoint, Excel, HTML and PDF files can be converted")
+
+
+@app.post("/api/themes/{slug}/convert")
+def convert_file(slug: str, body: ConvertBody):
+    """Turn a file in context/ into Markdown; the original moves to originals/."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    if not body.path.startswith("context/"):
+        raise HTTPException(400, "only files in context/ can be converted here")
+    p = T.safe_context_path(slug, body.path.removeprefix("context/"))
+    _convertible(p, body.path)
+    d = T.theme_dir(slug)
+    old = str(p.relative_to(d.resolve()))
+    try:
+        new = CV.convert_in_place(d, old)
+    except CV.CantConvert as e:
+        raise HTTPException(400, str(e))
+    nums = T.list_round_numbers(d)
+
+    def swap(theme):
+        theme["pinned"] = list(dict.fromkeys(new if x == old else x for x in theme.get("pinned", [])))
+        theme.setdefault("file_added", {}).pop(old, None)
+        if nums:
+            theme["file_added"][new] = nums[-1] + 1
+    T.update_theme(slug, swap)
+    runner.snapshot(slug, f"Convert {old} to Markdown")
+    return {"path": new}
 
 
 @app.delete("/api/themes/{slug}/files")
@@ -336,7 +384,10 @@ def delete_file(slug: str, path: str):
         raise HTTPException(400, "only files in context/ can be deleted here")
     p = T.safe_context_path(slug, path.removeprefix("context/"))
     if p.is_file():
+        orig = CV.original_of(T.theme_dir(slug), path)
         p.unlink()
+        if orig:
+            (T.theme_dir(slug) / orig).unlink()
     theme["pinned"] = [x for x in theme.get("pinned", []) if x != path]
     T.save_theme(theme)
     runner.snapshot(slug, f"Remove {path}")
@@ -354,7 +405,7 @@ def raw_file(slug: str, path: str):
     p = (d / path).resolve()
     roots = [d]
     if (d / PJ.LINK).is_symlink():  # the project's shared files, reached through the chat's link
-        roots.append((d / PJ.LINK / "context").resolve())
+        roots += [(d / PJ.LINK / sub).resolve() for sub in ("context", CV.ORIGINALS)]
     if not any(r in p.parents for r in roots) or not p.is_file() or ".git" in p.parts:
         raise HTTPException(404)
     return _serve_file(p)
@@ -364,7 +415,13 @@ def raw_file(slug: str, path: str):
 def project_raw(pslug: str, path: str):
     _project_or_404(pslug)
     try:
-        p = PJ.safe_file(pslug, path)
+        if path.startswith(f"{CV.ORIGINALS}/"):
+            root = (PJ.project_dir(pslug) / CV.ORIGINALS).resolve()
+            p = (root.parent / path).resolve()
+            if root not in p.parents:
+                raise ValueError(path)
+        else:
+            p = PJ.safe_file(pslug, path)
     except ValueError:
         raise HTTPException(404)
     if not p.is_file():
@@ -737,11 +794,38 @@ def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False))
     """Add shared files. A replaced file goes to chats/.trash, and chats that have started see the new ones as new."""
     _project_or_404(pslug)
     _project_not_busy(pslug)
-    saved = _save_uploads(files, lambda name: PJ.safe_file(pslug, name), lambda dest: PJ.trash_file(pslug, dest))
+    saved, warnings = _save_uploads(PJ.project_dir(pslug), files, lambda name: PJ.safe_file(pslug, name),
+                                    lambda dest: PJ.trash_file(pslug, dest))
     PJ.note_new_files(pslug, saved)
     if pin:
         PJ.update_project(pslug, lambda p: p.update(pinned=list(dict.fromkeys([*p.get("pinned", []), *saved]))))
-    return {"saved": saved}
+    return {"saved": saved, "warnings": warnings}
+
+
+@app.post("/api/projects/{pslug}/convert")
+def project_convert_file(pslug: str, body: ConvertBody):
+    """The same for a shared file. Chats of the project that pinned it keep it pinned."""
+    _project_or_404(pslug)
+    _project_not_busy(pslug)
+    try:
+        p = PJ.safe_file(pslug, body.path)
+    except ValueError:
+        raise HTTPException(400, "path outside the project's context/")
+    _convertible(p, body.path)
+    d = PJ.project_dir(pslug)
+    old = str(p.relative_to(d))
+    try:
+        new = CV.convert_in_place(d, old, lambda f: PJ.trash_file(pslug, f))
+    except CV.CantConvert as e:
+        raise HTTPException(400, str(e))
+
+    def swap(holder, a, b):
+        holder["pinned"] = list(dict.fromkeys(b if x == a else x for x in holder.get("pinned", [])))
+    PJ.update_project(pslug, lambda pr: swap(pr, old, new))
+    for c in PJ.chats_of(pslug):
+        T.update_theme(c, lambda th: swap(th, f"{PJ.LINK}/{old}", f"{PJ.LINK}/{new}"))
+    PJ.note_new_files(pslug, [new])
+    return {"path": new}
 
 
 @app.delete("/api/projects/{pslug}/files")
@@ -753,8 +837,11 @@ def project_delete_file(pslug: str, path: str):
         p = PJ.safe_file(pslug, path)
     except ValueError:
         raise HTTPException(400, "path outside the project's context/")
-    PJ.trash_file(pslug, p)
     rel = str(p.relative_to(PJ.project_dir(pslug)))
+    orig = CV.original_of(PJ.project_dir(pslug), rel)
+    PJ.trash_file(pslug, p)
+    if orig:
+        PJ.trash_file(pslug, PJ.project_dir(pslug) / orig)
     PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", []) if x != rel]))
     return {"ok": True}
 
