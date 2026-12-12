@@ -298,8 +298,10 @@ Write your contribution as markdown, addressed to the other participants and the
 
 
 def build_synthesis_prompt(theme: dict, theme_path: Path, rounds: list[dict], template_prompt: str,
-                           extra: str, digest: str | None) -> str:
-    hist = transcript(rounds, digest, theme.get("digest_upto", 0), 10_000)
+                           extra: str) -> str:
+    """Every round in full, also when later rounds used a digest: one call, and the document should
+    not miss details the digest dropped."""
+    hist = transcript(rounds, None, 0, 10_000)
     return f"""# Synthesis of a moderated discussion: {theme['title']}
 
 You are acting as a neutral rapporteur for the human moderator.

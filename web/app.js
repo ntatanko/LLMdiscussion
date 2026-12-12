@@ -965,6 +965,7 @@ function saversCard(t) {
       <input type="number" class="num" data-saver="digest_threshold" min="500" step="500" value="${s.digest_threshold}"> tokens,
       keeping the last <input type="number" class="num" data-saver="keep_rounds" min="0" max="20" value="${s.keep_rounds}"> rounds in full</label>
     <label class="inline saver">Digest written by <select data-saver="digest_model">${opts(dmOpts, dm)}</select> <span class="muted">at low effort</span></label>
+    <p class="muted">The digest is for the participants. The synthesis at the end always reads every round in full.</p>
     ${log ? `<p class="muted">Last digest: rounds 1–${log.upto} by ${esc(log.by)}, ${kt(log.usage?.input_tokens)} in · ${kt(log.usage?.output_tokens)} out.</p>` : ""}
   </div>`;
 }

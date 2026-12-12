@@ -179,7 +179,7 @@ The **decision bar** offers:
 - Edit or drop any turn (edit/drop links on each card).
 - Delete the last round to re-run it.
 - Compress rounds 1–N into a digest.
-- Synthesize and finish: a chosen model writes a summary, decision record or action items.
+- Synthesize and finish: a chosen model writes a summary, decision record or action items. It always reads every round in full, also when older rounds were compressed into a digest for the participants (dropped turns stay out).
 
 ## Running a review cheaply
 

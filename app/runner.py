@@ -738,7 +738,7 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         p = _pick(theme, spec) | {"name": f"{_pick(theme, spec)['name']} — synthesis"}
         tpl = SYNTH_TEMPLATES[template]
         prompt = await asyncio.to_thread(build_synthesis_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
-                                         tpl["prompt"], extra, _digest(slug, theme))
+                                         tpl["prompt"], extra)
         h.activity = f"Writing {tpl['file']}"
         access = await asyncio.to_thread(synthesis_access, theme, T.theme_dir(slug))
         t = await run_turn(slug, theme, p, 0, prompt, access)

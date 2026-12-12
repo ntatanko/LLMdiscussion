@@ -2372,3 +2372,29 @@ def test_a_suggestion_can_be_edited_before_applying():
     assert th["brief"] == "Mine" and th["instructions"] == ""
     sug = c.get(url).json()
     assert "rounds" not in sug["applied"] and "nobody speaks" in sug["apply_notes"][0]
+
+
+def test_the_synthesis_reads_every_round_in_full_despite_a_digest(monkeypatch):
+    from app.backends.base import Event
+
+    class Writer:
+        prompts = []
+
+        async def stream(self, req, procs):
+            self.prompts.append(req.prompt)
+            yield Event("done", "# Summary", {})
+    be = Writer()
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    s = T.create_theme("full synthesis", "b")["slug"]
+    for n in (1, 2):
+        T.save_round(s, {"n": n, "order": "sequential", "turns": [turn("A", f"detail {n}"), {**turn("B", f"dropped {n}"), "dropped": True}]})
+    (T.theme_dir(s) / "rounds" / "digest.md").write_text("DIGEST")
+    T.update_theme(s, lambda t: t.update(digest_upto=1))
+
+    async def go():
+        runner.start_synthesis(s, {"backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}, "summary", "")
+        await runner.hub(s).task
+    _run(go())
+    p = be.prompts[-1]
+    assert "detail 1" in p and "detail 2" in p and "DIGEST" not in p and "dropped 1" not in p
+    assert (T.theme_dir(s) / "summary.md").exists() and T.load_theme(s)["digest_upto"] == 1  # the digest stays for later rounds
