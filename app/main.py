@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -293,9 +294,16 @@ def _save_uploads(files: list[UploadFile], path_for, before=lambda dest: None) -
         dest = path_for(name)
         if dest.is_dir():
             raise HTTPException(400, f"there is already a folder named {name!r}")
-        before(dest)
-        with dest.open("wb") as out:
-            shutil.copyfileobj(f.file, out)
+        # written elsewhere first, then moved in: a round that starts meanwhile never sees half a file
+        tmp = T.THEMES_DIR / T.TRASH / "uploads" / uuid.uuid4().hex
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with tmp.open("wb") as out:
+                shutil.copyfileobj(f.file, out)
+            before(dest)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
         saved.append(f"context/{name}")
     return saved
 

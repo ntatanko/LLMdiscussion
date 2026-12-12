@@ -182,7 +182,7 @@ Measured on this app's own reviews: review 2 (read-only, Scout reading all files
 - In Docker, *Paste only* turns get an empty working folder instead of a copy of the chat, and copying, merging and git work run off the server's main loop, so big files don't stall the UI.
 - The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.
 - The page loads nothing from the internet: marked and DOMPurify are in `web/vendor/`, and a Content-Security-Policy allows scripts, images and connections only from the app itself. Model answers are rendered without images, styles, form controls or ids, so an answer can't fetch a URL or cover the page's own buttons.
-- If a Claude turn hits its limit and can't fall back to agy (fallback off, or the agy model too used), the run stops after that step instead of going on without it.
+- If a participant hits a usage limit, the run stops after that step instead of going on without it: a Claude turn that can't fall back to agy (fallback off, or the agy model too used), a fallback that hits its own limit, or a Gemini turn.
 - Editing or dropping a turn in a round that is in the digest drops the digest, so the edit reaches the next prompts.
 - All size limits (auto-paste, Scout, advisor) count UTF-8 bytes of text, which tracks tokens in any script: 30 KB is about 30,000 Latin or 15,000 Cyrillic letters.
 - `chat.json` (settings, topic, instructions) has no history: the chat's git tracks only `context/` and `work/`, and `rounds/.bak/` covers only edited and deleted rounds.

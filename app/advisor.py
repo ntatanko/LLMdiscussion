@@ -251,8 +251,8 @@ def _int(v, d: int, lo: int, hi: int) -> int:
         return d
 
 
-def _strs(v, n: int) -> list[str]:
-    return [str(x).strip() for x in (v if isinstance(v, list) else []) if str(x).strip()][:n]
+def _strs(v, n: int, size: int = 1000) -> list[str]:
+    return [str(x).strip()[:size] for x in (v if isinstance(v, list) else []) if str(x).strip()][:n]
 
 
 def _cheap(model: str) -> bool:

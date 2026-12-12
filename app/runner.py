@@ -181,6 +181,8 @@ async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict)
         shell = any(x.startswith("run_command") for x in turn["tools"])
         turn["error"] = "Empty answer" + (": it tried a shell command, which is blocked outside Full agent"
                                           if shell else "")
+    if h.cancelled and turn["error"]:  # the CLI was killed by Stop: that is the reason, not its exit code
+        turn["error"] = "Cancelled"
     # never keep a secret in a transcript, even if a model or CLI echoed it
     for k in ("text", "error"):
         if turn.get(k):
@@ -402,9 +404,14 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
             label = members[0]["name"] if len(members) == 1 else f"step {k}"
             changed = await asyncio.to_thread(enforce_access, slug, access, f"{label} in round {n}")
             for t in results:
-                if t.get("fallback_skipped") or (t["participant"]["backend"] == "claude" and not t.get("fallback")
-                                                 and is_limit_error(t["error"], t["usage"])):
-                    stop_reason = f"{t['participant']['name']} hit the Claude CLI limit and couldn't fall back"
+                if t.get("fallback_skipped") or is_limit_error(t["error"], t["usage"]):
+                    who = t["participant"]["name"]
+                    if t.get("fallback"):
+                        stop_reason = f"{who} hit the Claude CLI limit, and the agy fallback hit its limit too"
+                    elif t["participant"]["backend"] == "claude":
+                        stop_reason = f"{who} hit the Claude CLI limit and couldn't fall back"
+                    else:
+                        stop_reason = f"{who} hit the Antigravity limit"
                 if changed:
                     t["file_changes"] = changed
                     t["file_changes_reverted"] = access != "full"
@@ -420,7 +427,7 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         h.publish({"type": "round_end", "round": rnd})
         if stop_reason:
             h.publish({"type": "error", "message": f"Run stopped: {stop_reason}. The remaining steps and rounds "
-                       "were not run; continue when the limit resets, or turn on the agy fallback."})
+                       "were not run; continue when the limit resets, or change the participants or the fallback in Setup."})
             break
         if h.cancelled:
             break
@@ -894,7 +901,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
         quota.append({"model": fam, "used": used})
         if fam in fams and used >= QUOTA_WARN_PCT:
             warnings.append(f"Antigravity quota for {fam} ({'participant' if fam in panel_fams else 'helper'}) is {used}% used")
-        elif fam in fb_fams and used >= fb_max:
+        if fam in fb_fams and used >= fb_max:
             # same rule as _fallback_plan: at the chat's limit the fallback is refused
             warnings.append(f"Antigravity quota for {fam} is {used}% used: at your {fb_max}% limit, "
                             "so a Claude limit will stop the run instead of falling back")

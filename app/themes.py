@@ -88,9 +88,12 @@ def migrate_legacy() -> None:
                 gi = p / ".gitignore"
                 if gi.exists():
                     gi.write_text(gi.read_text().replace("/theme.json", "/chat.json"))
-            ignore_path(p, "/*.pdf")
-            if (p / "project").is_symlink():
-                ignore_path(p, "/project")
+            try:
+                ignore_path(p, "/*.pdf")
+                if (p / "project").is_symlink():
+                    ignore_path(p, "/project")
+            except (OSError, UnicodeError) as e:  # one odd .gitignore must not keep the app from starting
+                warn_once(f"{p.name}: .gitignore not updated: {e}")
 
 
 def slugify(title: str) -> str:

@@ -170,7 +170,10 @@ class Backend:
                     pass
             err = b"".join(stderr_chunks).decode(errors="replace").strip()
             if proc.returncode in (-signal.SIGTERM, -signal.SIGKILL, 128 + signal.SIGTERM, 128 + signal.SIGKILL):
-                yield Event("error", "Cancelled")
+                # after Stop the runner replaces this with "Cancelled"
+                sig = signal.Signals(proc.returncode % 128 if proc.returncode > 0 else -proc.returncode).name
+                yield Event("error", f"{self.name} was killed ({sig}). If you didn't press Stop, the machine or "
+                                     f"container may be out of memory. {err[-2000:]}".strip())
             else:
                 yield Event("error", f"{self.name} exited with code {proc.returncode}: {err[-2000:]}")
 

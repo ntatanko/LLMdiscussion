@@ -1250,6 +1250,90 @@ def test_blocked_claude_limit_stops_the_run(monkeypatch):
     assert agy.calls == []  # Gemini's step and round 2 never ran
 
 
+@pytest.mark.parametrize("claude_ev,first,reason", [
+    ("Claude AI usage limit reached", 0, "fallback hit its limit too"), ("unused", 1, "Antigravity limit")])
+def test_agy_limit_stops_the_run(monkeypatch, claude_ev, first, reason):
+    t, p, claude, _ = _fallback_setup(monkeypatch, [("error", claude_ev, {})])
+    agy = FakeBackend([("error", "quota exceeded", {})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": claude, "agy": agy})
+    ids = [q["id"] for q in t["participants"]]
+    assert [q["backend"] for q in t["participants"]] == ["claude", "agy"]
+    _run(runner._run_batch(t["slug"], 2, [[ids[first]], [ids[1 - first]]], ""))
+    rounds = T.load_rounds(t["slug"])
+    assert len(rounds) == 1 and len(rounds[0]["turns"]) == 1 and reason in rounds[0]["stopped_limit"]
+    assert len(agy.calls) == 1
+
+
+def test_a_killed_cli_is_not_called_cancelled_unless_stopped(tmp_path, monkeypatch):
+    from app.backends.base import Backend, TurnRequest
+
+    class Killed(Backend):
+        name = "claude"
+        def build_cmd(self, req, prompt_arg):
+            return ["sh", "-c", "echo 'last words' >&2; kill -9 $$"], None
+        def parse_line(self, obj):
+            return []
+    async def go():
+        req = TurnRequest(prompt="p", cwd=tmp_path, model="m", effort="low", access="paste", timeout_s=10)
+        return [e async for e in Killed().stream(req, set())]
+    evs = _run(go())
+    assert "SIGKILL" in evs[-1].text and "last words" in evs[-1].text
+    # the same exit after Stop is reported as a cancel
+    t = T.create_theme("stopped")
+    h = runner.hub(t["slug"])
+
+    class Stopped(FakeBackend):
+        async def stream(self, req, procs):
+            h.cancelled = True
+            async for ev in super().stream(req, procs):
+                yield ev
+    be = Stopped([("error", evs[-1].text, {})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    turn = _run(runner.run_turn(t["slug"], t, t["participants"][0], 1, "prompt", "paste"))
+    assert turn["error"] == "Cancelled"
+
+
+def test_sweep_spares_other_users_and_itself(monkeypatch, tmp_path):
+    import getpass
+    import os as _os
+    import types
+    import app.sandbox as SB
+    for pid in ("101", "102", str(_os.getpid())):
+        (tmp_path / pid).mkdir()
+    real, killed = _os.stat, []
+    monkeypatch.setattr(SB.os, "stat", lambda f, *a, **k: types.SimpleNamespace(st_uid=-5)
+                        if str(f).endswith("/102") else real(f, *a, **k))
+    monkeypatch.setattr(SB.os, "kill", lambda pid, sig: killed.append(pid))
+    assert SB.kill_user_processes(getpass.getuser(), str(tmp_path)) == 1 and killed == [101]
+
+
+def test_an_upload_that_breaks_off_leaves_the_old_file(tmp_themes, monkeypatch):
+    import app.main as M
+    from app import projects as PJ
+    ps = PJ.create_project("P")["slug"]
+    f = PJ.safe_file(ps, "s.md")
+    f.write_text("old")
+    def broken(src, out):
+        out.write(b"ha")
+        raise OSError("disk full")
+    monkeypatch.setattr(M.shutil, "copyfileobj", broken)
+    import io
+    from fastapi import UploadFile
+    with pytest.raises(OSError):
+        M.project_upload(ps, [UploadFile(io.BytesIO(b"half"), filename="s.md")], False)
+    assert f.read_text() == "old" and [x.name for x in f.parent.iterdir() if x.name != ".keep"] == ["s.md"]
+    assert not list((tmp_themes / ".trash" / "uploads").iterdir())
+
+
+def test_an_unreadable_gitignore_doesnt_stop_startup():
+    a, b = T.create_theme("bad-gi"), T.create_theme("old-gi")
+    (T.theme_dir(a["slug"]) / ".gitignore").write_bytes(b"\xff\xfe")
+    gi = T.theme_dir(b["slug"]) / ".gitignore"
+    gi.write_text("/chat.json\n")
+    T.migrate_legacy()
+    assert "/*.pdf" in gi.read_text()
+
+
 def test_cancel_before_spawn_starts_no_cli_and_no_digest(monkeypatch):
     be = FakeBackend([("done", "x", {})])
     monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})

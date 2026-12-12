@@ -11,6 +11,12 @@ const MD_PURIFY = { FORBID_TAGS: ["img", "picture", "source", "video", "audio", 
   "form", "input", "button", "textarea", "select", "option", "link", "meta", "base", "svg", "math"],
   FORBID_ATTR: ["id", "name", "style", "class", "srcset", "background", "poster", "formaction"] };
 const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || ""), MD_PURIFY) : `<pre>${esc(s)}</pre>`;
+// a link in an answer opens in its own tab, not over the app
+if (window.DOMPurify) DOMPurify.addHook("afterSanitizeAttributes", (el) => {
+  if (el.tagName === "A") { el.setAttribute("target", "_blank"); el.setAttribute("rel", "noopener noreferrer"); }
+});
+// A closed dialog remembers its last button. Clear it first, so closing with Esc never counts as OK.
+const openDialog = (sel) => { const dlg = $(sel); dlg.returnValue = ""; dlg.showModal(); };
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
@@ -172,7 +178,7 @@ $("#theme-list").addEventListener("click", (e) => {
 });
 
 // ---------- projects ----------
-$("#new-project").onclick = () => { $("#project-form").reset(); $("#project-dialog").showModal(); };
+$("#new-project").onclick = () => { $("#project-form").reset(); openDialog("#project-dialog"); };
 $("#project-dialog").addEventListener("close", async () => {
   if ($("#project-dialog").returnValue !== "ok") return;
   const f = new FormData($("#project-form"));
@@ -192,7 +198,7 @@ addEventListener("pagehide", () => {
 });
 async function openProject(pslug) {
   const nav = ++S.nav;
-  await flushAll();
+  if (!await flushAll()) return;
   // load first, switch after: until then the old page stays whole, so an edit in it can't hit the new one
   const pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
   if (nav !== S.nav) return;  // another page was opened meanwhile
@@ -216,7 +222,12 @@ function saveProject(patch) {
 async function flushProjectSave() {
   const ps = pendingSave; if (!ps) return;
   pendingSave = null; clearTimeout(ps.timer);
-  const saved = await api("PUT", `/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch);
+  let saved;
+  try { saved = await api("PUT", `/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch); }
+  catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
+    if (!pendingSave || pendingSave.slug === ps.slug) pendingSave = { ...ps, ...pendingSave, patch: { ...ps.patch, ...pendingSave?.patch } };
+    throw e;
+  }
   if (S.pslug === ps.slug && S.pd) S.pd.project = saved;
   if (ps.patch.title) loadThemes();
 }
@@ -308,7 +319,7 @@ function newChatDialog(project) {
   $("#new-project-sel").innerHTML = `<option value="">No project</option>` +
     S.projects.map((p) => `<option value="${esc(p.slug)}" ${p.slug === project ? "selected" : ""}>${esc(p.title)}</option>`).join("");
   $("#new-project-sel").closest("label").hidden = !S.projects.length;
-  $("#new-dialog").showModal();
+  openDialog("#new-dialog");
 }
 // a new chat goes into the project you are looking at (or the open chat's project)
 $("#new-theme").onclick = () => newChatDialog(S.pslug || S.d?.theme.project || "");
@@ -323,7 +334,7 @@ $("#new-dialog").addEventListener("close", async () => {
 
 async function openTheme(slug) {
   const nav = ++S.nav;
-  await flushAll();
+  if (!await flushAll()) return;
   const [d, sug] = await loadChat(slug);  // load first, switch after (see openProject)
   if (nav !== S.nav) return;  // another chat or project was opened meanwhile
   S.advAnswers = null;
@@ -353,6 +364,7 @@ async function refresh() {
   const [d, sug] = await loadChat(was);
   if (S.slug !== was || n < refreshDone) return;
   refreshDone = n; S.d = d; S.sug = sug;
+  if (S.pending?.slug === was) Object.assign(S.d.theme, S.pending.patch);  // typed, not sent yet
   for (const l of S.d.live) S.live[l.turn_id] = l;
 }
 
@@ -429,7 +441,7 @@ function paintLive(tid) {
     $(".body", el).innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking…</div>`;
     $(".body", el).classList.toggle("typing", !!l.text);
     if (nearBottom) scrollToEnd();
-  }, 120);
+  }, (S.live[tid]?.text.length || 0) > 20000 ? 500 : 120);  // a long answer is re-rendered whole each time
 }
 function isNearBottom() { const b = $("#tab-discussion"); return b.scrollHeight - b.scrollTop - b.clientHeight < 160; }
 function scrollToEnd() { const b = $("#tab-discussion"); b.scrollTop = b.scrollHeight; }
@@ -557,7 +569,7 @@ function pCard(p, i) {
 }
 
 function wireSetup() {
-  const t = S.d.theme;
+  // always read S.d.theme here, never a copy: edits are saved without drawing Setup again
   wireAdvisor();
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
@@ -593,12 +605,12 @@ function wireSetup() {
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
   $("#chat-project").onchange = async (e) => {
     const to = e.target.value || null;
-    if (t.project && !confirm(to ? "Move this chat to another project? It loses this project's files and instructions (and its pins of them)."
-      : "Take this chat out of its project? It loses the shared files and instructions (and its pins of them).")) { e.target.value = t.project; return; }
+    if (S.d.theme.project && !confirm(to ? "Move this chat to another project? It loses this project's files and instructions (and its pins of them)."
+      : "Take this chat out of its project? It loses the shared files and instructions (and its pins of them).")) { e.target.value = S.d.theme.project; return; }
     await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/project`, { project: to });
     await refresh(); await loadThemes(); renderAll();
   };
-  document.querySelectorAll("[data-goproject]").forEach((gp) => gp.onclick = (e) => { e.preventDefault(); openProject(t.project); });
+  document.querySelectorAll("[data-goproject]").forEach((gp) => gp.onclick = (e) => { e.preventDefault(); openProject(S.d.theme.project); });
   const drop = $("#drop"), fin = $("#file-in");
   drop.onclick = () => fin.click();
   fin.onchange = () => upload(fin.files);
@@ -606,7 +618,8 @@ function wireSetup() {
   drop.ondragleave = () => drop.classList.remove("over");
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files); };
   document.querySelectorAll("[data-pin]").forEach((c) => c.onchange = () => {
-    const pinned = new Set(t.pinned); c.checked ? pinned.add(c.dataset.pin) : pinned.delete(c.dataset.pin);
+    const pinned = new Set(S.d.theme.pinned); c.checked ? pinned.add(c.dataset.pin) : pinned.delete(c.dataset.pin);
+    S.d.theme.pinned = [...pinned];  // at once: the next tick may come before the server answers
     save({ pinned: [...pinned] });
   });
   document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
@@ -615,13 +628,13 @@ function wireSetup() {
     await refresh(); renderSetup();
   });
   $("#add-p").onclick = () => {
-    const ps = structuredClone(t.participants);
+    const ps = structuredClone(S.d.theme.participants);
     ps.push(newParticipant(ps, "judge"));
     saveParticipants(ps);
   };
   const box = $("#save-preset-box"), nameIn = $("#preset-name");
   $("#save-preset").onclick = () => {
-    const cur = S.catalog.user_presets?.[presetOf(t.participants)];
+    const cur = S.catalog.user_presets?.[presetOf(S.d.theme.participants)];
     nameIn.value = cur ? cur.label : ""; box.style.display = "flex"; $("#save-preset").style.display = "none"; nameIn.focus();
   };
   $("#save-preset-cancel").onclick = () => { box.style.display = "none"; $("#save-preset").style.display = ""; };
@@ -629,7 +642,7 @@ function wireSetup() {
     const label = nameIn.value.trim(); if (!label) { nameIn.focus(); return; }
     const exists = Object.values(S.catalog.user_presets || {}).some((v) => v.label.toLowerCase() === label.toLowerCase());
     if (exists && $("#save-preset-ok").textContent !== "Overwrite?") { $("#save-preset-ok").textContent = "Overwrite?"; return; }
-    await api("POST", "/api/presets", { label, participants: t.participants.map(({ id, ...seat }) => seat) });
+    await api("POST", "/api/presets", { label, participants: S.d.theme.participants.map(({ id, ...seat }) => seat) });
     S.catalog.user_presets = await api("GET", "/api/presets"); renderSetup();
   };
   $("#save-preset-ok").onclick = doSave;
@@ -637,19 +650,19 @@ function wireSetup() {
   nameIn.onkeydown = (e) => { if (e.key === "Enter") doSave(); if (e.key === "Escape") $("#save-preset-cancel").onclick(); };
   if ($("#del-preset")) $("#del-preset").onclick = async (e) => {
     if (e.target.textContent !== "Really delete?") { e.target.textContent = "Really delete?"; return; }
-    await api("DELETE", `/api/presets/${encodeURIComponent(presetOf(t.participants))}`);
+    await api("DELETE", `/api/presets/${encodeURIComponent(presetOf(S.d.theme.participants))}`);
     S.catalog.user_presets = await api("GET", "/api/presets"); renderSetup();
   };
   $("#preset").onchange = (e) => {
     const mine = S.catalog.user_presets?.[e.target.value];
     if (mine) {
       // a saved lineup replaces every seat; the first seats keep their ids so the round plan stays
-      const ps = mine.participants.map((seat, i) => ({ ...seat, id: t.participants[i]?.id || Math.random().toString(16).slice(2, 10) }));
+      const ps = mine.participants.map((seat, i) => ({ ...seat, id: S.d.theme.participants[i]?.id || Math.random().toString(16).slice(2, 10) }));
       saveParticipants(ps); return;
     }
     const pr = S.catalog.presets[e.target.value]; if (!pr) return;
     // one participant per role: keep the first ones (and their models), add or remove the rest
-    const ps = structuredClone(t.participants).slice(0, pr.roles.length);
+    const ps = structuredClone(S.d.theme.participants).slice(0, pr.roles.length);
     while (ps.length < pr.roles.length) ps.push(newParticipant(ps, pr.roles[ps.length]));
     const roleNames = new Set(Object.values(S.catalog.roles).map((r) => r.label.replace("…", "")));
     pr.roles.forEach((role, i) => {
@@ -687,9 +700,9 @@ function wireSetup() {
       });
     });
   });
-  document.querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => saveParticipants(t.participants.filter((_, j) => j !== +b.dataset.rm)));
+  document.querySelectorAll("[data-rm]").forEach((b) => b.onclick = () => saveParticipants(S.d.theme.participants.filter((_, j) => j !== +b.dataset.rm)));
   document.querySelectorAll("[data-up]").forEach((b) => b.onclick = () => {
-    const ps = structuredClone(t.participants), j = +b.dataset.up; [ps[j - 1], ps[j]] = [ps[j], ps[j - 1]]; saveParticipants(ps);
+    const ps = structuredClone(S.d.theme.participants), j = +b.dataset.up; [ps[j - 1], ps[j]] = [ps[j], ps[j - 1]]; saveParticipants(ps);
   });
 }
 
@@ -705,10 +718,22 @@ function newParticipant(ps, role) {
 
 async function saveParticipants(ps) { await save({ participants: ps }); renderSetup(); renderDecision(); }
 // saves go to the chat they were made in, even if another chat is open by the time they are sent
-async function save(patch, slug = S.slug) {
-  const theme = await api("PUT", `/api/themes/${encodeURIComponent(slug)}`, patch);
-  if (slug === S.slug && S.d) S.d.theme = theme;
-  return theme;
+// Saves go out one at a time, in order. Only the newest answer is kept, with any edit typed since on top.
+let saveQueue = Promise.resolve(), saveN = 0;
+function save(patch, slug = S.slug) {
+  const n = ++saveN;
+  // this patch was built from the current settings, so an older waiting edit of the same field must not follow it
+  if (S.pending?.slug === slug) for (const k of Object.keys(patch)) delete S.pending.patch[k];
+  const run = saveQueue.then(async () => {
+    const theme = await api("PUT", `/api/themes/${encodeURIComponent(slug)}`, patch);
+    if (slug === S.slug && S.d && n === saveN) {
+      S.d.theme = theme;
+      if (S.pending?.slug === slug) Object.assign(S.d.theme, S.pending.patch);
+    }
+    return theme;
+  });
+  saveQueue = run.catch(() => {});
+  return run;
 }
 function debounceSave(patch, local) {
   if (local) local(); else Object.assign(S.d.theme, patch);
@@ -1105,7 +1130,7 @@ function editTurn(n, tid) {
     await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${n}/turns/${tid}`, { text: dlg.querySelector("textarea").value });
     await refresh(); renderDiscussion();
   };
-  dlg.showModal();
+  openDialog("#edit-dialog");
 }
 
 // ----- decision bar -----
@@ -1335,12 +1360,20 @@ function planSteps() {
 async function flushSave() {
   const p = S.pending; if (!p) return;
   S.pending = null; clearTimeout(S.saveT);
-  await save(p.patch, p.slug);
+  try { await save(p.patch, p.slug); }
+  catch (e) {  // keep the edit: the next change, or leaving the page, sends it again
+    if (!S.pending || S.pending.slug === p.slug) S.pending = { slug: p.slug, patch: { ...p.patch, ...S.pending?.patch } };
+    throw e;
+  }
 }
-// before leaving a chat or project page: send pending edits; a failed save doesn't block navigation
+// Before leaving a chat or project page: send pending edits. Returns false to stay on the page,
+// when an edit couldn't be saved and the user doesn't want to lose it.
 async function flushAll() {
-  try { await flushSave(); } catch {}
-  try { if (pendingSave) await flushProjectSave(); } catch {}
+  try { await flushSave(); await flushProjectSave(); return true; } catch {}
+  if (!document.getElementById("signin") && !confirm("Your last edit couldn't be saved. Leave this page and lose it?")) return false;
+  clearTimeout(S.saveT); S.pending = null;
+  if (pendingSave) { clearTimeout(pendingSave.timer); pendingSave = null; }
+  return true;
 }
 
 // ----- outputs -----
@@ -1352,7 +1385,9 @@ async function renderOutputs() {
       <p class="mono">${esc(S.d.path)}</p></div>`;
     return;
   }
+  const slug = S.slug;
   const docs = await Promise.all(outs.map((n) => fetch(`/api/themes/${encodeURIComponent(S.slug)}/outputs/${n}`).then((r) => r.ok ? r.json() : null)));
+  if (slug !== S.slug) return;  // another chat was opened meanwhile
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${docs.filter(Boolean).map((d) => `<div class="card"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
@@ -1382,7 +1417,7 @@ $("#delete-chat").onclick = () => {
   $("#delete-text").innerHTML = `“<b>${esc(t.title)}</b>” with ${n} round${n === 1 ? "" : "s"}, its context files and outputs.` +
     (S.d.busy ? `<br><span class="err">A round is running: stop it first.</span>` : "");
   $("#delete-dialog").querySelector('button[value="ok"]').disabled = S.d.busy;
-  $("#delete-dialog").showModal();
+  openDialog("#delete-dialog");
 };
 $("#delete-dialog").addEventListener("close", async () => {
   if ($("#delete-dialog").returnValue !== "ok" || !S.slug) return;
