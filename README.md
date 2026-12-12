@@ -1,6 +1,6 @@
 # LLM Discussion
 
-A local web app for moderated discussions between Claude and Gemini (and other models). You start a chat, add files, choose 2–4 participants (CLI, model, effort, role) and run rounds. After each batch of rounds you decide what happens next.
+A local web app for moderated discussions between Claude and Gemini (and other models). You start a chat, add files, choose 2–6 participants (CLI, model, effort, role) and run rounds. After each batch of rounds you decide what happens next.
 
 - **Claude** runs through the `claude` CLI (`claude -p --output-format stream-json`).
 - **Gemini** runs through Antigravity's `agy` CLI (`agy --print … --output-format stream-json`). Any model listed by `agy models` can be used.
@@ -16,7 +16,7 @@ Then open the sign-in link it prints (`http://localhost:8765/?token=…`; the to
 
 ## Run isolated (Docker)
 
-The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat (without `.git`, `rounds/` and `chat.json`: the transcript is already in the prompt): `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
+The container sees only `./chats`. Your home folder, SSH keys, other projects and personal Claude/agy settings stay outside. The model CLIs run as separate unprivileged users on a per-turn copy of the chat (without `.git`, `rounds/` and `chat.json`: the transcript is already in the prompt; after a digest, the rounds' Markdown files are copied in read-only so a model can look up the full text): `claude` as `claudeagent`, `agy` as `agent`. Their homes are private (mode 700), so neither CLI can read the other's login or state:
 - **Hybrid read-only / Paste only:** the copy is fully read-only, so writes are refused by the OS rather than reverted afterwards.
 - **Full agent:** only `work/` is writable, and new, changed or deleted files there are merged back into the chat after the turn. If two parallel turns change the same file, the first one wins and the other's version is saved beside it as `<name>.<participant>.<ext>`, with a note under that answer. Nothing is silently overwritten: merges of one chat run one at a time, and links in a turn's `work/` are never followed.
 - **Opening files:** text, code, HTML and SVG open as plain text; images and PDFs open in the browser; anything else downloads. Nothing from a chat runs on the app's own page.
@@ -43,6 +43,7 @@ One-time setup:
    ```bash
    docker compose exec -u agent app agy login --no-browser
    ```
+   Do this while no turn, quota check or estimate is running: when the app's last agy call ends it kills every process of the `agent` user, a manual login included.
 
 Then sign in once per browser: the server prints a link with a secret token at startup.
 
@@ -125,7 +126,7 @@ A preset sets the number of participants: one per role. Applying it keeps your f
 The answer is checked against the real model, effort and role lists (unknown models, efforts, roles and files are fixed or dropped, with a warning). Nothing changes until you tick the parts you want and click *Apply selected*. Every part starts unticked, so you take only what you choose (text in your files could steer the advisor). Parts that replace your own settings say so and show your current value next to the suggested one; switching to Full agent asks first. Role prompts are shown under each participant. The check warns when a helper gets an expensive model or effort. If a round plan names participants you don't have, the card warns before you apply, and a plan that matches nobody is not applied. Applied questions and your answers go into the topic under "Questions to answer" / "Moderator's answers". An applied round plan prefills the bottom bar for each round: who speaks in which step, the round's goal as the moderator note, and the number of rounds before the first pause. File sets up to about 170k characters are pasted into the advisor's prompt (about 1× their tokens); larger ones it reads with read-only tools, which costs several times more.
 
 **Helpers** (Setup → Helpers, off by default) are cheap models working around the discussion:
-- *Scout (code / context reader):* before round 1, reads large context once and writes `context/brief.md`. Up to about 170 KB of text the files are pasted into its prompt (one call, about 1× their tokens); above that it reads them with tools (about 18×), which is pinned for everyone. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
+- *Scout (code / context reader):* before round 1, reads large context once and writes `context/brief.md`. Up to about 170 KB of text (100 KB for a Gemini Scout) the files are pasted into its prompt: one call, about 1× their tokens. Above that it reads them with tools, about 18×. The brief is then pinned for everyone. A run with *files left out* skips the Scout. It is rewritten automatically when the files change, and skipped when the files are small enough to paste.
   - *Use only the brief* runs read-only chats without file tools, which is cheapest. In testing, Gemini's input fell from about 49k to 16k tokens per turn.
 - *Round reviewer:* one call after each round.
   - *Facilitator:* lists agreements, open points and 2–3 questions; these become the next round's note.
@@ -180,7 +181,7 @@ Measured on this app's own reviews: review 2 (read-only, Scout reading all files
 - In Docker, *Paste only* turns get an empty working folder instead of a copy of the chat, and copying, merging and git work run off the server's main loop, so big files don't stall the UI.
 - The Scout brief, digest and syntheses are saved only when the turn finishes cleanly. After a timeout, crash or cancel the partial text is discarded (and the error says how much), so a truncated brief or summary never feeds later rounds.
 - Claude turns run with `--setting-sources ""`, so your personal CLAUDE.md, hooks and plugins don't leak into the discussion.
-- Prompts longer than about 800 KB are passed to agy as a file (macOS argument limit).
+- agy takes its prompt as one command-line argument, which Linux caps at 128 KiB. Prompts over 120 KB are written to a file that agy reads instead, which costs about 6× the tokens, so the estimate warns about it. The Scout and the advisor paste at most about 100 KB when they run on Gemini, to stay under the limit.
 
 ## Tests
 

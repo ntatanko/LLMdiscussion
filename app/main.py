@@ -728,7 +728,7 @@ def project_delete_file(pslug: str, path: str):
         raise HTTPException(400, "path outside the project's context/")
     if p.is_file():
         p.unlink()
-    rel = f"context/{p.name}" if not path.startswith("context/") else path
+    rel = str(p.relative_to(PJ.project_dir(pslug)))
     PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", []) if x != rel]))
     return {"ok": True}
 
@@ -791,18 +791,32 @@ SECRET_FILE = ".app-secret"
 NO_AUTH = os.environ.get("LLMD_NO_AUTH") == "1"  # local development only
 
 
+MIN_SECRET = 32
+
+
 def app_secret() -> str:
+    """The sign-in secret; made (or remade, if empty or short) as a random 43-character token."""
     import secrets
 
     f = T.THEMES_DIR / SECRET_FILE
     try:
-        return f.read_text().strip()
+        s = f.read_text().strip()
+        if len(s) >= MIN_SECRET:
+            return s
+        f.unlink()  # empty or too short to be safe: make a new one (old links stop working)
     except FileNotFoundError:
-        f.parent.mkdir(parents=True, exist_ok=True)
+        pass
+    f.parent.mkdir(parents=True, exist_ok=True)
+    try:
         fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as out:
             out.write(secrets.token_urlsafe(32))
-        return f.read_text().strip()
+    except FileExistsError:
+        pass  # another request made it first
+    s = f.read_text().strip()
+    if len(s) < MIN_SECRET:
+        raise RuntimeError(f"{f} is too short; delete it and restart")
+    return s
 
 
 def login_url() -> str:
@@ -814,7 +828,8 @@ def _authorized(request: Request) -> bool:
 
     if NO_AUTH:
         return True
-    return hmac.compare_digest(request.cookies.get(SESSION_COOKIE, ""), app_secret())
+    got = request.cookies.get(SESSION_COOKIE, "")
+    return bool(got) and hmac.compare_digest(got.encode(), app_secret().encode())
 
 
 @app.middleware("http")
@@ -826,7 +841,7 @@ async def local_only(request: Request, call_next):
         return JSONResponse({"detail": why}, status_code=403)
     token = request.query_params.get("token")
     if token is not None and request.url.path == "/" and request.method == "GET":
-        if not hmac.compare_digest(token, app_secret()):
+        if not token or not hmac.compare_digest(token.encode(), app_secret().encode()):
             return JSONResponse({"detail": "Wrong token"}, status_code=403)
         from fastapi.responses import RedirectResponse
 

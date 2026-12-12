@@ -1131,3 +1131,90 @@ def test_an_empty_answer_is_an_error(monkeypatch):
     assert tr["error"].startswith("Empty answer") and "shell command" in tr["error"]
     from app.prompts import ACCESS_TEXT
     assert "grep_search" in ACCESS_TEXT["readonly"] and "shell commands are blocked" in ACCESS_TEXT["readonly"]
+
+
+def test_short_or_empty_secret_is_replaced_and_empty_cookie_refused(tmp_themes):
+    from app.main import SESSION_COOKIE, app, app_secret
+    f = tmp_themes / ".app-secret"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("\n")  # an empty secret must not turn sign-in off
+    s = app_secret()
+    assert len(s) >= 32 and f.read_text().strip() == s
+    f.write_text("short")
+    assert len(app_secret()) >= 32
+    with TestClient(app, base_url="http://localhost") as cl:
+        cl.cookies.set(SESSION_COOKIE, "")
+        assert cl.get("/api/themes").status_code == 401
+        assert cl.get("/", params={"token": ""}).status_code == 403
+
+
+def test_files_left_out_run_starts_no_scout(monkeypatch):
+    calls = []
+    async def scout(slug):
+        calls.append(slug)
+    monkeypatch.setattr(runner, "_run_scout", scout)
+    monkeypatch.setattr(runner, "scout_needed", lambda *a: True)
+    t = T.create_theme("no-scout")
+    _run(runner._run_batch(t["slug"], 0, [], "", files="none"))
+    assert calls == []
+    _run(runner._run_batch(t["slug"], 0, [], "", files="all"))
+    assert calls == [t["slug"]]
+
+
+def test_gemini_scout_pastes_less(monkeypatch):
+    from app.helpers import scout_access
+    t = T.create_theme("scout-agy")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "f.txt").write_text("x" * 110_000)  # over agy's paste limit, under Claude's
+    t["helpers"] = {"scout": {"enabled": True, "backend": "claude"}}
+    assert scout_access(t, d) == "paste"
+    t["helpers"] = {"scout": {"enabled": True, "backend": "agy", "model": "gemini-4-carbon"}}
+    assert scout_access(t, d) == "readonly"
+
+
+def test_stage_skips_a_dangling_project_link(tmp_path, monkeypatch):
+    import app.sandbox as SB
+    src = tmp_path / "chat"
+    (src / "context").mkdir(parents=True)
+    (src / "context" / "a.md").write_text("x")
+    (src / "project").symlink_to("../.projects/gone")  # the project was deleted
+    monkeypatch.setattr(SB, "STAGE_ROOT", tmp_path / "turns")
+    monkeypatch.setattr(SB.os, "chown", lambda *a: None)
+    stage, _ = SB.prepare_stage(src, "readonly", "t1")
+    assert (stage / "context" / "a.md").exists() and not (stage / "project").exists()
+
+
+def test_sweep_repeats_until_nothing_new(monkeypatch, tmp_path):
+    import getpass
+    import os as _os
+    import app.sandbox as SB
+    me = getpass.getuser()
+    listings = [["101"], ["101", "102"], ["101", "102"]]  # 102 forked during the first pass
+    for pid in ("101", "102"):
+        (tmp_path / pid).mkdir()
+    killed = []
+    monkeypatch.setattr(SB.os, "listdir", lambda root: listings.pop(0) if listings else [])
+    monkeypatch.setattr(SB.os, "kill", lambda pid, sig: killed.append(pid))
+    assert SB.kill_user_processes(me, str(tmp_path)) == 2 and killed == [101, 102]
+
+
+def test_finished_answer_is_not_a_timeout_and_stderr_is_kept(tmp_path):
+    from app.backends.base import Backend, Event, TurnRequest
+
+    class Sh(Backend):
+        name = "claude"
+        def __init__(self, script):
+            self.script = script
+        def build_cmd(self, req, prompt_arg):
+            return ["sh", "-c", self.script], None
+        def parse_line(self, obj):
+            return [Event("done", obj["t"])] if "t" in obj else []
+    async def go(script, timeout):
+        req = TurnRequest(prompt="p", cwd=tmp_path, model="m", effort="low", access="paste", timeout_s=timeout)
+        return [e async for e in Sh(script).stream(req, set())]
+    # answered, then slow to exit past the turn timeout: still a good answer
+    evs = _run(go('echo \'{"t": "answer"}\'; sleep 4', 1))
+    assert [(e.kind, e.text) for e in evs] == [("done", "answer")]
+    # a crash keeps the CLI's last words
+    evs = _run(go("echo 'quota exceeded' >&2; exit 2", 10))
+    assert evs[-1].kind == "error" and "quota exceeded" in evs[-1].text

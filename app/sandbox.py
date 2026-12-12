@@ -165,7 +165,10 @@ STAGE_SKIP_TOP = {".git", "rounds", "chat.json"}
 def _stage_ignore(top: str):
     def ignore(d: str, names: list[str]) -> set[str]:
         skip = STAGE_SKIP_TOP if os.path.samefile(d, top) else {".git"}
-        return {n for n in names if n in skip}
+        # a link whose target is gone (e.g. a chat restored after its project was deleted)
+        # would make copytree fail the whole turn: leave it out
+        return {n for n in names if n in skip
+                or (os.path.islink(os.path.join(d, n)) and not os.path.exists(os.path.join(d, n)))}
     return ignore
 
 
@@ -305,23 +308,32 @@ _ACTIVE: dict[str, int] = {}
 _ACTIVE_LOCK = threading.Lock()
 
 
-def kill_user_processes(user: str, proc_root: str = "/proc") -> int:
-    """SIGKILL every process owned by `user`. Returns how many were killed."""
+def kill_user_processes(user: str, proc_root: str = "/proc", passes: int = 5) -> int:
+    """SIGKILL every process owned by `user`. Returns how many were killed.
+
+    Repeats the scan until a pass finds no new process (at most `passes` times), so a
+    process that forks while the first pass runs doesn't survive it.
+    """
     import pwd
 
     uid = pwd.getpwnam(user).pw_uid
-    n = 0
-    for name in os.listdir(proc_root):
-        if not name.isdigit() or int(name) == os.getpid():
-            continue
-        try:
-            if os.stat(os.path.join(proc_root, name)).st_uid != uid:
+    killed: set[int] = set()
+    for _ in range(passes):
+        new = 0
+        for name in os.listdir(proc_root):
+            if not name.isdigit() or int(name) == os.getpid() or int(name) in killed:
                 continue
-            os.kill(int(name), signal.SIGKILL)
-            n += 1
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-    return n
+            try:
+                if os.stat(os.path.join(proc_root, name)).st_uid != uid:
+                    continue
+                os.kill(int(name), signal.SIGKILL)
+                killed.add(int(name))
+                new += 1
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        if not new:
+            break
+    return len(killed)
 
 
 @contextmanager

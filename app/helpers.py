@@ -81,15 +81,22 @@ def scout_needed(theme: dict, theme_path: Path) -> bool:
 # Up to this much file text the Scout gets the files pasted (about 1x their tokens, one call)
 # instead of reading them with tools (about 18x: every tool call re-sends the conversation).
 SCOUT_PASTE_KB = 170
+# agy takes the prompt as one command-line argument (120 KB, base.MAX_ARG_PROMPT); a Gemini Scout
+# pastes less so its prompt stays under that and isn't read from a file (~6x the tokens)
+SCOUT_PASTE_KB_AGY = 100
+
+
+def scout_paste_kb(theme: dict) -> int:
+    return SCOUT_PASTE_KB_AGY if helpers(theme)["scout"]["backend"] == "agy" else SCOUT_PASTE_KB
 
 
 def scout_access(theme: dict, theme_path: Path) -> str:
-    """'paste' when all files fit in SCOUT_PASTE_KB of text, else 'readonly' (tools)."""
-    total = 0
+    """'paste' when all files fit in the Scout's paste limit, else 'readonly' (tools)."""
+    total, limit = 0, scout_paste_kb(theme) * 1024
     for f in list_files(theme["slug"]):
         if f["path"] != BRIEF:
             total += len(read_text_for_prompt(theme_path / f["path"]))
-            if total > SCOUT_PASTE_KB * 1024:
+            if total > limit:
                 return "readonly"
     return "paste"
 

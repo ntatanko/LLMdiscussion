@@ -9,7 +9,7 @@ const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marke
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
-  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files themselves. Any change they make is reverted."],
+  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are blocked; Gemini can still run a web search. Any change they make is reverted."],
   paste: ["Paste only", "Only pinned files, pasted into the prompt. No tools: fastest and most predictable."],
   full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the chat's git repo."],
 };
@@ -176,7 +176,15 @@ $("#project-dialog").addEventListener("close", async () => {
   openProject(p.slug);
 });
 
+// closing or reloading the tab still sends a pending project edit
+addEventListener("pagehide", () => {
+  const ps = pendingSave; if (!ps) return;
+  pendingSave = null; clearTimeout(ps.timer);
+  fetch(`/api/projects/${encodeURIComponent(ps.slug)}`, { method: "PUT", keepalive: true,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(ps.patch) });
+});
 async function openProject(pslug) {
+  if (pendingSave) await flushProjectSave();
   if (S.es) { S.es.close(); S.es = null; }
   S.slug = null; S.d = null; S.pslug = pslug;
   history.replaceState(null, "", `#project/${encodeURIComponent(pslug)}`);
@@ -186,9 +194,21 @@ async function openProject(pslug) {
   loadThemes();
 }
 const projectApi = (path = "") => `/api/projects/${encodeURIComponent(S.pslug)}${path}`;
+// edits are merged per project and sent after a pause; leaving the page sends them at once
+let pendingSave = null;   // { slug, patch, timer }
 function saveProject(patch) {
-  clearTimeout(S.psaveT);
-  S.psaveT = setTimeout(async () => { S.pd.project = await api("PUT", projectApi(), patch); if (patch.title) loadThemes(); }, 400);
+  if (pendingSave && pendingSave.slug !== S.pslug) flushProjectSave();
+  if (!pendingSave) pendingSave = { slug: S.pslug, patch: {} };
+  Object.assign(pendingSave.patch, patch);
+  clearTimeout(pendingSave.timer);
+  pendingSave.timer = setTimeout(flushProjectSave, 400);
+}
+async function flushProjectSave() {
+  const ps = pendingSave; if (!ps) return;
+  pendingSave = null; clearTimeout(ps.timer);
+  const saved = await api("PUT", `/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch);
+  if (S.pslug === ps.slug && S.pd) S.pd.project = saved;
+  if (ps.patch.title) loadThemes();
 }
 function renderProject() {
   const { project: p, files, chats } = S.pd;
@@ -260,6 +280,7 @@ function renderProject() {
   };
   $("#pdelete").onclick = async () => {
     if (!confirm(`Delete the project "${p.title}"? Its ${chats.length} chat(s) are kept and become ungrouped, but they lose the shared files and instructions. The project folder goes to chats/.trash.`)) return;
+    if (pendingSave) { clearTimeout(pendingSave.timer); pendingSave = null; }
     await api("DELETE", projectApi());
     S.pslug = null; await loadThemes();
     if (chats[0]) openTheme(chats[0].slug); else if (S.themes[0]) openTheme(S.themes[0].slug);
@@ -286,6 +307,7 @@ $("#new-dialog").addEventListener("close", async () => {
 });
 
 async function openTheme(slug) {
+  if (pendingSave) await flushProjectSave();
   if (S.es) { S.es.close(); S.es = null; }
   S.pslug = null; $("#project").hidden = true;
   S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
@@ -733,7 +755,7 @@ function roundNameWarn(sug, t, withParticipants) {
 }
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
-  const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context");
+  const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
   const head = `<div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
       <h2 class="grow" style="margin:0">✨ Suggest the setup</h2>
       <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${opts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>

@@ -136,7 +136,8 @@ class Backend:
         except TimeoutError:
             if proc:
                 kill_proc(proc)
-            yield Event("error", f"Timed out after {int(req.timeout_s)} s")
+            if not got_done:  # the answer was complete: a CLI slow to exit is no reason to fail it
+                yield Event("error", f"Timed out after {int(req.timeout_s)} s")
             got_done = True
         finally:
             if pfile:
@@ -147,6 +148,12 @@ class Backend:
                 procs.discard(proc)
                 # always end the whole process group: a CLI that exited may leave tool or MCP children behind
                 kill_proc(proc)
+                if proc.returncode is not None and err_task and not got_done:
+                    # the CLI died: read what it still had to say on stderr before closing the pipes
+                    try:
+                        await asyncio.wait_for(asyncio.shield(err_task), 2)
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass
                 if proc.returncode is not None:
                     _close_pipes(proc)  # the CLI is gone: anything still holding its pipes is a leftover
             if err_task:

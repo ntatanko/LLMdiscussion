@@ -319,7 +319,12 @@ def plan_order(plan: list[list[str]]) -> str:
 async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all") -> None:
     h = hub(slug)
     theme = T.load_theme(slug)
-    if await asyncio.to_thread(scout_needed, theme, T.theme_dir(slug)):
+    link = T.theme_dir(slug) / "project"
+    if link.is_symlink() and not link.exists():
+        h.publish({"type": "error", "message": "This chat's project folder is missing (deleted?): its shared "
+                   "files and instructions are left out. Use the chat's Project menu to remove or change it."})
+    # a "files left out" run reads only the transcript, so it doesn't need (or pay for) a brief
+    if files != "none" and await asyncio.to_thread(scout_needed, theme, T.theme_dir(slug)):
         try:
             await _run_scout(slug)
         except Exception as e:  # noqa: BLE001 - the discussion can go on without a brief
@@ -491,7 +496,8 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None) -> Non
     models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
     prev_path = d / A.SUGGESTION
     previous = json.loads(prev_path.read_text()) if answers and prev_path.exists() else None
-    prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous)
+    prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous,
+                                           spec["backend"])
     # like the other helpers: never spend Antigravity quota on a Claude limit
     t = await run_turn(slug, theme, _helper_participant(spec, "Advisor"), 0, prompt, access, allow_fallback=False)
     await asyncio.to_thread(enforce_access, slug, access, "advisor")
@@ -759,7 +765,8 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
         calls += 1
         sc = hs["scout"]
         pasted_scout = scout_access(theme, d) == "paste"
-        s_read = file_tok if pasted_scout else round(file_tok * SCOUT_READ)  # pasted once vs tool reads
+        scout_tok = _tool_read_tokens(theme, d, [])  # the Scout sees every file, pinned ones too
+        s_read = scout_tok if pasted_scout else round(scout_tok * SCOUT_READ)  # pasted once vs tool reads
         s_tok = s_read + (OVERHEAD["agy"] if sc["backend"] == "agy"
                           else OVERHEAD["claude_lean" if lean else "claude_full"])
         if not pasted_scout:
@@ -803,7 +810,8 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
     if overflow:
         warnings.append(f"{', '.join(sorted(overflow))}: prompt over agy's {MAX_ARG_PROMPT // 1000} KB command-line limit, "
                         f"so agy reads it from a file (~{OVERFLOW_READ:g}x the tokens). Pin fewer files for Gemini.")
-    pin_kb = sum((d / f).stat().st_size for f in theme.get("pinned", []) if (d / f).is_file()) // 1024
+    pins = [] if files == "none" else list(theme.get("pinned", [])) + T.project_pins(theme)
+    pin_kb = sum((d / f).stat().st_size for f in dict.fromkeys(pins) if (d / f).is_file()) // 1024
     if pin_kb > PIN_WARN_KB:
         warnings.append(f"Pinned files total {pin_kb} KB, pasted into every call: pin only what each round needs.")
     for fam in sorted(fams | fb_fams):

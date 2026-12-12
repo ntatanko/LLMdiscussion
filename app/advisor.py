@@ -22,6 +22,8 @@ RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came
 # chars of file text pasted into the advisor prompt (about 1x their tokens); above this it reads
 # with tools, which costs several times more (every tool call re-sends the conversation)
 PASTE_LIMIT = 170_000
+# agy takes the prompt as one command-line argument (base.MAX_ARG_PROMPT); keep room for the rest
+AGY_PASTE_LIMIT = 100_000
 DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "high"}
 ACCESS_MODES = {
     "readonly": "Hybrid: pinned files are pasted; models can open and search the other files with read-only tools.",
@@ -51,7 +53,7 @@ def _models_text(models: dict) -> str:
 
 
 def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None = None,
-                         previous: dict | None = None) -> tuple[str, str]:
+                         previous: dict | None = None, backend: str = "claude") -> tuple[str, str]:
     """Return (prompt, access). Small file sets are pasted; larger ones are read with tools."""
     d = theme_dir(theme["slug"])
     files = list_files(theme["slug"])
@@ -66,7 +68,8 @@ def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None =
                         f"{(pr.get('instructions') or '').strip() or '(none)'}\n"
                         "Suggest chat instructions that add to these; don't repeat them.\n\n")
     total = sum(len(t) for t in texts.values())
-    access = "paste" if total <= PASTE_LIMIT else "readonly"
+    limit = AGY_PASTE_LIMIT if backend == "agy" else PASTE_LIMIT
+    access = "paste" if total <= limit else "readonly"
     listing = "\n".join(f"- `{f['path']}` ({f['size']:,} bytes)" for f in files) or "(no files)"
     if access == "paste":
         body = "\n\n".join(f"### `{p}`\n{file_block(p, t)}" for p, t in texts.items() if t.strip())
