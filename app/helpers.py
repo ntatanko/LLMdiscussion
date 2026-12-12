@@ -21,7 +21,8 @@ DEFAULT_HELPERS = {
     "scout": {"enabled": False, "backend": "claude", "model": "claude-haiku-5-5", "effort": "medium",
               "max_words": 1500, "brief_only": False},
     "review": {"facilitator": False, "judge": False, "stop_on_converge": True,
-               "backend": "claude", "model": "claude-haiku-5-5", "effort": "low"},
+               # not Haiku: it mixed up what the participants can settle and what needs outside input
+               "backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"},
 }
 
 
@@ -143,16 +144,39 @@ def build_review_prompt(theme: dict, theme_path: Path, rounds: list[dict], diges
                         facilitator: bool, judge: bool) -> str:
     n = rounds[-1]["n"]
     hist = transcript(rounds, digest, theme.get("digest_upto", 0), n + 1)
-    parts = []
-    if judge:
-        parts.append("CONVERGED: yes or no. 'yes' only if another round would most likely not add anything "
-                     "important: positions have settled, remaining disagreements are clear and unlikely to move, "
-                     "and no open question needs another round.\nREASON: one short sentence.")
+    lists, verdict, questions, earlier = "", "", "", ""
     if facilitator:
-        parts.append("AGREED: up to 3 short bullets of what the participants now agree on.\n"
-                     "OPEN: up to 3 short bullets of the disagreements or gaps that still matter.\n"
-                     "QUESTIONS: 2 or 3 numbered, pointed questions for the next round that would settle the open "
-                     "points, addressed to participants by name where useful.")
+        # the lists are carried from review to review, so a point can't drop out just because nobody repeated it
+        last = next((r["review"] for r in reversed(rounds[:-1]) if r.get("review")), {})
+        rows = [f"{k.upper()}:\n{last[k]}" for k in ("open", "minor", "outside") if last.get(k)]
+        if rows:
+            earlier = ("\n## Your lists after the previous review\n" + "\n\n".join(rows) + "\n\nGo through every point: "
+                       "leave it out if the discussion has settled it since, otherwise keep it in the list where it "
+                       "belongs now. No point may disappear unsettled. Merge points about the same thing.\n")
+        lists = ("AGREED: up to 8 short bullets of the main things the participants now agree on.\n"
+                 "OPEN: the points that matter: settling them could change the answer to a question of the topic, and "
+                 "the participants can do it themselves by arguing, calculating or checking the material. Include every "
+                 "question or part of a question from the topic that nobody has answered yet (check them one by one). "
+                 "One short bullet each, most important first. Write `none` if there is nothing.\n"
+                 "MINOR: every other unsettled point: details that would not change a conclusion, and differences that "
+                 "stayed the same although the participants already discussed them in two rounds. One short bullet each, "
+                 "or `none`.\n"
+                 "OUTSIDE: every point that more discussion can't settle, because it needs a measurement, a document or "
+                 "a decision from outside (the moderator, a client, a test), or because the participants already looked "
+                 "and found no source. One short bullet each: what is missing and who can give it, or `none`.\n"
+                 "Put each point in one list only.\n")
+        questions = ("QUESTIONS: 1 to 3 numbered, pointed questions for the next round, only about points in OPEN, "
+                     "addressed to participants by name where useful. Never ask about a point in MINOR or OUTSIDE, and "
+                     "don't ask again, also not reworded, what an earlier round was asked and answered as far as it can "
+                     "be. Write `none` if OPEN is `none`.\n")
+    if judge:  # after the lists, so the verdict follows from them; before the questions, so they follow from it
+        rest = ("Points in MINOR and OUTSIDE are no reason for another round. 'no' only when OPEN has a point that "
+                "another round can really settle." if facilitator else
+                "'no' when an important point can still be settled by the participants, or an important question from "
+                "the topic is still unanswered.")
+        verdict = ("CONVERGED: yes or no. 'yes' when another round would most likely not change the conclusions: "
+                   "positions have settled, remaining disagreements are clear and unlikely to move, and what is missing "
+                   f"can only come from outside the discussion. {rest}\nREASON: one short sentence.\n")
     return f"""# Round review: {theme['title']}
 
 You are a neutral reviewer for the human moderator. You don't take a position on the topic.
@@ -162,12 +186,14 @@ You are a neutral reviewer for the human moderator. You don't take a position on
 
 ## Discussion so far (latest round is {n})
 {hist}
-
+{earlier}
 ## Output
-Reply with exactly these labelled sections and nothing else:
+Reply with exactly these labelled sections and nothing else. Keep the labels in English; write the rest in the language of the discussion.
 
-{chr(10).join(parts)}
-"""
+{lists}{verdict}{questions}"""
+
+
+_LABELS = "CONVERGED|REASON|AGREED|OPEN|MINOR|OUTSIDE|QUESTIONS"
 
 
 def parse_review(text: str) -> dict:
@@ -180,12 +206,27 @@ def parse_review(text: str) -> dict:
         out["reason"] = m.group(1).strip().strip("*").strip()
 
     def section(name: str) -> str:
-        m = re.search(rf"{name}:\s*(.*?)(?=\n\s*\**(?:CONVERGED|REASON|AGREED|OPEN|QUESTIONS):|\Z)", text, re.S)
-        return m.group(1).strip() if m else ""
+        m = re.search(rf"^[#*\s]*{name}:\**\s*(.*?)(?=\n[#*\s]*(?:{_LABELS}):|\Z)", text, re.S | re.M)
+        v = m.group(1).strip() if m else ""
+        return "" if re.fullmatch(r"[-*\d.`\s]*none[`.*\s]*", v, re.I) else v
 
-    for key in ("agreed", "open", "questions"):
+    for key in ("agreed", "open", "minor", "outside", "questions"):
         v = section(key.upper())
         if v:
             out[key] = v
+    note = next_note(out)
+    if note:
+        out["next_note"] = note
     return out
 
+
+def next_note(review: dict) -> str:
+    """The Facilitator's input for the next round: its questions, and the whole open list, so that the
+    points it asked nothing about stay in view. Empty when there is nothing left to ask."""
+    if not review.get("questions"):
+        return ""
+    note = "Facilitator's questions for this round:\n" + review["questions"]
+    if review.get("open"):
+        note += ("\n\nAll points still open (answer the questions first; settle any other point here that is "
+                 "yours, and don't repeat what is settled):\n" + review["open"])
+    return note

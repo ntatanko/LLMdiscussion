@@ -1231,7 +1231,7 @@ function advisorCard(t) {
       <button class="link" id="adv-radd" ${(sug.rounds || []).length >= 20 ? "disabled" : ""}>+ Add round</button>
       <label class="inline adv-pause">Pause for your decision after <input type="number" id="adv-pause" min="1" max="10" value="${sug.pause_after || 1}"> round(s)</label>
       <p class="warn-note" id="adv-round-warn" ${roundNameWarn(sug, t, false) ? "" : "hidden"}>⚠ ${esc(roundNameWarn(sug, t, false))}</p>
-      <p class="muted">‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
+      <p class="muted">The number of rounds is an estimate: after each round the Round reviewer (if on) says whether another one would help. ‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
   const helperText = (sc, rv) => `<ul class="adv-list">
       <li>Scout: ${sc.enabled ? `on · ${esc(modelLabel(sc.backend, sc.model))} · ${esc(sc.effort)} · ${sc.max_words} words${sc.brief_only ? " · participants use only the brief" : ""}` : "off"}</li>
       <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`;
@@ -1350,7 +1350,7 @@ function helpersCard(t) {
       <div>
         <b>Round reviewer</b> <span class="muted">(one cheap call after each round)</span>
         <label class="inline saver" style="margin-top:6px"><input type="checkbox" data-helper="review.facilitator" ${rv.facilitator ? "checked" : ""}>
-          Facilitator: lists agreements, open points and 2–3 questions; they become the next round's note</label>
+          Facilitator: keeps the list of agreements, open points and points that need outside input; asks up to 3 questions, which become the next round's note together with the open points</label>
         <label class="inline saver"><input type="checkbox" data-helper="review.judge" ${rv.judge ? "checked" : ""}>
           Convergence judge: says whether another round would add anything</label>
         <label class="inline saver" style="padding-left:22px"><input type="checkbox" data-helper="review.stop_on_converge" ${rv.stop_on_converge ? "checked" : ""} ${rv.judge ? "" : "disabled"}>
@@ -1370,7 +1370,9 @@ function reviewBox(r) {
   return `<div class="review">
     ${v && v.converged != null ? `<div><span class="badge ${v.converged ? "conv-yes" : "conv-no"}">${v.converged ? "converged" : "not converged"}</span> ${esc(v.reason || "")}</div>` : ""}
     ${v?.agreed ? `<div class="rv-sec"><b>Agreed</b>${md(v.agreed)}</div>` : ""}
-    ${v?.open ? `<div class="rv-sec"><b>Open</b>${md(v.open)}</div>` : ""}
+    ${v?.open ? `<div class="rv-sec"><b>Open: the participants can still settle these</b>${md(v.open)}</div>` : ""}
+    ${v?.minor ? `<div class="rv-sec"><b>Minor: would not change a conclusion</b>${md(v.minor)}</div>` : ""}
+    ${v?.outside ? `<div class="rv-sec"><b>Needs input from outside: more rounds won't settle these</b>${md(v.outside)}</div>` : ""}
     ${v?.questions ? `<div class="rv-sec"><b>Questions for the next round</b>${md(v.questions)}</div>` : ""}
     ${r.stopped_early ? `<div class="warnline" style="padding:0">Stopped early: the judge found the discussion converged (${r.stopped_early} planned round${r.stopped_early > 1 ? "s" : ""} skipped).</div>` : ""}
     ${v ? `<div class="muted">Review by ${esc(v.by || "")} · ${tokText(v.usage || {})}</div>` : ""}
@@ -1519,6 +1521,23 @@ function editTurn(n, tid) {
 }
 
 // ----- decision bar -----
+// Where the discussion stands: the suggested plan, and what the Round reviewer found after the last round.
+function standing(t, nR) {
+  const v = S.d.rounds[nR - 1]?.review, planned = t.suggested_rounds?.length || 0, done = nR - (t.suggested_from || 0);
+  const count = (s) => (s || "").split("\n").filter((l) => /^([-*•]|\d+[.)])\s/.test(l)).length;
+  const pts = (n) => `${n} point${n === 1 ? "" : "s"}`;
+  const out = [];
+  if (planned && done >= 0) out.push(done < planned ? `Suggested plan: round ${done + 1} of ${planned} is next.`
+    : `The suggested plan (${planned} round${planned === 1 ? "" : "s"}) is done${done > planned ? `, plus ${done - planned} more` : ""}.`);
+  if (v) {
+    const open = count(v.open), outside = count(v.outside);
+    if (v.converged === true) out.push("The judge finds the discussion converged: another round will probably repeat it. You can write the result now.");
+    else if (v.converged === false) out.push(`Not converged yet${open ? `: ${pts(open)} the participants can still settle` : ""}.`);
+    else if (open) out.push(`${pts(open)} still open.`);
+    if (outside) out.push(`${pts(outside)} need${outside === 1 ? "s" : ""} your input or data from outside: answer in the note if you can.`);
+  }
+  return out.length ? `<div class="dec-row muted" id="standing">${esc(out.join(" "))}</div>` : "";
+}
 function renderDecision() {
   const el = $("#decision"), t = S.d.theme;
   if (S.d.busy) {
@@ -1546,9 +1565,11 @@ function renderDecision() {
   }
   const steps = planSteps();
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
-  const lastQ = S.d.rounds[nR - 1]?.review?.questions;
+  const lastV = S.d.rounds[nR - 1]?.review;
+  // once the judge says "converged" its questions stay in the review box: prefilling them would only prolong the discussion
+  const lastQ = lastV && lastV.converged !== true && (lastV.next_note || (lastV.questions && "Facilitator's questions for this round:\n" + lastV.questions));
   if (lastQ && !S.dec.noteTouched && !S.dec.note && S.dec.prefilledFor !== nR) {
-    S.dec.note = "Facilitator's questions for this round:\n" + lastQ;  // editable suggestion
+    S.dec.note = lastQ;  // editable suggestion
     S.dec.prefilledFor = nR;
   }
   if (sr && S.dec.sugFor !== nR) {
@@ -1583,6 +1604,7 @@ function renderDecision() {
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
+      ${nR ? standing(t, nR) : ""}
       <div class="dec-row">
         <div class="dec-label">Round plan</div>
         <div class="plan">

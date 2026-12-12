@@ -545,8 +545,8 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
             T.save_round(slug, rnd)
             h.publish({"type": "round_end", "round": rnd})
             break
-        if review and review.get("questions") and helpers(T.load_theme(slug))["review"]["facilitator"]:
-            next_note, note_source = "Facilitator's questions for this round:\n" + review["questions"], "facilitator"
+        if review and review.get("next_note") and helpers(T.load_theme(slug))["review"]["facilitator"]:
+            next_note, note_source = review["next_note"], "facilitator"
 
 
 def _require_ok(h: Hub, t: dict, what: str) -> None:

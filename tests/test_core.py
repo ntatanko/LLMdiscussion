@@ -302,6 +302,32 @@ def test_parse_review():
     assert parse_review("CONVERGED: no\nREASON: x")["converged"] is False
 
 
+def test_review_lists_what_is_open_and_stops_asking_when_nothing_is():
+    from app.helpers import parse_review
+
+    r = parse_review("AGREED:\n- A\n**OPEN:**\n- B\n- C\n\n## OUTSIDE:\n* the client's rate\nQUESTIONS:\n1. Why B?\nCONVERGED: no\nREASON: B.")
+    assert r["open"] == "- B\n- C" and r["outside"] == "* the client's rate" and r["questions"] == "1. Why B?"
+    assert "1. Why B?" in r["next_note"] and "- C" in r["next_note"] and "rate" not in r["next_note"]
+    assert r["converged"] is False and r["reason"] == "B."
+    for none in ("none", "- none", "`none`", "None."):
+        r = parse_review(f"OPEN:\n{none}\nOUTSIDE:\n- x\nQUESTIONS: {none}\nCONVERGED: yes\nREASON: done")
+        assert not {"open", "questions", "next_note"} & r.keys() and r["outside"] == "- x"
+
+
+def test_the_facilitator_gets_its_earlier_lists_back():
+    from app.helpers import build_review_prompt
+
+    t = T.create_theme("ledger")
+    rounds = [{"n": n, "order": "sequential", "turns": [turn("A", "x")]} for n in (1, 2, 3)]
+    args = (t, T.theme_dir(t["slug"]), rounds, None)
+    assert "previous review" not in build_review_prompt(*args, True, True)
+    rounds[0]["review"] = {"open": "- ECC", "minor": "- OTP", "outside": "- rate"}  # the review of round 2 failed: the last one counts
+    p = build_review_prompt(*args, True, True)
+    assert "OPEN:\n- ECC" in p and "MINOR:\n- OTP" in p and "OUTSIDE:\n- rate" in p and p.index("CONVERGED: yes or no") < p.index("QUESTIONS: 1 to 3")
+    judge = build_review_prompt(*args, False, True)
+    assert "- ECC" not in judge and "QUESTIONS:" not in judge
+
+
 def test_scout_needed(tmp_themes):
     from app.helpers import BRIEF, files_signature, scout_needed
 
@@ -350,7 +376,7 @@ def test_reviewer_feeds_questions_and_stops_early(monkeypatch):
     rounds = T.load_rounds(t["slug"])
     assert [r["n"] for r in rounds] == [1, 2]            # stopped after the judge said yes in round 2
     assert rounds[0]["note"] == "first note" and "note_source" not in rounds[0]
-    assert rounds[1]["note_source"] == "facilitator" and "Q1?" in rounds[1]["note"]
+    assert rounds[1]["note_source"] == "facilitator" and "Q1?" in rounds[1]["note"] and "- o" in rounds[1]["note"]
     assert rounds[1]["stopped_early"] == 3 and rounds[1]["review"]["converged"] is True
     assert any("Q1?" in p for p in be.calls if not p.startswith("# Round review"))  # participants saw it
 

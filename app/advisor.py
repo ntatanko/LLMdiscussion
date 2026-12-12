@@ -185,8 +185,8 @@ With `web_search` true, Claude and Gemini participants can search the web in eve
 
 ### Helpers (cheap models around the discussion)
 - Scout: before round 1 reads large context once and writes a pinned brief, so participants don't explore the files every turn. Worth it when the files are large (more than about {sv['auto_paste_kb']} KB of text); pointless for small ones. `brief_only` = participants get only the brief, no files and no tools (cheapest). Nobody can then check a claim against the files, a Fact-checker included: leave it off when claims must be checked.
-- Round reviewer, after each round: `facilitator` lists agreements, open points and 2–3 questions that become the next round's note; `judge` says whether another round would add anything, and with `stop_on_converge` stops a multi-round run early.
-- Helpers should use cheap models (e.g. claude-haiku-5-5 or a low-cost Gemini) at low or medium effort.
+- Round reviewer, after each round: `facilitator` keeps the list of agreements, open points and points that need outside input, and asks up to 3 questions that become the next round's note; `judge` says whether another round would add anything, and with `stop_on_converge` stops a multi-round run early.
+- Helpers should use cheap models at low or medium effort: claude-haiku-5-5 or a low-cost Gemini for the Scout, claude-sonnet-5-5 at low for the Round reviewer (it steers the next rounds, and weaker models misjudge what is still open).
 
 ### What reading files with tools costs
 Every tool call re-sends the whole conversation, so in read-only or full access a model reading files spends far more than their size: about 3–4× the files' tokens per participant in its first round (less later), and about 18× for a Scout that reads everything. Measured: ~65k tokens of files → ~250k input per participant, ~1.2M for the Scout. Pasting (pinned files, or paste-only) costs the text once per call. Count this in the cost note.
@@ -196,7 +196,8 @@ agy (Gemini) gets its prompt as one command-line argument, capped at about 120 K
 lean_system (short system prompt for Claude; keep true unless the task is coding inside the files), auto_paste_kb (paste all files when their text is at most this many KB), auto_digest (compress old rounds), digest_threshold (tokens), keep_rounds (last N rounds kept word for word).
 
 ### Rounds
-Each round has a plan of steps: participants in the same step answer in parallel (independently); later steps see earlier answers. Parallel first rounds give independent views; sequential rounds let them respond to each other. A Fact-checker or Judge usually goes in the last step. A participant can appear only once per round: for a revision after criticism, add another round. `pause_after` is how many rounds run before the moderator decides again; rounds that run without a pause share one plan and goal, so use more than 1 only when consecutive rounds are the same.
+Each round has a plan of steps: participants in the same step answer in parallel (independently); later steps see earlier answers. Parallel first rounds give independent views; sequential rounds let them respond to each other. A Fact-checker or Judge usually goes in the last step. A participant can appear only once per round: for a revision after criticism, add another round.
+How many rounds: plan as many as the discussion questions need, not a token one or two. Count the stages: independent views; criticism; answers and revision; a last check of the revised version, with final positions. Whatever is new in the last round (a cost estimate, a rebuttal, a changed number) is never checked by anybody, so don't let a main result appear there for the first time. A plan with criticism usually needs 3 rounds; with more than about 5 discussion questions, or several deliverables, 3 to 5, each goal naming the questions it must close. A simple question can do with 1 or 2. Every discussion question must be covered by some round's goal. The plan is an estimate: the moderator can stop earlier or go on, and the Round reviewer tells what is still open and when more rounds add nothing. With any plan of 2 or more rounds suggest both `facilitator` and `judge`: together they are one call per round. In `why.rounds` say what each round closes and what may still be open at the end. `pause_after` is how many rounds run before the moderator decides again; rounds that run without a pause share one plan and goal, so use more than 1 only when consecutive rounds are the same.
 
 ## Answer format
 Answer with ONE JSON object in a ```json fenced block, nothing else after it:
@@ -220,11 +221,11 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
   "pause_after": 1,
   "helpers": {{
     "scout": {{"enabled": false, "backend": "claude", "model": "claude-haiku-5-5", "effort": "medium", "max_words": 1500, "brief_only": false}},
-    "review": {{"facilitator": false, "judge": false, "stop_on_converge": true, "backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}}
+    "review": {{"facilitator": false, "judge": false, "stop_on_converge": true, "backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"}}
   }},
   "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": {DEFAULT_SAVERS['digest_threshold']}, "keep_rounds": 2}},
   "synthesis": {{"template": "summary | decision | actions", "by": "participant name"}},
-  "why": {{"panel": "why these participants, models and efforts", "rounds": "why this round plan", "helpers": "why these helpers", "access": "why this access, pinning and web search", "cost": "rough cost: calls per round and which are expensive"}}
+  "why": {{"panel": "why these participants, models and efforts", "rounds": "why this many rounds, what each one closes, what may need an extra one", "helpers": "why these helpers", "access": "why this access, pinning and web search", "cost": "rough cost: calls per round and which are expensive"}}
 }}
 ```
 2 to 6 participants, unique names. Don't modify any file.
