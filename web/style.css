@@ -155,7 +155,7 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 
 /* decision bar */
 /* the bottom bar is a card like the answers above it: rounded, bordered, accent edge on top */
-#decision { overflow-y: hidden; scrollbar-gutter: stable; background: var(--bg); padding: 8px 32px 14px; position: relative; z-index: 1; }
+#decision { overflow-y: auto; max-height: 80vh; flex-shrink: 0; scrollbar-gutter: stable; background: var(--bg); padding: 8px 32px 14px; position: relative; z-index: 1; }
 .dec, .dec-min { background: var(--dock); border: 1px solid var(--border); border-top: 3px solid color-mix(in srgb, var(--accent) 70%, transparent); border-radius: var(--radius); box-shadow: var(--dock-shadow); }
 #decision:empty { display: none; }
 .dec { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 0; max-width: 1320px; margin: 0 auto; position: relative; padding: 16px 20px 18px; box-sizing: border-box; }
@@ -168,7 +168,7 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 button.big { padding: 8px 22px; font-size: 15px; }
 .dec .num { width: 70px; }
 .dec select { width: auto; }
-.dec textarea { min-height: 38px; }
+.dec textarea { min-height: 64px; max-height: 40vh; font-size: 14px; line-height: 1.5; }
 .running-bar { display: flex; align-items: center; gap: 12px; }
 
 /* outputs */

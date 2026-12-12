@@ -1597,7 +1597,7 @@ function renderDecision() {
       ${newFiles.length ? `<div class="dec-row muted">New for round ${nR + 1}: ${newFiles.map((p) => `<span class="mono">${esc(p)}</span>${t.pinned.includes(p) ? " (pinned)" : ""}`).join(", ")}</div>` : ""}
       <div class="dec-row">
         <div class="dec-label">Moderator note <span style="font-weight:400">(optional)</span></div>
-        <textarea id="note" rows="2" placeholder="e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
+        <textarea id="note" rows="3" placeholder="e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
       </div>
       <div class="dec-row row">
         <button class="primary big" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
@@ -1631,7 +1631,10 @@ function renderDecision() {
     </div>
     <button class="link dec-toggle corner" id="dec-toggle" title="Minimize this bar to one line">▾ Minimize</button>
   </div>`;
-  $("#note").oninput = (e) => { S.dec.note = e.target.value; S.dec.noteTouched = true; };
+  // as tall as its text, up to the max-height in style.css; it only grows, so a size you dragged stays
+  const note = $("#note"), fitNote = () => { if (note.scrollHeight > note.clientHeight) note.style.height = `${note.scrollHeight + 2}px`; };
+  fitNote();
+  note.oninput = () => { S.dec.note = note.value; S.dec.noteTouched = true; fitNote(); };
   $("#nrounds").oninput = (e) => { S.dec.rounds = Math.max(1, +e.target.value || 1); loadEstimate(); };
   $("#dec-files").onchange = (e) => { S.dec.files = e.target.value; loadEstimate(); };
   loadEstimate();
@@ -1665,16 +1668,16 @@ function renderDecision() {
   if ($("#undigest")) $("#undigest").onclick = async () => { await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/digest`); await refresh(); renderAll(); };
 }
 
-// Ask before a big run (more than RUN_CONFIRM_CALLS model calls) or one with a quota warning.
+// Ask before a big run (more than RUN_CONFIRM_CALLS model calls).
 const RUN_CONFIRM_CALLS = 20;
 async function runNow() {
   const e = S.est?.data;
   if (!e && !confirm("The estimate for this run isn't ready yet, so its size is unknown. Run anyway?")) return;
-  if (e && (e.calls > RUN_CONFIRM_CALLS || e.warnings.length)) {
+  if (e && e.calls > RUN_CONFIRM_CALLS) {  // the warnings are already shown above the Run button
     const cl = claudeCallsText(e);
     const lines = [`This run makes ${e.calls} model calls (~${Math.round(e.input_tokens / 1000)}k input tokens).`];
     if (cl) lines.push(`Claude: ${cl}.`);
-    const msg = [...lines, ...e.warnings.map((w) => `⚠ ${w}`), "", "Run it?"].join("\n");
+    const msg = [...lines, "", "Run it?"].join("\n");
     if (!confirm(msg)) return;
   }
   await flushSave();

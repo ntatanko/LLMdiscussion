@@ -48,7 +48,7 @@ DEFAULT_SAVERS = {
     "lean_system": True,       # short discussion system prompt for Claude instead of the coding-agent one
     "auto_paste_kb": 30,       # paste all context files when their text totals at most this (0 = off)
     "auto_digest": True,       # compress older rounds automatically
-    "digest_threshold": 8000,  # ...when the undigested transcript exceeds this many tokens (approx.)
+    "digest_threshold": 30_000,  # ...when the undigested transcript exceeds this many tokens (approx.)
     "keep_rounds": 2,          # ...always keeping the last N rounds word-for-word
     "digest_model": {"backend": "claude", "model": "claude-haiku-5-5", "effort": "low"},
 }

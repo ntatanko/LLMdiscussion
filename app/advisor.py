@@ -222,7 +222,7 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
     "scout": {{"enabled": false, "backend": "claude", "model": "claude-haiku-5-5", "effort": "medium", "max_words": 1500, "brief_only": false}},
     "review": {{"facilitator": false, "judge": false, "stop_on_converge": true, "backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}}
   }},
-  "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": 8000, "keep_rounds": 2}},
+  "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": {DEFAULT_SAVERS['digest_threshold']}, "keep_rounds": 2}},
   "synthesis": {{"template": "summary | decision | actions", "by": "participant name"}},
   "why": {{"panel": "why these participants, models and efforts", "rounds": "why this round plan", "helpers": "why these helpers", "access": "why this access, pinning and web search", "cost": "rough cost: calls per round and which are expensive"}}
 }}

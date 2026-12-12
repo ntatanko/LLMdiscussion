@@ -712,6 +712,12 @@ def test_fallback_quota_warning_uses_the_chat_limit(monkeypatch):
     assert runner.estimate(t, 1, plan)["warnings"] == []
     t["fallback_max_used"] = 60
     assert "your 60% limit" in runner.estimate(t, 1, plan)["warnings"][0]
+    # two Claude models at the limit: still one warning
+    t["participants"].append({**t["participants"][0], "id": "second", "name": "Second", "model": "claude-sonnet-5-5"})
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [
+        {"models": ["Claude Opus 5.5", "Claude Sonnet 5.5"], "buckets": [{"remaining": 0.12}]}]})
+    e = runner.estimate(t, 1, [*plan, ["second"]])
+    assert len(e["quota"]) == 2 and len(e["warnings"]) == 1 and "88% used" in e["warnings"][0]
 
 
 def test_stage_skips_app_records_and_merge_refuses_links(tmp_path, monkeypatch):
@@ -1632,6 +1638,7 @@ def test_big_and_binary_files_are_not_read_whole(tmp_path):
 def test_estimate_counts_helpers_and_plays_digests_through(monkeypatch):
     t = T.create_theme("est-helpers")
     t["helpers"] = {"review": {"judge": True, "backend": "agy", "model": "gemini-4-hydrogen", "effort": "low"}}
+    t["token_savers"] = {"digest_threshold": 8000}
     plan = [[p["id"]] for p in t["participants"]]
     T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("A", "word " * 8000)]})  # ~10k tokens
     monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [

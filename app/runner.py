@@ -1021,6 +1021,7 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
     pin_kb = sum(f["size"] for f in T.list_files(slug) if f["path"] in pins) // 1024
     if pin_kb > PIN_WARN_KB:
         warnings.append(f"Pinned files total {pin_kb} KB, pasted into every call: pin only what each round needs.")
+    fb_over = []  # fallback models at the chat's limit: one warning for all of them
     for fam in sorted(fams | fb_fams):
         used = family_used_pct(usage, fam)
         if used is None:
@@ -1029,9 +1030,10 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
         if fam in fams and used >= QUOTA_WARN_PCT:
             warnings.append(f"Antigravity quota for {fam} ({'participant' if fam in panel_fams else 'helper'}) is {used}% used")
         if fam in fb_fams and used >= fb_max:
-            # same rule as _fallback_plan: at the chat's limit the fallback is refused
-            warnings.append(f"Antigravity quota for {fam} is {used}% used: at your {fb_max}% limit, "
-                            "so a Claude limit will stop the run instead of falling back")
+            fb_over.append(used)
+    if fb_over:  # same rule as _fallback_plan: at the chat's limit the fallback is refused
+        warnings.append(f"Antigravity quota for Claude models is {max(fb_over)}% used: at your {fb_max}% limit, "
+                        "so a Claude limit will stop the run instead of falling back")
     return {"calls": calls, "input_tokens": sum(by_backend.values()), "by_backend": by_backend,
             "per_participant": [{k: v for k, v in p.items() if k not in ("base", "bytes")} for p in per.values()],
             "helpers": extra, "avg_answer_tokens": avg, "tool_reads": access in ("readonly", "full"),
