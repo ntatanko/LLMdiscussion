@@ -994,6 +994,13 @@ function roundNameWarn(sug, t, withParticipants) {
     ? `None of these names match ${withParticipants ? "the suggested" : "your current"} participants: tick Participants too, or the plan can't be applied.`
     : `No participant named ${miss.join(", ")}: they'd be left out of the plan.`;
 }
+// Ticks of the suggestion's parts. Everything suggested starts ticked, except what is already applied;
+// your own ticks are kept while the page redraws, until another suggestion arrives.
+function advTicks() {
+  const key = `${S.slug}|${S.sug?.at || ""}`;
+  if (S.advTick?.key !== key) S.advTick = { key, own: {} };
+  return S.advTick.own;
+}
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
   const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
@@ -1008,9 +1015,9 @@ function advisorCard(t) {
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
   const applied = new Set(sug.applied || []);
-  // nothing starts ticked: tick what you want to take
+  const own = advTicks(), ticked = (part) => own[part] ?? !applied.has(part);
   const box = (part, body, whyKey) => `<div class="adv-sec">
-      <label class="inline adv-part"><input type="checkbox" data-part="${part}"><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
+      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${ticked(part) ? "checked" : ""} ${busy ? "disabled" : ""}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
       ${body}${whyKey ? why(whyKey) : ""}</div>`;
   const cur = (html) => `<p class="adv-cur"><span class="muted">Now:</span> ${html}</p>`;
   const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
@@ -1091,9 +1098,10 @@ function wireAdvisor() {
     const msg = roundNameWarn(S.sug, S.d.theme, !!document.querySelector('[data-part="participants"]')?.checked);
     w.hidden = !msg; w.textContent = msg ? `⚠ ${msg}` : "";
   };
-  boxes().forEach((b) => b.addEventListener("change", warnRounds)); warnRounds();
-  $("#adv-all").onclick = () => { boxes().forEach((b) => { b.checked = true; }); warnRounds(); };
-  $("#adv-none").onclick = () => { boxes().forEach((b) => { b.checked = false; }); warnRounds(); };
+  const keep = () => { boxes().forEach((b) => { advTicks()[b.dataset.part] = b.checked; }); warnRounds(); };
+  boxes().forEach((b) => b.addEventListener("change", keep)); warnRounds();
+  $("#adv-all").onclick = () => { boxes().forEach((b) => { b.checked = true; }); keep(); };
+  $("#adv-none").onclick = () => { boxes().forEach((b) => { b.checked = false; }); keep(); };
   $("#adv-apply").onclick = async () => {
     const parts = boxes().filter((b) => b.checked).map((b) => b.dataset.part);
     if (!parts.length) return;
@@ -1102,6 +1110,7 @@ function wireAdvisor() {
       && !confirm("Switch to Full agent? Models can then write files in work/ and run commands (agy also with internet).")) return;
     await flushSave();
     S.d.theme = await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggestion/apply`, { parts, answers: answers() });
+    parts.forEach((p) => delete advTicks()[p]);  // applied now, so no longer ticked
     if (parts.includes("participants") || parts.includes("rounds")) { S.plan = null; delete S.dec.sugFor; }
     await refresh(); renderSetup(); renderDecision();
   };
