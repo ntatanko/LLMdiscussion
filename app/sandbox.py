@@ -236,19 +236,51 @@ def _who(name: str) -> str:
 MERGE_MAX_BYTES = 50 * 1024 * 1024  # larger drafts are not copied back from a turn
 
 
+def _in_git(rel: str) -> bool:
+    return any(part.lower() == ".git" for part in Path(rel).parts)  # lower: macOS ignores case
+
+
+def _free_name(real: Path, rel: str, who: str, h: str) -> Path:
+    """Where to keep a conflicting draft: <name>.<who><ext>, then -2, -3... An earlier copy is never
+    overwritten, unless it has the same content. If the draft's folder is a file here, the path is flattened."""
+    target = real / rel
+    if any((real / up).exists() and not (real / up).is_dir() for up in Path(rel).parents):
+        target = real / rel.replace("/", "__")
+    i = 1
+    while True:
+        alt = target.with_name(f"{target.stem}.{who}{'' if i == 1 else f'-{i}'}{target.suffix}")
+        if not os.path.lexists(alt) or (alt.is_file() and _hash(alt) == h):
+            return alt
+        i += 1
+
+
 def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> dict:
     """Three-way merge of one turn's work/ into the chat's work/, against the state at turn start.
 
     - A file this turn changed is copied back if nobody else changed it meanwhile;
-      otherwise it is saved next to it as <name>.<who><ext> and reported as a conflict.
+      otherwise it is saved next to it as <name>.<who><ext> (then -2, -3...) and reported as a conflict.
     - A file this turn deleted is deleted only if nobody else changed it meanwhile.
     So parallel turns can't silently overwrite each other's drafts.
     """
     report: dict = {"written": [], "deleted": [], "conflicts": [], "too_big": []}
     now = _work_hashes(work)
+    # deletions first, so a draft can replace a file by a folder of the same name (and back)
+    for rel, h0 in sorted(baseline.items()):
+        if rel not in now and not _in_git(rel):
+            target = real / rel
+            if target.is_file() and _hash(target) == h0:
+                target.unlink()
+                report["deleted"].append(f"work/{rel}")
+                for up in target.relative_to(real).parents:  # folders this turn emptied and removed
+                    if str(up) == "." or (work / up).is_dir() or any((real / up).iterdir()):
+                        break
+                    (real / up).rmdir()
     for rel, h in sorted(now.items()):
         if baseline.get(rel) == h:
             continue  # untouched by this turn
+        if _in_git(rel):  # a planted .git (hooks, config) must not reach the real folder
+            report.setdefault("refused", []).append(f"work/{rel}")
+            continue
         if (work / rel).stat().st_size > MERGE_MAX_BYTES:
             report["too_big"].append(f"work/{rel}")  # a runaway draft must not fill the disk
             continue
@@ -256,25 +288,21 @@ def merge_work(work: Path, real: Path, baseline: dict[str, str], who: str) -> di
         cur = _hash(target) if target.is_file() else None
         if cur == h:
             continue  # the same content is already there
-        if cur == baseline.get(rel):  # unchanged since the turn started (or still absent)
+        # a folder where this file goes, or a file where its folder goes
+        clash = target.is_dir() or any((real / up).exists() and not (real / up).is_dir() for up in Path(rel).parents)
+        if cur == baseline.get(rel) and not clash:  # unchanged since the turn started (or still absent)
             try:
                 _copy_from_stage(work, rel, target)
             except OSError:
                 continue  # swapped for a link or removed meanwhile: skip it
             report["written"].append(f"work/{rel}")
         else:
-            alt = target.with_name(f"{target.stem}.{_who(who)}{target.suffix}")
+            alt = _free_name(real, rel, _who(who), h)
             try:
                 _copy_from_stage(work, rel, alt)
             except OSError:
                 continue
             report["conflicts"].append(f"work/{rel} → work/{alt.relative_to(real)}")
-    for rel, h0 in sorted(baseline.items()):
-        if rel not in now:
-            target = real / rel
-            if target.is_file() and _hash(target) == h0:
-                target.unlink()
-                report["deleted"].append(f"work/{rel}")
     return report
 
 
@@ -305,6 +333,7 @@ def finish_stage(stage: Path, dst: Path, access: str, baseline: dict[str, str] |
 # API between turns. So when a backend user has no call running any more, every process
 # of that user is killed. Counted per user: parallel turns of the same CLI share a uid.
 _ACTIVE: dict[str, int] = {}
+_SWEEP_DUE: set[str] = set()  # a turn ended while another call of that user was still running
 _ACTIVE_LOCK = threading.Lock()
 
 
@@ -337,8 +366,12 @@ def kill_user_processes(user: str, proc_root: str = "/proc", passes: int = 5) ->
 
 
 @contextmanager
-def agent_session(backend: str):
-    """Wrap every run of a CLI as its backend user (turns, `agy models`, `agy usage`)."""
+def agent_session(backend: str, sweep: bool = True):
+    """Wrap every run of a CLI as its backend user (turns, `agy models`, `agy usage`).
+
+    sweep=False for the short `agy models` / `agy usage` calls: no model runs in them, so they leave
+    nothing behind, and a sweep after the 5-minute quota check would kill an `agy login` in progress.
+    """
     if not SANDBOX:
         yield
         return
@@ -349,7 +382,10 @@ def agent_session(backend: str):
     finally:
         with _ACTIVE_LOCK:  # held while killing: no new call of this user can start meanwhile
             _ACTIVE[backend] -= 1
-            if _ACTIVE[backend] == 0:
+            if sweep:
+                _SWEEP_DUE.add(backend)
+            if _ACTIVE[backend] == 0 and backend in _SWEEP_DUE:
+                _SWEEP_DUE.discard(backend)
                 n = kill_user_processes(USERS[backend])
                 if n:
                     print(f"killed {n} leftover {backend} process(es) of user {USERS[backend]}", flush=True)

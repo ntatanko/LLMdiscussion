@@ -1,7 +1,7 @@
 "use strict";
 
 const S = { catalog: null, themes: [], slug: null, d: null, tab: "setup", es: null, live: {}, saveT: null,
-  plan: null, dec: { note: "", rounds: 1, pin: true }, finished: {} };
+  nav: 0, plan: null, dec: { note: "", rounds: 1, pin: true }, finished: {} };
 const MAXP = 6;
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -14,7 +14,7 @@ const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marke
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
-  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are blocked; Gemini can still run a web search. Any change they make is reverted."],
+  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are refused by the CLIs; Gemini can still run a web search. Any change they make is reverted. Only Docker also enforces this at the OS level."],
   paste: ["Paste only", "Only pinned files, pasted into the prompt. No tools: fastest and most predictable."],
   full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the chat's git repo."],
 };
@@ -191,11 +191,14 @@ addEventListener("pagehide", () => {
   if (cs) { clearTimeout(S.saveT); send(`/api/themes/${encodeURIComponent(cs.slug)}`, cs.patch); }
 });
 async function openProject(pslug) {
+  const nav = ++S.nav;
   await flushAll();
+  // load first, switch after: until then the old page stays whole, so an edit in it can't hit the new one
+  const pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
+  if (nav !== S.nav) return;  // another page was opened meanwhile
   if (S.es) { S.es.close(); S.es = null; }
-  S.slug = null; S.d = null; S.pslug = pslug;
+  S.slug = null; S.d = null; S.pslug = pslug; S.pd = pd;
   history.replaceState(null, "", `#project/${encodeURIComponent(pslug)}`);
-  S.pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
   $("#empty").hidden = true; $("#theme").hidden = true; $("#project").hidden = false;
   renderProject();
   loadThemes();
@@ -216,6 +219,10 @@ async function flushProjectSave() {
   const saved = await api("PUT", `/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch);
   if (S.pslug === ps.slug && S.pd) S.pd.project = saved;
   if (ps.patch.title) loadThemes();
+}
+async function reloadProject(pslug) {
+  const pd = await api("GET", `/api/projects/${encodeURIComponent(pslug)}`);
+  if (S.pslug === pslug) { S.pd = pd; renderProject(); }
 }
 function renderProject() {
   const { project: p, files, chats } = S.pd;
@@ -263,7 +270,7 @@ function renderProject() {
     if (!fl?.length) return;
     const fd = new FormData(); for (const f of fl) fd.append("files", f);
     await api("POST", projectApi("/files"), fd);
-    S.pd = await api("GET", projectApi()); renderProject();
+    await reloadProject(p.slug);
   };
   drop.onclick = () => fin.click(); fin.onchange = () => up(fin.files);
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
@@ -271,19 +278,20 @@ function renderProject() {
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); up(e.dataTransfer.files); };
   document.querySelectorAll("[data-ppin]").forEach((c) => c.onchange = async () => {
     const pinned = new Set(S.pd.project.pinned || []); c.checked ? pinned.add(c.dataset.ppin) : pinned.delete(c.dataset.ppin);
-    S.pd.project = await api("PUT", projectApi(), { pinned: [...pinned] });
+    const saved = await api("PUT", projectApi(), { pinned: [...pinned] });
+    if (S.pslug === p.slug) S.pd.project = saved;
   });
   document.querySelectorAll("[data-pdel]").forEach((b) => b.onclick = async () => {
-    if (!confirm(`Delete ${b.dataset.pdel} from the project? Every chat in it loses this file.`)) return;
+    if (!confirm(`Delete ${b.dataset.pdel} from the project? Every chat in it loses this file. It is moved to chats/.trash/project-files.`)) return;
     await api("DELETE", projectApi(`/files?path=${encodeURIComponent(b.dataset.pdel)}`));
-    S.pd = await api("GET", projectApi()); renderProject();
+    await reloadProject(p.slug);
   });
   document.querySelectorAll("[data-open]").forEach((a) => a.onclick = (e) => { e.preventDefault(); openTheme(a.dataset.open); });
   $("#pnew-chat").onclick = () => newChatDialog(S.pslug);
   if ($("#padd-chat")) $("#padd-chat").onchange = async (e) => {
     if (!e.target.value) return;
     await api("PUT", `/api/themes/${encodeURIComponent(e.target.value)}/project`, { project: S.pslug });
-    S.pd = await api("GET", projectApi()); await loadThemes(); renderProject();
+    await loadThemes(); await reloadProject(p.slug);
   };
   $("#pdelete").onclick = async () => {
     if (!confirm(`Delete the project "${p.title}"? Its ${chats.length} chat(s) are kept and become ungrouped, but they lose the shared files and instructions. The project folder goes to chats/.trash.`)) return;
@@ -314,13 +322,17 @@ $("#new-dialog").addEventListener("close", async () => {
 });
 
 async function openTheme(slug) {
+  const nav = ++S.nav;
   await flushAll();
+  const [d, sug] = await loadChat(slug);  // load first, switch after (see openProject)
+  if (nav !== S.nav) return;  // another chat or project was opened meanwhile
   S.advAnswers = null;
   if (S.es) { S.es.close(); S.es = null; }
   S.pslug = null; $("#project").hidden = true;
   S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
   history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
-  await refresh();
+  refreshDone = ++refreshN; S.d = d; S.sug = sug;
+  for (const l of S.d.live) S.live[l.turn_id] = l;
   if (!S.d.rounds.length && S.tab === "discussion") S.tab = "setup";
   else if (S.d.rounds.length && S.tab === "setup" && S.d.theme.status !== "idle") S.tab = "discussion";
   connect();
@@ -328,9 +340,19 @@ async function openTheme(slug) {
   loadThemes();
 }
 
+function loadChat(slug) {
+  const s = encodeURIComponent(slug);
+  return Promise.all([api("GET", `/api/themes/${s}`), api("GET", `/api/themes/${s}/suggestion`)]);
+}
+// S.nav counts page changes and refreshN requests: an answer that arrives after the user moved on,
+// or after a newer answer, is dropped instead of drawn over the current chat.
+let refreshN = 0, refreshDone = 0;
 async function refresh() {
-  const slug = encodeURIComponent(S.slug);
-  [S.d, S.sug] = await Promise.all([api("GET", `/api/themes/${slug}`), api("GET", `/api/themes/${slug}/suggestion`)]);
+  if (!S.slug) return;
+  const was = S.slug, n = ++refreshN;
+  const [d, sug] = await loadChat(was);
+  if (S.slug !== was || n < refreshDone) return;
+  refreshDone = n; S.d = d; S.sug = sug;
   for (const l of S.d.live) S.live[l.turn_id] = l;
 }
 
@@ -338,7 +360,10 @@ async function refresh() {
 function connect() {
   const es = new EventSource(`/api/themes/${encodeURIComponent(S.slug)}/events`);
   S.es = es;
+  // after an await: is this still the open chat's stream? (if not, there is nothing to draw)
+  const reload = async () => { await refresh(); return S.es === es && !!S.d; };
   es.onmessage = async (m) => {
+    if (S.es !== es) return;
     const ev = JSON.parse(m.data);
     switch (ev.type) {
       case "hello":
@@ -365,22 +390,24 @@ function connect() {
         break;
       }
       case "suggestion":
-        await refresh(); S.advAnswers = null; renderSetup();
+        if (!await reload()) break;
+        S.advAnswers = null; renderSetup();
         break;
       case "turn_end":
         delete S.live[ev.turn.id];
         // in a parallel step the round is saved only when the whole step ends: keep the answer visible
         if (ev.round > 0) S.finished[ev.turn.id] = { ...ev.turn, _round: ev.round };
-        await refresh(); renderDiscussion(); renderDecision();
+        if (await reload()) { renderDiscussion(); renderDecision(); }
         break;
       case "round_start": case "round_end":
-        await refresh(); renderDiscussion();
+        if (await reload()) renderDiscussion();
         break;
       case "output":
-        await refresh(); renderOutputs();
+        if (await reload()) renderOutputs();
         break;
       case "status":
-        await refresh(); renderAll(); loadThemes();
+        if (await reload()) renderAll();
+        loadThemes();
         if (ev.status !== "running") loadQuota(true);  // a round just used quota
         break;
       case "error":
@@ -906,7 +933,7 @@ function helpersCard(t) {
           <label class="inline">max <input type="number" class="num" data-helper="scout.max_words" min="200" step="100" value="${sc.max_words}"> words</label>
         </div>
         <label class="inline saver" style="margin-top:6px"><input type="checkbox" data-helper="scout.brief_only" ${sc.brief_only ? "checked" : ""}>
-          Participants use only the brief (no file tools) <span class="muted">· cheapest; add a Fact-checker if claims need checking against the files</span></label>
+          Participants use only the brief (no file tools) <span class="muted">· cheapest; nobody, a Fact-checker included, can then check claims against the files</span></label>
         ${status ? `<p class="muted">${esc(status)}${slog ? ` Last brief: ${esc(slog.by)}, ${kt(slog.usage?.input_tokens)} in · ${kt(slog.usage?.output_tokens)} out.` : ""}</p>` : ""}
         <button id="scout-run" ${S.d.busy ? "disabled" : ""}>${briefExists ? "Rewrite brief now" : "Run scout now"}</button>
       </div>
@@ -1044,7 +1071,7 @@ function turnCard(r, t) {
     </div>
     ${t.tools?.length ? `<div class="tools" title="${esc(t.tools.join("\n"))}">⚙ ${t.tools.length} tool call${t.tools.length > 1 ? "s" : ""}</div>` : ""}
     ${t.error ? `<div class="err">⚠ ${t.text && !t.edited ? "Cut off: " : ""}${esc(t.error)}</div>` : ""}
-    ${fc}${fcx}${t.work_not_merged ? `<div class="warnline">This turn failed, so its changes to work/ were not kept.</div>` : ""}${t.files_too_big?.length ? `<div class="warnline">Not copied back (over 50 MB): ${esc(t.files_too_big.join(", "))}</div>` : ""}
+    ${fc}${fcx}${t.work_not_merged ? `<div class="warnline">This turn failed, so its changes to work/ were not kept.</div>` : ""}${t.files_too_big?.length ? `<div class="warnline">Not copied back (over 50 MB): ${esc(t.files_too_big.join(", "))}</div>` : ""}${t.files_refused?.length ? `<div class="warnline">Refused (a .git folder in work/): ${esc(t.files_refused.join(", "))}</div>` : ""}
     <div class="body ${long ? "collapsed" : ""}">${md(t.text)}</div>
     <div class="turn-foot">
       <span>${toks}</span>${u.wall_s ? `<span>${u.wall_s}s</span>` : ""}
@@ -1362,7 +1389,7 @@ $("#delete-dialog").addEventListener("close", async () => {
   if (S.pending?.slug === S.slug) { clearTimeout(S.saveT); S.pending = null; }  // the chat is going away
   await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}`);
   if (S.es) { S.es.close(); S.es = null; }
-  S.slug = null; S.d = null;
+  S.slug = null; S.d = null; S.nav++;
   history.replaceState(null, "", location.pathname);
   await loadThemes();
   if (S.themes[0]) openTheme(S.themes[0].slug); else renderAll();

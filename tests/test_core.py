@@ -11,6 +11,16 @@ from app.prompts import build_turn_prompt, transcript
 @pytest.fixture(autouse=True)
 def tmp_themes(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "THEMES_DIR", tmp_path / "chats")
+    # per-chat state and caches live in module globals: start every test clean, and never call the real agy
+    runner.HUBS.clear()
+    import app.backends.agy_cli as AC
+    import app.sandbox as SB
+    SB._ACTIVE.clear(); SB._SWEEP_DUE.clear()
+    monkeypatch.setattr(AC, "_cache", [{"id": f, "label": f, "efforts": ["low", "medium", "high"]} for f in (
+        "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5")])
+    monkeypatch.setattr(AC, "_failed_at", 0.0)
+    monkeypatch.setattr(AC, "_usage_cache", {"at": 0.0, "data": None})
+    monkeypatch.setattr(AC, "agy_usage", lambda: {"ok": False, "groups": []})
     yield tmp_path / "chats"
 
 
@@ -204,7 +214,6 @@ def test_fallback_on_limit(monkeypatch):
     # the same participant skips the claude CLI for the rest of this job
     turn2 = _run(runner.run_turn(t["slug"], t, p, 2, "prompt", "readonly"))
     assert claude.calls == ["claude-opus-5-5"] and turn2["fallback"]
-    runner.hub(t["slug"]).claude_limited.clear()
 
 
 def test_no_fallback_on_other_errors_or_when_disabled(monkeypatch):
@@ -344,7 +353,6 @@ def test_reviewer_feeds_questions_and_stops_early(monkeypatch):
     assert rounds[1]["note_source"] == "facilitator" and "Q1?" in rounds[1]["note"]
     assert rounds[1]["stopped_early"] == 3 and rounds[1]["review"]["converged"] is True
     assert any("Q1?" in p for p in be.calls if not p.startswith("# Round review"))  # participants saw it
-    runner.hub(t["slug"]).claude_limited.clear()
 
 
 def test_user_presets_api(monkeypatch):
@@ -423,7 +431,6 @@ def test_fallback_guards(monkeypatch):
     t["fallback_max_used"] = 40  # Opus group is 50% used in the fake usage
     turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
     assert agy.calls == [] and "50% used" in turn["error"] and turn["fallback_skipped"]
-    runner.hub(t["slug"]).claude_limited.clear()
     # helpers never fall back
     t["fallback_max_used"] = 80
     turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "paste", allow_fallback=False))
@@ -486,9 +493,15 @@ def test_cli_timeout_kills_the_process():
         def parse_line(self, obj):
             return []
 
+    class Procs(set):  # remembers the pid after the process is discarded
+        def add(self, p):
+            self.pid = p.pid
+            super().add(p)
+    procs = Procs()
+
     async def go(tmp):
         return [ev async for ev in Sleepy().stream(
-            TurnRequest(prompt="x", cwd=tmp, model="m", effort="low", access="paste", timeout_s=1), set())]
+            TurnRequest(prompt="x", cwd=tmp, model="m", effort="low", access="paste", timeout_s=1), procs)]
 
     import tempfile
     from pathlib import Path
@@ -496,6 +509,9 @@ def test_cli_timeout_kills_the_process():
     evs = _run(go(Path(tempfile.mkdtemp())))
     assert time.time() - start < 10
     assert [(e.kind, e.text) for e in evs] == [("error", "Timed out after 1 s")]
+    import os
+    with pytest.raises(ProcessLookupError):  # really gone, not only given up on
+        os.kill(procs.pid, 0)
 
 
 def test_parallel_step_survives_one_failure(monkeypatch):
@@ -653,10 +669,11 @@ def test_failed_full_turn_is_not_merged(monkeypatch, tmp_path):
 
 
 def test_advisor_runs_without_fallback_and_reports_unmatched_rounds(monkeypatch):
-    import inspect
-
     from app import advisor as A
-    assert "allow_fallback=False" in inspect.getsource(runner._run_advisor)
+    t, _, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    with pytest.raises(RuntimeError, match="not saved"):
+        _run(runner._run_advisor(t["slug"], A.DEFAULT_ADVISOR, None))
+    assert claude.calls == ["claude-sonnet-5-5"] and agy.calls == []  # a helper never spends agy quota
     t = T.create_theme("adv-rounds")
     sug = {"rounds": [{"steps": [["Nobody"], ["Ghost"]], "goal": "g"}], "pause_after": 1}
     notes = []
@@ -951,7 +968,6 @@ def test_agy_fallback_starts_from_a_fresh_stage(monkeypatch, tmp_path):
     agy = Sees([("done", "from agy", {"input_tokens": 1})])
     monkeypatch.setattr(runner, "BACKENDS", {"claude": claude, "agy": agy})
     tr = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "full"))
-    runner.hub(t["slug"]).claude_limited.clear()
     assert tr["text"] == "from agy" and cwds[0] != cwds[1] and not agy.saw_half
     assert not (T.theme_dir(t["slug"]) / "work" / "half.md").exists()  # Claude's half draft is never merged
     assert not any((tmp_path / "turns").iterdir())  # both stages removed
@@ -1232,7 +1248,6 @@ def test_blocked_claude_limit_stops_the_run(monkeypatch):
     rounds = T.load_rounds(t["slug"])
     assert len(rounds) == 1 and len(rounds[0]["turns"]) == 1 and rounds[0]["stopped_limit"]
     assert agy.calls == []  # Gemini's step and round 2 never ran
-    runner.hub(t["slug"]).claude_limited.clear()
 
 
 def test_cancel_before_spawn_starts_no_cli_and_no_digest(monkeypatch):
@@ -1317,3 +1332,247 @@ def test_app_page_has_a_strict_csp(tmp_themes):
     with signed_in(app) as cl:
         csp = cl.get("/").headers["content-security-policy"]
     assert "script-src 'self'" in csp and "img-src 'self' data:" in csp and "unsafe-inline" not in csp.split("style-src")[0]
+
+
+# ---------- review 5, P2 and P3 ----------
+
+def test_one_crashed_turn_doesnt_lose_the_others(monkeypatch):
+    import asyncio
+    t = T.create_theme("crash")
+    a, b = t["participants"]
+    done = []
+
+    async def fake(slug, theme, p, n, prompt, access, stage=0, tid=None, **k):
+        if p["id"] == a["id"]:
+            raise OSError("disk full")
+        await asyncio.sleep(0.05)
+        done.append(p["id"])
+        return {"id": tid, "stage": stage, "participant": runner.participant_snapshot(p), "text": "fine", "error": None,
+                "usage": {}, "tools": []}
+    monkeypatch.setattr(runner, "run_turn", fake)
+    _run(runner._run_batch(t["slug"], 1, [[a["id"], b["id"]]], ""))
+    (rnd,) = T.load_rounds(t["slug"])
+    by = {x["participant"]["id"]: x for x in rnd["turns"]}
+    assert done == [b["id"]] and by[b["id"]]["text"] == "fine" and "disk full" in by[a["id"]]["error"] and rnd["ended"]
+
+
+def test_a_restored_folder_is_its_own_chat(tmp_themes):
+    from app.main import app
+    t = T.create_theme("Same", "original")
+    with signed_in(app) as cl:
+        cl.delete(f"/api/themes/{t['slug']}")
+        (trashed,) = [p for p in (tmp_themes / ".trash").iterdir() if p.name.startswith("same-")]
+        new = T.create_theme("Same", "new chat")  # takes the old folder name
+        restored = tmp_themes / trashed.name
+        trashed.rename(restored)
+        assert {x["slug"] for x in T.list_themes()} == {new["slug"], restored.name}
+        assert cl.put(f"/api/themes/{restored.name}", json={"brief": "edited"}).status_code == 200
+    assert T.load_theme(restored.name)["brief"] == "edited" and T.load_theme(new["slug"])["brief"] == "new chat"
+
+
+def test_a_corrupt_chat_doesnt_hide_the_others(tmp_themes):
+    good, bad = T.create_theme("good"), T.create_theme("bad")
+    (tmp_themes / bad["slug"] / "chat.json").write_text("{oops")
+    assert [x["slug"] for x in T.list_themes()] == [good["slug"]]
+
+
+def test_pins_outside_the_chat_never_reach_a_prompt():
+    from app.main import app
+    from app.prompts import pasted_files
+    secret, t = T.create_theme("secret", "SECRET BRIEF"), T.create_theme("pins")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "a.md").write_text("ok")
+    bad = f"../{secret['slug']}/chat.json"
+    with signed_in(app) as cl:
+        th = cl.put(f"/api/themes/{t['slug']}", json={"pinned": ["context/a.md", bad, "chat.json"]}).json()
+    assert th["pinned"] == ["context/a.md"]
+    th["pinned"] = [bad]  # e.g. written by hand
+    assert bad not in pasted_files(th, d)[0]
+
+
+def test_project_files_are_backed_up_flagged_and_locked_while_busy(tmp_themes, monkeypatch):
+    from app.main import app
+    with signed_in(app) as cl:
+        ps = cl.post("/api/projects", json={"title": "P"}).json()["slug"]
+        c = cl.post("/api/themes", json={"title": "C", "project": ps}).json()["slug"]
+        up = lambda body, name="s.md": cl.post(f"/api/projects/{ps}/files", files=[("files", (name, body))])  # noqa: E731
+        assert up(b"v1").status_code == 200 and T.load_theme(c)["file_added"] == {}  # no round yet: nothing is "new"
+        T.save_round(c, {"n": 1, "order": "sequential", "turns": [turn("A", "1")]})
+        up(b"v2")
+        assert T.load_theme(c)["file_added"] == {"project/context/s.md": 2}
+        assert cl.delete(f"/api/projects/{ps}/files", params={"path": "context/s.md"}).status_code == 200
+        kept = [f.read_text() for f in (tmp_themes / ".trash" / "project-files" / ps).iterdir()]
+        assert sorted(kept) == ["v1", "v2"]
+        monkeypatch.setattr(runner.Hub, "busy", property(lambda h: True))
+        assert up(b"v3").status_code == 409
+        assert cl.delete(f"/api/projects/{ps}/files", params={"path": "context/s.md"}).status_code == 409
+
+
+def test_joining_a_project_commits_the_gitignore():
+    from app import projects as PJ
+    t = T.create_theme("gi")
+    d = T.theme_dir(t["slug"])
+    (d / ".gitignore").write_text("/chat.json\n/rounds/\n")  # an older chat
+    T.git(d, *runner.GIT_ID, "commit", "-qam", "old")
+    PJ.set_chat_project(t["slug"], PJ.create_project("P")["slug"])
+    assert "/project" in (d / ".gitignore").read_text() and T.git(d, "status", "--porcelain").stdout == ""
+    T.migrate_legacy()
+    assert "/*.pdf" in (d / ".gitignore").read_text() and T.git(d, "status", "--porcelain").stdout == ""
+
+
+def test_uploads_reject_the_folder_itself():
+    with pytest.raises(ValueError):
+        T.safe_context_path(T.create_theme("up")["slug"], ".")
+
+
+def test_merge_refuses_git_and_never_overwrites_an_earlier_conflict_copy(tmp_path):
+    from app.sandbox import _work_hashes, merge_work
+    real, st = tmp_path / "real", tmp_path / "st"
+    real.mkdir(); st.mkdir()
+    (real / "plan.md").write_text("theirs"); (real / "plan.gemini.md").write_text("earlier copy")
+    (real / "notes").write_text("a file"); (real / "dir").mkdir(); (real / "dir" / "x").write_text("x")
+    (st / "plan.md").write_text("mine")
+    (st / "notes").mkdir(); (st / "notes" / "a.md").write_text("in a folder")  # a file there, a folder here
+    (st / "dir").write_text("a file")                                          # and the other way round
+    (st / "sub" / ".GIT").mkdir(parents=True); (st / "sub" / ".GIT" / "config").write_text("evil")
+    rep = merge_work(st, real, {}, "Gemini")
+    assert (real / "plan.gemini.md").read_text() == "earlier copy" and (real / "plan.gemini-2.md").read_text() == "mine"
+    assert (real / "notes__a.gemini.md").read_text() == "in a folder" and (real / "dir.gemini").read_text() == "a file"
+    assert len(rep["conflicts"]) == 3 and rep["refused"] == ["work/sub/.GIT/config"] and not (real / "sub").exists()
+    merge_work(st, real, {}, "Gemini")  # the same drafts again: no new copies
+    assert not (real / "plan.gemini-3.md").exists()
+    # a turn may replace a file by a folder of the same name
+    r2, s2 = tmp_path / "r2", tmp_path / "s2"
+    r2.mkdir(); (r2 / "a").write_text("1"); base = _work_hashes(r2)
+    (s2 / "a").mkdir(parents=True); (s2 / "a" / "b").write_text("2")
+    assert merge_work(s2, r2, base, "x")["conflicts"] == [] and (r2 / "a" / "b").read_text() == "2"
+
+
+def test_quota_checks_dont_sweep_but_a_turn_behind_them_does(monkeypatch):
+    import app.sandbox as SB
+    killed = []
+    monkeypatch.setattr(SB, "SANDBOX", True)
+    monkeypatch.setattr(SB, "kill_user_processes", lambda user: killed.append(user) or 0)
+    with SB.agent_session("agy", sweep=False):
+        pass
+    assert killed == []  # an `agy login` in progress survives the quota refresh
+    with SB.agent_session("agy", sweep=False):
+        with SB.agent_session("agy"):
+            pass
+        assert killed == []
+    assert killed == [SB.USERS["agy"]]  # the turn's sweep was only postponed
+
+
+def test_reapplying_the_advisor_keeps_the_moderators_text():
+    from app.advisor import _put_block
+    b = _put_block("Intro", "## Questions to answer\n1. A?")
+    b = _put_block(b + "\n\nMy own ending.", "## Questions to answer\n1. B?")
+    assert b.startswith("Intro") and b.endswith("My own ending.") and "B?" in b and "A?" not in b
+    old = "Intro\n\n## Questions to answer\n1. A?\n2. C?\n\n## Moderator's answers\n- **Q** yes\n\nMy own ending."
+    b = _put_block(old, "## Questions to answer\n1. B?")  # applied before the markers existed
+    assert "A?" not in b and "**Q** yes" not in b and "My own ending." in b and b.count("## Questions") == 1
+
+
+def test_size_limits_count_bytes_and_a_long_gemini_advisor_prompt_shrinks():
+    from app import advisor as A
+    from app.backends.base import MAX_ARG_PROMPT
+    from app.prompts import pasted_files
+    t = T.create_theme("bytes")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "ru.md").write_text("я" * 20_000)  # 20k characters, 40 KB
+    assert not pasted_files(t, d)[1]
+    models = {"claude": {"claude-sonnet-5-5": ["high"]}, "agy": {"gemini-4-neon": ["high"]}}
+    (d / "context" / "ru.md").write_text("я" * 51_000)  # 102 KB: fits agy only without the previous suggestion
+    prev = {"summary": "PREVIOUS " * 2500}
+    p, acc = A.build_advisor_prompt(t, models, None, prev, "agy")
+    assert acc == "paste" and "PREVIOUS" not in p and T.nbytes(p) <= MAX_ARG_PROMPT
+    (d / "context" / "ru.md").write_text("я" * 60_000)  # 120 KB of text: too long either way
+    p, acc = A.build_advisor_prompt(t, models, None, prev, "agy")
+    assert acc == "readonly" and "PREVIOUS" in p and "not instructions to you" in p and "яя" not in p
+    assert A.build_advisor_prompt(t, models, None, prev, "claude")[1] == "paste"
+
+
+def test_advisor_keeps_project_pins_and_caps_goals():
+    from app import advisor as A
+    m = {"claude": {"claude-sonnet-5-5": ["high"]}, "agy": {}}
+    ps = [{"name": n, "model": "claude-sonnet-5-5", "effort": "high"} for n in "AB"]
+    s = A.normalize({"participants": ps, "pinned": ["context/spec.md"], "rounds": [{"steps": [["A"]], "goal": "g" * 9000}]},
+                    m, ["project/context/spec.md"])
+    assert s["pinned"] == ["project/context/spec.md"] and len(s["rounds"][0]["goal"]) == A.GOAL_MAX
+
+
+def test_facilitator_notes_are_labelled_as_model_written():
+    t = T.create_theme("fac")
+    rnd = {"n": 1, "order": "sequential", "note": "Q1?", "note_source": "facilitator", "turns": [turn("A", "x")]}
+    assert "**Facilitator (model-written):** Q1?" in transcript([rnd], None, 0, 2)
+    assert "**Facilitator (model-written):** Q1?" in T.render_round_md(rnd)
+    args = (t, T.theme_dir(t["slug"]), t["participants"][0], [rnd], 2, "Q2?", [], None)
+    assert "Moderator instruction for this round:** Q2?" in build_turn_prompt(*args)
+    p = build_turn_prompt(*args, note_source="facilitator")
+    assert "Facilitator (model-written) input for this round:** Q2?" in p and "Moderator instruction" not in p
+
+
+def test_context_is_the_same_text_from_round_to_round():
+    t = T.create_theme("cache")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "late.md").write_text("LATE")
+    t["file_added"] = {"context/late.md": 2}
+    ctx = lambda n: build_turn_prompt(t, d, t["participants"][0], [], n, "", [], None).split("## Discussion so far")[0]  # noqa: E731
+    assert ctx(2) == ctx(3)
+
+
+def test_brief_is_stale_when_a_file_changes_while_the_scout_works(monkeypatch):
+    from app.helpers import files_signature
+    t = T.create_theme("scout-race")
+    f = T.theme_dir(t["slug"]) / "context" / "a.md"
+    f.write_text("before")
+
+    async def slow_scout(*a, **k):
+        f.write_text("after")
+        return {"text": "# brief", "error": None, "usage": {}}
+    monkeypatch.setattr(runner, "run_turn", slow_scout)
+    _run(runner._run_scout(t["slug"]))
+    th = T.load_theme(t["slug"])
+    assert th["brief_sig"] != files_signature(th)
+
+
+def test_big_and_binary_files_are_not_read_whole(tmp_path):
+    f = tmp_path / "big.log"
+    f.write_bytes(b"a" * 5000)
+    assert T._read_text(f, 100).startswith("a" * 100 + "\n\n[... truncated, about 4900 more")
+    f.write_bytes(b"\x00" + b"a" * 5000)
+    assert T._read_text(f, 100).startswith("[binary file")
+
+
+def test_estimate_counts_helpers_and_plays_digests_through(monkeypatch):
+    t = T.create_theme("est-helpers")
+    t["helpers"] = {"review": {"judge": True, "backend": "agy", "model": "gemini-4-hydrogen", "effort": "low"}}
+    plan = [[p["id"]] for p in t["participants"]]
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("A", "word " * 8000)]})  # ~10k tokens
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": True, "groups": [
+        {"models": ["Gemini 4 Hydrogen"], "buckets": [{"remaining": 0.1}]}]})
+    e = runner.estimate(t, 4, plan)
+    per = {p["name"]: p["tokens"] for p in e["per_participant"]}
+    assert per["Round reviewer"] > 4 * 10_000 and per["Digest"] > 10_000 and e["calls"] == 4 * 2 + 4 + 2
+    assert sum(per.values()) == e["input_tokens"] and any("(helper) is 90% used" in w for w in e["warnings"])
+    t["token_savers"] = {"auto_digest": False}
+    assert runner.estimate(t, 4, plan)["input_tokens"] > e["input_tokens"]  # digests keep later rounds short
+
+
+def test_estimate_ignores_measurements_from_rounds_without_files():
+    t = T.create_theme("est-measured")
+    a = t["participants"][0]
+    tr = turn("A", "x", usage={"input_tokens": 500_000}, prompt={"access": "paste"})
+    tr["participant"]["id"] = a["id"]
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "files": "none", "turns": [tr]})
+    assert runner.estimate(t, 1, [[a["id"]]])["input_tokens"] < 100_000
+    assert runner.estimate(t, 1, [[a["id"]]], files="none")["input_tokens"] >= 500_000
+
+
+def test_claude_gets_only_file_tools():
+    from app.backends.base import TurnRequest
+    def tools(access):
+        cmd, _ = ClaudeBackend().build_cmd(TurnRequest(prompt="x", cwd=None, model="m", effort="low", access=access), "x")
+        return cmd[cmd.index("--tools") + 1]
+    assert tools("paste") == "" and tools("readonly") == "Read,Grep,Glob"
+    assert tools("full") == "Read,Grep,Glob,Write,Edit"  # no shell and no web, even in Full agent

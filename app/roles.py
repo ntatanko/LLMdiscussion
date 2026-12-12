@@ -124,10 +124,12 @@ ROLES: dict[str, dict] = {
 PRESETS: dict[str, dict] = {
     "proposer_critic": {"label": "Proposer / Critic", "roles": ["proposer", "critic"]},
     "experts": {"label": "Two domain experts", "roles": ["expert_a", "expert_b"]},
-    "debate": {"label": "Debate: pro / con / judge", "roles": ["pro", "con", "judge"]},
+    "debate": {"label": "Debate: pro / con / judge", "roles": ["pro", "con", "judge"],
+               "plan": [[0], [1], [2]]},  # in turn, so each side can rebut the other within the round
     "proposal_checked": {"label": "Proposer / Critic / Fact-checker", "roles": ["proposer", "critic", "fact_checker"]},
     "author_reviewer_judge": {"label": "Author / Reviewer / Judge", "roles": ["author", "reviewer", "judge"]},
-    "design_review": {"label": "Author / Red team / Security / Cost", "roles": ["author", "red_team", "security", "cost_perf"]},
+    "design_review": {"label": "Author / Red team / Security / Cost", "roles": ["author", "red_team", "security", "cost_perf"],
+                      "plan": [[0], [1, 2, 3]]},  # three independent reviews of the author's version
     # the setup used for the app's own code reviews: two independent passes, then a check of both
     "code_review": {"label": "Code review: Reviewer ‖ Red team → Fact-checker",
                     "roles": ["reviewer", "red_team", "fact_checker"], "plan": [[0, 1], [2]]},

@@ -51,6 +51,24 @@ GITIGNORE = """# app-owned files: never snapshotted or reverted
 """
 
 
+class NotFound(KeyError):
+    """No such chat, project or preset (HTTP 404). Its own class, so a KeyError from a bug isn't a 404."""
+
+
+def ignore_path(d: Path, line: str) -> None:
+    """Add a line to a chat's .gitignore and commit it: an uncommitted change there would be
+    undone by the revert after a read-only turn."""
+    gi = d / ".gitignore"
+    if not gi.exists():
+        return
+    if line not in gi.read_text().split():
+        gi.write_text(gi.read_text().rstrip("\n") + f"\n{line}\n")
+    if git(d, "status", "--porcelain", "--", ".gitignore").stdout.strip():
+        git(d, "add", ".gitignore")
+        git(d, "-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost",
+            "commit", "-qm", "Update .gitignore", "--", ".gitignore")
+
+
 def migrate_legacy() -> None:
     """Move pre-rename data: themes/ -> chats/, theme.json -> chat.json."""
     old = THEMES_DIR.parent / "themes"
@@ -65,17 +83,14 @@ def migrate_legacy() -> None:
             old.rmdir()
     if THEMES_DIR.is_dir():
         for p in THEMES_DIR.iterdir():
-            gi = p / ".gitignore"
-            if gi.exists() and "/*.pdf" not in gi.read_text():
-                gi.write_text(gi.read_text().replace("/action-items.md\n", "/action-items.md\n/*.pdf\n"))
-                git(p, "add", ".gitignore")  # commit it, or a read-only revert would undo it
-                git(p, "-c", "user.name=LLM Discussion", "-c", "user.email=llm-discussion@localhost",
-                    "commit", "-qm", "Ignore exported PDFs", "--", ".gitignore")
             if (p / "theme.json").exists() and not (p / META).exists():
                 (p / "theme.json").rename(p / META)
                 gi = p / ".gitignore"
                 if gi.exists():
                     gi.write_text(gi.read_text().replace("/theme.json", "/chat.json"))
+            ignore_path(p, "/*.pdf")
+            if (p / "project").is_symlink():
+                ignore_path(p, "/project")
 
 
 def slugify(title: str) -> str:
@@ -87,7 +102,7 @@ def slugify(title: str) -> str:
 def theme_dir(slug: str) -> Path:
     d = (THEMES_DIR / slug).resolve()
     if d.parent != THEMES_DIR.resolve() or not (d / META).exists():
-        raise KeyError(slug)
+        raise NotFound(slug)
     return d
 
 
@@ -154,7 +169,10 @@ def trash_theme(slug: str) -> Path:
 
 
 def load_theme(slug: str) -> dict:
-    return json.loads((theme_dir(slug) / META).read_text())
+    d = theme_dir(slug)
+    # the folder name is the chat's id: a folder restored or copied under another name must not
+    # write into the chat it came from
+    return json.loads((d / META).read_text()) | {"slug": d.name}
 
 
 # chat.json is written by API routes (thread pool) and by running jobs (event loop). Each
@@ -186,6 +204,15 @@ def update_theme(slug: str, change) -> dict:
         return theme
 
 
+_WARNED: set[str] = set()
+
+
+def warn_once(msg: str) -> None:
+    if msg not in _WARNED:
+        _WARNED.add(msg)
+        print(f"warning: {msg}", flush=True)
+
+
 def list_themes() -> list[dict]:
     out = []
     if not THEMES_DIR.exists():
@@ -193,10 +220,13 @@ def list_themes() -> list[dict]:
     for p in sorted(THEMES_DIR.iterdir()):
         f = p / META
         if f.exists():
-            t = json.loads(f.read_text())
-            out.append({"slug": t["slug"], "title": t["title"], "status": t["status"],
-                        "created": t.get("created", ""), "rounds": len(list_round_numbers(p)),
-                        "project": t.get("project")})
+            try:
+                t = json.loads(f.read_text())
+                out.append({"slug": p.name, "title": t["title"], "status": t["status"],
+                            "created": t.get("created", ""), "rounds": len(list_round_numbers(p)),
+                            "project": t.get("project")})
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                warn_once(f"chat {p.name} left out of the list: {META} is not readable ({type(e).__name__}: {e})")
     out.sort(key=lambda t: t["created"], reverse=True)
     return out
 
@@ -257,10 +287,15 @@ def cut_off(t: dict) -> bool:
     return bool(t.get("text") and t.get("error") and not t.get("edited"))
 
 
+def note_author(rnd: dict) -> str:
+    """Who wrote a round's note. A model-written one must not pass for the moderator's word."""
+    return "Facilitator (model-written)" if rnd.get("note_source") == "facilitator" else "Moderator"
+
+
 def render_round_md(rnd: dict) -> str:
     lines = [f"# Round {rnd['n']} ({rnd['order']})", ""]
     if rnd.get("note"):
-        lines += [f"> **Moderator:** {rnd['note']}", ""]
+        lines += [f"> **{note_author(rnd)}:** {rnd['note']}", ""]
     for t in rnd["turns"]:
         p = t["participant"]
         flag = (" — *dropped*" if t.get("dropped") else " — *edited by moderator*" if t.get("edited")
@@ -283,7 +318,7 @@ def render_round_md(rnd: dict) -> str:
 def safe_context_path(slug: str, rel: str) -> Path:
     base = (theme_dir(slug) / "context").resolve()
     p = (base / rel).resolve()
-    if base != p and base not in p.parents:
+    if base not in p.parents:  # context/ itself is not a file either
         raise ValueError("path outside context/")
     return p
 
@@ -331,6 +366,12 @@ def standing_instructions(theme: dict) -> str:
     return "\n\n".join(parts)
 
 
+def nbytes(text: str) -> int:
+    """Size in UTF-8 bytes, the unit of every size limit: it tracks tokens in any script
+    (Cyrillic is 2 bytes and about half a token per character)."""
+    return len(text.encode())
+
+
 _TEXT_CACHE: dict[tuple, str] = {}
 _TEXT_CACHE_MAX = 128
 _TEXT_CACHE_LOCK = threading.Lock()
@@ -364,10 +405,15 @@ def _read_text(path: Path, limit: int) -> str:
         except Exception as e:  # noqa: BLE001
             return f"[could not extract PDF text: {e}]"
     else:
-        raw = path.read_bytes()
-        if b"\x00" in raw[:4096]:
-            return "[binary file: not pasted; open it with your tools if supported]"
+        with path.open("rb") as f:  # never load a huge log or a binary whole: this runs per file and turn
+            head = f.read(4096)
+            if b"\x00" in head:
+                return "[binary file: not pasted; open it with your tools if supported]"
+            raw = head + f.read(4 * limit)  # a UTF-8 character is at most 4 bytes
+            unread = max(0, os.fstat(f.fileno()).st_size - len(raw))
         text = raw.decode(errors="replace")
+        if unread:
+            return text[:limit] + f"\n\n[... truncated, about {len(text) - limit + unread} more characters ...]"
     if len(text) > limit:
         text = text[:limit] + f"\n\n[... truncated, {len(text) - limit} more characters ...]"
     return text

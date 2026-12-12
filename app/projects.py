@@ -36,12 +36,13 @@ def project_dir(slug: str) -> Path:
     root = projects_root().resolve()
     d = (root / slug).resolve()
     if d.parent != root or not (d / META).exists():
-        raise KeyError(slug)
+        raise T.NotFound(slug)
     return d
 
 
 def load_project(slug: str) -> dict:
-    return json.loads((project_dir(slug) / META).read_text())
+    d = project_dir(slug)
+    return json.loads((d / META).read_text()) | {"slug": d.name}  # the folder name is the id, as for chats
 
 
 def save_project(p: dict) -> None:
@@ -86,9 +87,30 @@ def safe_file(slug: str, rel: str) -> Path:
     """A path inside the project's context/ (rel like 'context/x.md' or 'x.md')."""
     base = (project_dir(slug) / "context").resolve()
     p = (base / rel.removeprefix("context/")).resolve()
-    if base != p and base not in p.parents:
+    if base not in p.parents:
         raise ValueError("path outside the project's context/")
     return p
+
+
+def trash_file(slug: str, f: Path) -> Path | None:
+    """Move a shared file to chats/.trash/project-files/<project>/ before it is deleted or replaced
+    (a project has no git history)."""
+    if not f.is_file():
+        return None
+    dest = T.THEMES_DIR / T.TRASH / "project-files" / slug
+    dest.mkdir(parents=True, exist_ok=True)
+    out = dest / f"{f.stem}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}{f.suffix}"
+    shutil.move(str(f), str(out))
+    return out
+
+
+def note_new_files(slug: str, rels: list[str]) -> None:
+    """Flag files added to the project as new for the next round of each of its chats that has started."""
+    for c in chats_of(slug):
+        nums = T.list_round_numbers(T.theme_dir(c))
+        if nums:
+            T.update_theme(c, lambda th: th.setdefault("file_added", {}).update(
+                {f"{LINK}/{r}": nums[-1] + 1 for r in rels}))
 
 
 def chats_of(slug: str) -> list[str]:
@@ -103,9 +125,12 @@ def list_projects() -> list[dict]:
     out = []
     for d in sorted(root.iterdir()):
         if (d / META).exists():
-            p = json.loads((d / META).read_text())
-            out.append({"slug": p["slug"], "title": p["title"], "created": p.get("created", ""),
-                        "chats": [t["slug"] for t in chats if t.get("project") == p["slug"]]})
+            try:
+                p = json.loads((d / META).read_text())
+                out.append({"slug": d.name, "title": p["title"], "created": p.get("created", ""),
+                            "chats": [t["slug"] for t in chats if t.get("project") == d.name]})
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                T.warn_once(f"project {d.name} left out of the list: {META} is not readable ({type(e).__name__}: {e})")
     out.sort(key=lambda p: p["created"], reverse=True)
     return out
 
@@ -130,9 +155,8 @@ def set_chat_project(chat: str, slug: str | None) -> dict:
             os.symlink(os.path.relpath(projects_root() / slug, d), link)
             theme["project"] = slug
     theme = T.update_theme(chat, change)
-    gi = d / ".gitignore"  # the shared files are not this chat's to snapshot or revert
-    if slug is not None and gi.exists() and f"/{LINK}" not in gi.read_text().split():
-        gi.write_text(gi.read_text().rstrip("\n") + f"\n/{LINK}\n")
+    if slug is not None:
+        T.ignore_path(d, f"/{LINK}")  # the shared files are not this chat's to snapshot or revert
     return theme
 
 

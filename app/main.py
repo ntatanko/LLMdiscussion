@@ -55,8 +55,8 @@ async def bad_path(request: Request, exc: ValueError):
     return JSONResponse({"detail": str(exc)}, status_code=400)
 
 
-@app.exception_handler(KeyError)
-async def no_theme(request: Request, exc: KeyError):
+@app.exception_handler(T.NotFound)
+async def no_theme(request: Request, exc: T.NotFound):
     return JSONResponse({"detail": f"not found: {exc}"}, status_code=404)
 
 
@@ -275,6 +275,9 @@ def put_theme(slug: str, body: ThemeUpdate):
                           for k in {*cur, *upd["helpers"]}}
     if "participants" in upd or "access" in upd:
         _not_busy(slug)
+    if "pinned" in upd:  # only files the app lists: a pinned file's text goes into prompts
+        have = {f["path"] for f in T.list_files(slug)}
+        upd["pinned"] = [x for x in dict.fromkeys(upd["pinned"]) if x in have]
     theme.update(upd)
     T.save_theme(theme)
     return theme
@@ -282,18 +285,28 @@ def put_theme(slug: str, body: ThemeUpdate):
 
 # ---------- files ----------
 
-@app.post("/api/themes/{slug}/files")
-async def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
-    """Add files to context/. Files added after round 1 are flagged as new for the next round."""
-    theme = _theme_or_404(slug)
-    _not_busy(slug)
+def _save_uploads(files: list[UploadFile], path_for, before=lambda dest: None) -> list[str]:
+    """Write uploaded files; path_for(name) is the checked target. Returns their context/... paths."""
     saved = []
     for f in files:
         name = Path(f.filename or "file").name  # flatten client paths
-        dest = T.safe_context_path(slug, name)
+        dest = path_for(name)
+        if dest.is_dir():
+            raise HTTPException(400, f"there is already a folder named {name!r}")
+        before(dest)
         with dest.open("wb") as out:
             shutil.copyfileobj(f.file, out)
         saved.append(f"context/{name}")
+    return saved
+
+
+# the upload routes are plain functions, so FastAPI runs their copying in a worker thread
+@app.post("/api/themes/{slug}/files")
+def upload(slug: str, files: list[UploadFile], pin: bool = Form(False)):
+    """Add files to context/. Files added after round 1 are flagged as new for the next round."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    saved = _save_uploads(files, lambda name: T.safe_context_path(slug, name))
     rounds = T.load_rounds(slug)
 
     def note_files(theme):
@@ -394,7 +407,7 @@ async def run(slug: str, body: RunBody):
     plan = runner.normalize_plan(theme, body.plan, body.order)
     if not plan:
         raise HTTPException(400, "the round plan has no participants")
-    T.update_theme(slug, lambda th: th.update(round_plan=plan))  # remembered as the default for the next run
+    await asyncio.to_thread(T.update_theme, slug, lambda th: th.update(round_plan=plan))  # remembered as the default for the next run
     try:
         runner.start_rounds(slug, body.rounds, plan, body.note.strip(), body.files)
     except runner.Busy:
@@ -428,7 +441,7 @@ async def synthesize(slug: str, body: SynthBody):
         raise HTTPException(400, "pick a participant, or a backend and a model")
     elif body.backend == "claude" and body.model not in {m["id"] for m in CLAUDE_MODELS}:
         raise HTTPException(400, f"unknown claude model {body.model!r}")
-    elif body.backend == "agy" and body.model not in {m["id"] for m in list_agy_families()}:
+    elif body.backend == "agy" and body.model not in {m["id"] for m in await asyncio.to_thread(list_agy_families)}:
         raise HTTPException(400, f"unknown agy model {body.model!r}")
     try:
         runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip())
@@ -701,22 +714,23 @@ def put_project(pslug: str, body: ProjectUpdate):
 def delete_project(pslug: str):
     """Chats leave the project (they keep their own files and discussions); the project goes to chats/.trash."""
     _project_or_404(pslug)
-    busy = [c for c in PJ.chats_of(pslug) if runner.hub(c).busy]
-    if busy:
-        raise HTTPException(409, f"a round is running in {', '.join(busy)}")
+    _project_not_busy(pslug)
     return {"ungrouped": PJ.delete_project(pslug)}
 
 
+def _project_not_busy(pslug: str) -> None:
+    busy = [c for c in PJ.chats_of(pslug) if runner.hub(c).busy]
+    if busy:
+        raise HTTPException(409, f"a round is running in {', '.join(busy)}; stop it or wait")
+
+
 @app.post("/api/projects/{pslug}/files")
-async def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False)):
+def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(False)):
+    """Add shared files. A replaced file goes to chats/.trash, and chats that have started see the new ones as new."""
     _project_or_404(pslug)
-    saved = []
-    for f in files:
-        name = Path(f.filename or "file").name
-        dest = PJ.safe_file(pslug, name)
-        with dest.open("wb") as out:
-            shutil.copyfileobj(f.file, out)
-        saved.append(f"context/{name}")
+    _project_not_busy(pslug)
+    saved = _save_uploads(files, lambda name: PJ.safe_file(pslug, name), lambda dest: PJ.trash_file(pslug, dest))
+    PJ.note_new_files(pslug, saved)
     if pin:
         PJ.update_project(pslug, lambda p: p.update(pinned=list(dict.fromkeys([*p.get("pinned", []), *saved]))))
     return {"saved": saved}
@@ -724,13 +738,14 @@ async def project_upload(pslug: str, files: list[UploadFile], pin: bool = Form(F
 
 @app.delete("/api/projects/{pslug}/files")
 def project_delete_file(pslug: str, path: str):
+    """Take a shared file out of the project; it is moved to chats/.trash/project-files/."""
     _project_or_404(pslug)
+    _project_not_busy(pslug)
     try:
         p = PJ.safe_file(pslug, path)
     except ValueError:
         raise HTTPException(400, "path outside the project's context/")
-    if p.is_file():
-        p.unlink()
+    PJ.trash_file(pslug, p)
     rel = str(p.relative_to(PJ.project_dir(pslug)))
     PJ.update_project(pslug, lambda pr: pr.update(pinned=[x for x in pr.get("pinned", []) if x != rel]))
     return {"ok": True}

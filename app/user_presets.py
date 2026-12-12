@@ -60,6 +60,6 @@ def save_preset(label: str, participants: list[dict]) -> dict:
 def delete_preset(pid: str) -> None:
     data = list_presets()
     if pid not in data:
-        raise KeyError(pid)
+        raise T.NotFound(pid)
     del data[pid]
     _write(data)

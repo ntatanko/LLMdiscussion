@@ -23,7 +23,7 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
     if _cache is None and not refresh and time.time() - _failed_at < RETRY_EMPTY_S:
         return []
     try:
-        with agent_session("agy"):
+        with agent_session("agy", sweep=False):
             out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60,
                                  **cli_kwargs("agy")).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -73,8 +73,9 @@ class AgyBackend(Backend):
             "--disable-slash-commands",
             "--add-dir", str(req.cwd),
         ]
-        # Without a mode, headless agy runs shell commands (tested). Plan mode still reads files
-        # and answers, but doesn't run commands: use it whenever the chat isn't Full agent.
+        # Without a mode, headless agy runs shell commands (tested). Plan mode still reads files in the
+        # folder and answers, but blocks shell commands, reads outside the folder and URL fetches
+        # (tested; web search stays allowed): use it whenever the chat isn't Full agent.
         cmd += ["--mode", "accept-edits" if req.access == "full" else "plan"]
         return cmd, None
 
@@ -114,7 +115,7 @@ def agy_usage() -> dict:
     import json
 
     try:
-        with agent_session("agy"):
+        with agent_session("agy", sweep=False):
             out = subprocess.run(wrap_cmd(["agy", "usage", "--json"]), capture_output=True, text=True,
                                  timeout=60, **cli_kwargs("agy")).stdout
         data = json.loads(out)
