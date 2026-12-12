@@ -31,7 +31,7 @@ The UI is published on `127.0.0.1` only. The app also refuses requests whose `Ho
 
 One-time setup:
 
-1. On your Mac, create a long-lived Claude token and put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN=...` (see `.env.example`):
+1. On your computer (not in the container), create a long-lived Claude token and put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN=...` (see `.env.example`):
    ```bash
    claude setup-token
    ```
@@ -180,8 +180,8 @@ Measured on this app's own reviews: review 2 (read-only, Scout reading all files
 
 ## Notes
 
-- **Theme:** the switch at the bottom of the sidebar picks System (follows macOS appearance), Light or Dark; the choice is remembered per browser.
-- Claude in read-only mode gets only `Read, Grep, Glob`. agy runs in `--mode plan` in read-only and paste chats: it reads files and answers but doesn't run shell commands (tested; without a mode, headless agy does run them). In plan mode it also couldn't read outside the chat folder or fetch URLs when tested; web search stays possible. Plan mode is agy's own rule, not an OS limit. **Outside Docker, read-only for agy is not enforced by the OS**: it relies on plan mode, the prompt and a git revert that only covers the chat folder, and agy could still write elsewhere on your Mac. Claude's reads outside the chat folder are refused by the claude CLI (tested), which is also the CLI's own rule rather than an OS limit. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
+- **Theme:** the switch at the bottom of the sidebar picks System (follows your system's appearance), Light or Dark; the choice is remembered per browser.
+- Claude in read-only mode gets only `Read, Grep, Glob`. agy runs in `--mode plan` in read-only and paste chats: it reads files and answers but doesn't run shell commands (tested; without a mode, headless agy does run them). In plan mode it also couldn't read outside the chat folder or fetch URLs when tested; web search stays possible. Plan mode is agy's own rule, not an OS limit. **Outside Docker, read-only for agy is not enforced by the OS**: it relies on plan mode, the prompt and a git revert that only covers the chat folder, and agy could still write elsewhere on your computer. Claude's reads outside the chat folder are refused by the claude CLI (tested), which is also the CLI's own rule rather than an OS limit. Use the Docker setup whenever agy participates in a chat with files you don't fully trust.
 - Outside Docker, every run first commits your manual changes in the chat folder, so the revert after a read-only turn can't delete them.
 - Outside Docker, parallel steps in *Full agent* mode run one after another, because all turns share one folder. They still get the same prompt, so the answers stay independent.
 - *Claude fallback* never runs for helpers (Scout, Round reviewer, Digest) or the setup advisor, and it is skipped when the Antigravity quota of the fallback model is already over the limit set in Run settings (default 80% used). The turn then shows why it wasn't retried. It triggers only on the claude CLI's limit messages or HTTP 429, and once the claude CLI hits its limit, the other Claude participants in that run go straight to agy.

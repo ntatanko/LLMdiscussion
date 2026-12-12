@@ -39,7 +39,8 @@ def render_pdf(markdown_text: str, theme: dict, out: Path) -> Path:
     except (ImportError, OSError) as e:  # OSError: missing pango system libraries
         raise PdfUnavailable(
             "PDF export needs WeasyPrint and its system libraries. It works out of the box in the "
-            f"Docker container; for the local server run `brew install pango`. ({e})"
+            f"Docker container; for the local server install Pango "
+            f"(macOS: `brew install pango`, Debian/Ubuntu: `apt install libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0`). ({e})"
         ) from e
 
     text = re.sub(r"^<!--.*?-->\s*", "", markdown_text, flags=re.S)  # drop the 'written by' comment

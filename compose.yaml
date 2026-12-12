@@ -4,7 +4,7 @@ services:
     image: llm-discussion:latest
     container_name: llm-discussion
     ports:
-      - "127.0.0.1:${LLMD_PORT:-8765}:8765"   # reachable from this Mac only
+      - "127.0.0.1:${LLMD_PORT:-8765}:8765"   # reachable only from the computer Docker runs on
     volumes:
       - ./chats:/data/chats                    # the only host folder the container sees
       - agy-auth:/home/agent/.gemini           # agy login (agy login --no-browser)

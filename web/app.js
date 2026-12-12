@@ -105,7 +105,7 @@ function opts(list, sel) {
 }
 
 // ---------- theme ----------
-// "system" follows macOS; "light"/"dark" set data-theme on <html> (see the top of style.css).
+// "system" follows the operating system; "light"/"dark" set data-theme on <html> (see the top of style.css).
 function setTheme(t) {
   if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
   else delete document.documentElement.dataset.theme;
