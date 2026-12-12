@@ -9,13 +9,19 @@ from .base import Backend, Event, TurnRequest
 
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$")
 _cache: list[dict] | None = None
+_failed_at = 0.0  # when `agy models` last gave nothing (e.g. before `agy login`): retried after a minute
+RETRY_EMPTY_S = 60
 
 
 def list_agy_families(refresh: bool = False) -> list[dict]:
     """Group `agy models` ids like gemini-4-neon-high into families with efforts."""
-    global _cache
+    global _cache, _failed_at
+    import time
+
     if _cache is not None and not refresh:
         return _cache
+    if _cache is None and not refresh and time.time() - _failed_at < RETRY_EMPTY_S:
+        return []
     try:
         with agent_session("agy"):
             out = subprocess.run(wrap_cmd(["agy", "models"]), capture_output=True, text=True, timeout=60,
@@ -40,6 +46,9 @@ def list_agy_families(refresh: bool = False) -> list[dict]:
     order = ["low", "medium", "high", "xhigh", "max"]
     for f in fams.values():
         f["efforts"].sort(key=order.index)
+    if not fams:  # a failed call is not a real answer: don't cache it, and keep a good list we had
+        _failed_at = time.time()
+        return _cache or []
     _cache = list(fams.values())
     return _cache
 

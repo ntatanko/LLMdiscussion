@@ -11,7 +11,7 @@ from . import themes as T
 from .backends.agy_cli import AgyBackend
 from .backends.base import MAX_ARG_PROMPT, Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
-from .prompts import (approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
+from .prompts import (synthesis_access, approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
                       effective_access, pasted_files, prompt_sections, role_label, savers, system_prompt, transcript)
 from .helpers import (BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review,
                       scout_access, scout_needed)
@@ -235,11 +235,13 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
     completed = False
     try:
         skip_claude = want_fb and "claude" in h.claude_limited  # the account hit its limit earlier in this job
-        if not skip_claude:
+        if h.cancelled:  # Stop was pressed while this turn was being set up: don't start the CLI
+            turn["error"] = "Cancelled"
+        elif not skip_claude:
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
                               access=access, timeout_s=timeout, system_prompt=sysp)
             await _attempt(h, tid, p["backend"], req, turn)
-        hit = skip_claude or (want_fb and is_limit_error(turn["error"], turn["usage"]))
+        hit = not h.cancelled and (skip_claude or (want_fb and is_limit_error(turn["error"], turn["usage"])))
         fb_model = blocked = None
         if hit and not h.cancelled:
             h.claude_limited.add("claude")
@@ -330,7 +332,10 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         except Exception as e:  # noqa: BLE001 - the discussion can go on without a brief
             h.publish({"type": "error", "message": f"Scout failed, continuing without a brief: {e}"})
     next_note, note_source = note, "moderator"
+    stop_reason = ""
     for i in range(n_rounds):
+        if h.cancelled:  # checked first: a digest after Stop would be paid for nothing
+            break
         await _maybe_auto_digest(slug)
         if h.cancelled:
             break
@@ -357,7 +362,7 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         by_id = {p["id"]: p for p in theme["participants"]}
 
         for k, step in enumerate(steps, start=1):
-            if h.cancelled:
+            if h.cancelled or stop_reason:
                 break
             h.activity = f"Round {n}, step {k}/{len(steps)}" + (f" (batch {i + 1}/{n_rounds})" if n_rounds > 1 else "")
             members = [by_id[pid] for pid in step]
@@ -377,6 +382,9 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
             label = members[0]["name"] if len(members) == 1 else f"step {k}"
             changed = await asyncio.to_thread(enforce_access, slug, access, f"{label} in round {n}")
             for t in results:
+                if t.get("fallback_skipped") or (t["participant"]["backend"] == "claude" and not t.get("fallback")
+                                                 and is_limit_error(t["error"], t["usage"])):
+                    stop_reason = f"{t['participant']['name']} hit the Claude CLI limit and couldn't fall back"
                 if changed:
                     t["file_changes"] = changed
                     t["file_changes_reverted"] = access != "full"
@@ -385,7 +393,15 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
             T.save_round(slug, rnd)
         rnd["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         T.save_round(slug, rnd)
+        if stop_reason:
+            # as the estimate warns: the rest of the run would only answer an empty turn
+            rnd["stopped_limit"] = stop_reason
+            T.save_round(slug, rnd)
         h.publish({"type": "round_end", "round": rnd})
+        if stop_reason:
+            h.publish({"type": "error", "message": f"Run stopped: {stop_reason}. The remaining steps and rounds "
+                       "were not run; continue when the limit resets, or turn on the agy fallback."})
+            break
         if h.cancelled:
             break
         review = await _review_round(slug, rnd)
@@ -584,7 +600,7 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         prompt = await asyncio.to_thread(build_synthesis_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
                                          tpl["prompt"], extra, _digest(slug, theme))
         h.activity = f"Writing {tpl['file']}"
-        access = "paste" if theme["access"] == "paste" else "readonly"
+        access = await asyncio.to_thread(synthesis_access, theme, T.theme_dir(slug))
         t = await run_turn(slug, theme, p, 0, prompt, access)
         await asyncio.to_thread(enforce_access, slug, access, "synthesis")
         _require_ok(h, t, tpl["file"])
@@ -767,10 +783,13 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
         pasted_scout = scout_access(theme, d) == "paste"
         scout_tok = _tool_read_tokens(theme, d, [])  # the Scout sees every file, pinned ones too
         s_read = scout_tok if pasted_scout else round(scout_tok * SCOUT_READ)  # pasted once vs tool reads
+        if pasted_scout and sc["backend"] == "agy" and scout_tok * 4 + 4000 > MAX_ARG_PROMPT:
+            s_read = round(scout_tok * OVERFLOW_READ)  # agy reads the pasted prompt from a file
+            overflow.add("Scout")
         s_tok = s_read + (OVERHEAD["agy"] if sc["backend"] == "agy"
                           else OVERHEAD["claude_lean" if lean else "claude_full"])
-        if not pasted_scout:
-            reads += s_read
+        if s_read != scout_tok:
+            reads += s_read - (scout_tok if pasted_scout else 0)
         per["_scout"] = {"name": "Scout", "backend": sc["backend"], "model": sc["model"], "tokens": s_tok}
         by_backend[sc["backend"]] = by_backend.get(sc["backend"], 0) + s_tok
         extra.append("Scout brief")

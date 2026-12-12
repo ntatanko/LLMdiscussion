@@ -592,6 +592,9 @@ def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
         turn["dropped"] = body.dropped
     T.backup_round(slug, n, "edit")
     T.save_round(slug, rnd)
+    # a digested round reaches prompts only through the digest: drop it so the edit takes effect
+    # (the next run sends the full transcript, or rebuilds the digest if auto digest is on)
+    T.update_theme(slug, lambda th: th.update(digest_upto=0) if th.get("digest_upto", 0) >= n else None)
     return turn
 
 
@@ -853,12 +856,19 @@ async def local_only(request: Request, call_next):
     return await call_next(request)
 
 
+APP_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+           "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+
+
 @app.middleware("http")
 async def no_stale_ui(request: Request, call_next):
     """Browsers may reuse app.js/style.css or API answers from their cache after an
     update; make them always revalidate (ETags keep unchanged files cheap)."""
     resp = await call_next(request)
     resp.headers.setdefault("Cache-Control", "no-cache")
+    # the app's own pages: scripts only from this server, no remote images or connections, so text
+    # in a model's answer can't call out (file views set their own stricter policy)
+    resp.headers.setdefault("Content-Security-Policy", APP_CSP)
     return resp
 
 

@@ -90,6 +90,12 @@ def pasted_files(theme: dict, theme_path: Path) -> tuple[list[str], bool]:
     return pinned, not rest
 
 
+def synthesis_access(theme: dict, theme_path: Path) -> str:
+    """Synthesis never writes: Full agent chats get read-only tools, and tools only when needed."""
+    a = effective_access(theme, theme_path)
+    return "readonly" if a == "full" else a
+
+
 def effective_access(theme: dict, theme_path: Path) -> str:
     """Read-only chats run without tools when all files are pasted, or when the Scout's brief exists
     and the chat is set to rely on it."""
@@ -180,7 +186,7 @@ def context_section(theme: dict, theme_path: Path, round_n: int = 0) -> str:
         else:
             out.append("Start from `context/brief.md` below, written by the Scout who read all the files. Open the "
                        "original files only for a detail the brief doesn't cover.\n")
-    if others and theme["access"] != "paste":
+    if others and effective_access(theme, theme_path) != "paste":
         out.append("Files available in the chat folder:")
         out += [f"- `{f['path']}` ({f['size']:,} bytes){tag(f['path'])}" for f in others]
         out.append("")
@@ -276,7 +282,7 @@ You are acting as a neutral rapporteur for the human moderator.
 {theme.get('brief') or '(see context)'}
 {('## Standing instructions the moderator gave the participants' + chr(10) + standing_instructions(theme) + chr(10)) if standing_instructions(theme) else ''}
 ## Context
-{ACCESS_TEXT['paste'] if theme['access'] == 'paste' else ACCESS_TEXT['readonly']}
+{ACCESS_TEXT[synthesis_access(theme, theme_path)]}
 
 {context_section(theme, theme_path)}
 

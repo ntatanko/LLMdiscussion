@@ -5,7 +5,12 @@ const S = { catalog: null, themes: [], slug: null, d: null, tab: "setup", es: nu
 const MAXP = 6;
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || "")) : `<pre>${esc(s)}</pre>`;
+// model text is untrusted: no remote images (a URL could carry text out while an answer streams),
+// no form controls, styles or ids (an answer must not cover the page or take over #run / #note)
+const MD_PURIFY = { FORBID_TAGS: ["img", "picture", "source", "video", "audio", "iframe", "object", "embed", "style",
+  "form", "input", "button", "textarea", "select", "option", "link", "meta", "base", "svg", "math"],
+  FORBID_ATTR: ["id", "name", "style", "class", "srcset", "background", "poster", "formaction"] };
+const md = (s) => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(s || ""), MD_PURIFY) : `<pre>${esc(s)}</pre>`;
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
@@ -178,13 +183,15 @@ $("#project-dialog").addEventListener("close", async () => {
 
 // closing or reloading the tab still sends a pending project edit
 addEventListener("pagehide", () => {
-  const ps = pendingSave; if (!ps) return;
-  pendingSave = null; clearTimeout(ps.timer);
-  fetch(`/api/projects/${encodeURIComponent(ps.slug)}`, { method: "PUT", keepalive: true,
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(ps.patch) });
+  const send = (url, patch) => fetch(url, { method: "PUT", keepalive: true,
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+  const ps = pendingSave, cs = S.pending;
+  pendingSave = null; S.pending = null;
+  if (ps) { clearTimeout(ps.timer); send(`/api/projects/${encodeURIComponent(ps.slug)}`, ps.patch); }
+  if (cs) { clearTimeout(S.saveT); send(`/api/themes/${encodeURIComponent(cs.slug)}`, cs.patch); }
 });
 async function openProject(pslug) {
-  if (pendingSave) await flushProjectSave();
+  await flushAll();
   if (S.es) { S.es.close(); S.es = null; }
   S.slug = null; S.d = null; S.pslug = pslug;
   history.replaceState(null, "", `#project/${encodeURIComponent(pslug)}`);
@@ -307,7 +314,8 @@ $("#new-dialog").addEventListener("close", async () => {
 });
 
 async function openTheme(slug) {
-  if (pendingSave) await flushProjectSave();
+  await flushAll();
+  S.advAnswers = null;
   if (S.es) { S.es.close(); S.es = null; }
   S.pslug = null; $("#project").hidden = true;
   S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
@@ -669,11 +677,18 @@ function newParticipant(ps, role) {
 }
 
 async function saveParticipants(ps) { await save({ participants: ps }); renderSetup(); renderDecision(); }
-async function save(patch) { S.d.theme = await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}`, patch); return S.d.theme; }
+// saves go to the chat they were made in, even if another chat is open by the time they are sent
+async function save(patch, slug = S.slug) {
+  const theme = await api("PUT", `/api/themes/${encodeURIComponent(slug)}`, patch);
+  if (slug === S.slug && S.d) S.d.theme = theme;
+  return theme;
+}
 function debounceSave(patch, local) {
   if (local) local(); else Object.assign(S.d.theme, patch);
-  clearTimeout(S.saveT); S.pending = { ...(S.pending || {}), ...patch };
-  S.saveT = setTimeout(() => { const p = S.pending; S.pending = null; save(p); }, 500);
+  if (S.pending && S.pending.slug !== S.slug) flushSave();
+  clearTimeout(S.saveT);
+  S.pending = { slug: S.slug, patch: { ...(S.pending?.patch || {}), ...patch } };
+  S.saveT = setTimeout(flushSave, 500);
 }
 async function upload(fileList, pin = false) {
   if (!fileList?.length) return;
@@ -775,7 +790,11 @@ function advisorCard(t) {
   const ans = S.advAnswers || (S.advAnswers = sug.questions_for_moderator.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
   const ps = sug.participants || [];
   const pname = (n) => esc(n);
-  const H = sug.helpers || {}, sc = H.scout || {}, rv = H.review || {};
+  // the suggestion holds only what the advisor gave; the rest stays as it is now
+  const HD = S.catalog.helper_defaults || {}, H = sug.helpers || {};
+  const TH = { scout: { ...(HD.scout || {}), ...((t.helpers || {}).scout || {}) },
+               review: { ...(HD.review || {}), ...((t.helpers || {}).review || {}) } };
+  const sc = { ...(TH.scout || {}), ...(H.scout || {}) }, rv = { ...(TH.review || {}), ...(H.review || {}) };
   const u = sug.usage || {};
   const secs = [];
   if (sug.discussion_questions.length) secs.push(box("brief", `<ol class="adv-list">${sug.discussion_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>
@@ -791,14 +810,18 @@ function advisorCard(t) {
   if ((sug.rounds || []).length) secs.push(box("rounds", `<ol class="adv-list">${sug.rounds.map((r) => `<li>${r.steps.map((st) => st.map(pname).join(" ‖ ")).join(" → ")}${r.goal ? ` <span class="muted">— ${esc(r.goal)}</span>` : ""}</li>`).join("")}</ol>
       <p class="warn-note" id="adv-round-warn" ${roundNameWarn(sug, t, false) ? "" : "hidden"}>⚠ ${esc(roundNameWarn(sug, t, false))}</p>
       <p class="muted">Pause for your decision after ${sug.pause_after} round${sug.pause_after > 1 ? "s" : ""}. ‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
-  secs.push(box("helpers", `<ul class="adv-list">
+  const helperText = (sc, rv) => `<ul class="adv-list">
       <li>Scout: ${sc.enabled ? `on · ${esc(modelLabel(sc.backend, sc.model))} · ${esc(sc.effort)} · ${sc.max_words} words${sc.brief_only ? " · participants use only the brief" : ""}` : "off"}</li>
-      <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`, "helpers"));
-  secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}${sug.access === "full" ? ` <span class="warnline">· models can write files and run commands</span>` : ""}</p>${cur(esc(ACCESS[t.access]?.[0] || t.access))}`, "access"));
+      <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`;
+  if (Object.keys(H).length) secs.push(box("helpers", helperText(sc, rv) +
+      `<div class="adv-cur"><span class="muted">Now:</span>${helperText(TH.scout, TH.review)}</div>`, "helpers"));
+  if (sug.access) secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}${sug.access === "full" ? ` <span class="warnline">· models can write files and run commands</span>` : ""}</p>${cur(esc(ACCESS[t.access]?.[0] || t.access))}`, "access"));
   const pinList = (l) => l.length ? l.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none";
   secs.push(box("pinned", `<p>${pinList(sug.pinned)}</p>${cur(pinList(t.pinned || []))}`));
-  const ts = sug.token_savers || {};
-  secs.push(box("token_savers", `<p class="muted">lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}</p>`));
+  const saverText = (ts) => `lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}`;
+  const TS = { ...(S.catalog.token_saver_defaults || {}), ...(t.token_savers || {}) };
+  if (Object.keys(sug.token_savers || {}).length) secs.push(box("token_savers",
+      `<p class="muted">${saverText({ ...TS, ...sug.token_savers })}</p>${cur(saverText(TS))}`));
   return `<div class="card span2 advisor">${head}
     <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
     ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
@@ -1283,7 +1306,14 @@ function planSteps() {
 }
 
 async function flushSave() {
-  if (S.pending) { clearTimeout(S.saveT); const p = S.pending; S.pending = null; await save(p); }
+  const p = S.pending; if (!p) return;
+  S.pending = null; clearTimeout(S.saveT);
+  await save(p.patch, p.slug);
+}
+// before leaving a chat or project page: send pending edits; a failed save doesn't block navigation
+async function flushAll() {
+  try { await flushSave(); } catch {}
+  try { if (pendingSave) await flushProjectSave(); } catch {}
 }
 
 // ----- outputs -----
@@ -1329,6 +1359,7 @@ $("#delete-chat").onclick = () => {
 };
 $("#delete-dialog").addEventListener("close", async () => {
   if ($("#delete-dialog").returnValue !== "ok" || !S.slug) return;
+  if (S.pending?.slug === S.slug) { clearTimeout(S.saveT); S.pending = null; }  // the chat is going away
   await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}`);
   if (S.es) { S.es.close(); S.es = null; }
   S.slug = null; S.d = null;

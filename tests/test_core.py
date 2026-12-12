@@ -1161,16 +1161,20 @@ def test_files_left_out_run_starts_no_scout(monkeypatch):
     assert calls == [t["slug"]]
 
 
-def test_gemini_scout_pastes_less(monkeypatch):
+def test_gemini_scout_pastes_and_the_estimate_charges_overflow(monkeypatch):
+    # tool reads (~18x) cost more than agy reading an over-long pasted prompt from a file (~6x)
     from app.helpers import scout_access
+    monkeypatch.setattr("app.backends.agy_cli.agy_usage_cached", lambda *a, **k: {"ok": False})
     t = T.create_theme("scout-agy")
     d = T.theme_dir(t["slug"])
-    (d / "context" / "f.txt").write_text("x" * 110_000)  # over agy's paste limit, under Claude's
-    t["helpers"] = {"scout": {"enabled": True, "backend": "claude"}}
+    (d / "context" / "f.txt").write_text("x" * 150_000)  # over agy's argument limit, under the paste limit
+    t["access"] = "readonly"
+    t["helpers"] = {"scout": {"enabled": True, "backend": "agy", "model": "gemini-4-carbon", "effort": "low"}}
     assert scout_access(t, d) == "paste"
-    t["helpers"] = {"scout": {"enabled": True, "backend": "agy", "model": "gemini-4-carbon"}}
-    assert scout_access(t, d) == "readonly"
-
+    e = runner.estimate(t, 1, [[p["id"]] for p in t["participants"]])
+    sc = next(p for p in e["per_participant"] if p["name"] == "Scout")
+    files_tok = 150_000 // 4
+    assert files_tok * 5 < sc["tokens"] < files_tok * 8 and any("Scout" in w for w in e["warnings"])
 
 def test_stage_skips_a_dangling_project_link(tmp_path, monkeypatch):
     import app.sandbox as SB
@@ -1218,3 +1222,98 @@ def test_finished_answer_is_not_a_timeout_and_stderr_is_kept(tmp_path):
     # a crash keeps the CLI's last words
     evs = _run(go("echo 'quota exceeded' >&2; exit 2", 10))
     assert evs[-1].kind == "error" and "quota exceeded" in evs[-1].text
+
+
+def test_blocked_claude_limit_stops_the_run(monkeypatch):
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    T.update_theme(t["slug"], lambda th: th.update(fallback_max_used=40))  # fallback blocked (50% used)
+    ids = [q["id"] for q in t["participants"]]
+    _run(runner._run_batch(t["slug"], 2, [[ids[0]], [ids[1]]], ""))
+    rounds = T.load_rounds(t["slug"])
+    assert len(rounds) == 1 and len(rounds[0]["turns"]) == 1 and rounds[0]["stopped_limit"]
+    assert agy.calls == []  # Gemini's step and round 2 never ran
+    runner.hub(t["slug"]).claude_limited.clear()
+
+
+def test_cancel_before_spawn_starts_no_cli_and_no_digest(monkeypatch):
+    be = FakeBackend([("done", "x", {})])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    t = T.create_theme("cancel-early")
+    h = runner.hub(t["slug"])
+    h.cancelled = True
+    turn = _run(runner.run_turn(t["slug"], t, t["participants"][0], 1, "prompt", "paste"))
+    assert turn["error"] == "Cancelled" and be.calls == []
+    digests = []
+    async def digest(slug):
+        digests.append(slug)
+    monkeypatch.setattr(runner, "_maybe_auto_digest", digest)
+    _run(runner._run_batch(t["slug"], 2, [[t["participants"][0]["id"]]], ""))
+    assert digests == [] and be.calls == []
+    h.cancelled = False
+
+
+def test_editing_a_digested_round_drops_the_digest(tmp_themes):
+    from app.main import app
+    t = T.create_theme("edit-digested")
+    T.save_round(t["slug"], {"n": 1, "order": "sequential", "turns": [turn("A", "old")], "note": ""})
+    T.update_theme(t["slug"], lambda th: th.update(digest_upto=1))
+    with signed_in(app) as cl:
+        r = cl.put(f"/api/themes/{t['slug']}/rounds/1/turns/a", json={"text": "new"})
+        assert r.status_code == 200
+    assert T.load_theme(t["slug"]).get("digest_upto", 0) == 0
+
+
+def test_failed_agy_model_list_is_not_cached(monkeypatch):
+    import subprocess
+    import app.backends.agy_cli as AC
+    good = "gemini-4-neon-low\tGemini 4 Neon (Low)\ngemini-4-neon-high\tGemini 4 Neon (High)\n"
+    outs = ["", good]
+    monkeypatch.setattr(AC, "_cache", None)
+    monkeypatch.setattr(AC, "_failed_at", 0.0)
+    monkeypatch.setattr(AC.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, outs.pop(0), ""))
+    assert AC.list_agy_families() == [] and AC._cache is None
+    assert AC.list_agy_families() == []  # retried only after RETRY_EMPTY_S
+    monkeypatch.setattr(AC, "_failed_at", 0.0)
+    assert [f["id"] for f in AC.list_agy_families()] == ["gemini-4-neon"]
+    monkeypatch.setattr(AC.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    assert AC.list_agy_families(refresh=True)[0]["efforts"] == ["low", "high"]  # a failed refresh keeps the list
+
+
+def test_advisor_leaves_settings_it_didnt_mention(monkeypatch):
+    from app import advisor as A
+    models = {"claude": {"claude-sonnet-5-5": ["low", "high"], "claude-haiku-5-5": ["low"]}, "agy": {}}
+    raw = {"participants": [{"name": "A", "backend": "claude", "model": "claude-sonnet-5-5", "effort": "high"},
+                            {"name": "B", "backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"}],
+           "helpers": {"review": {"judge": True}}, "token_savers": {"keep_rounds": 3}}
+    sug = A.normalize(raw, models, [])
+    assert sug["access"] is None and "scout" not in sug["helpers"] and sug["helpers"]["review"] == {"judge": True}
+    assert sug["token_savers"] == {"keep_rounds": 3}
+    t = T.create_theme("adv-keep")
+    t.update(access="paste", helpers={"scout": {"enabled": True}}, token_savers={"auto_paste_kb": 100})
+    A.apply(t, sug, ["helpers", "token_savers", "access"])
+    assert t["access"] == "paste" and t["helpers"]["scout"] == {"enabled": True} and t["helpers"]["review"]["judge"]
+    assert t["token_savers"] == {"auto_paste_kb": 100, "keep_rounds": 3}
+
+
+def test_no_scout_when_everything_is_pasted_and_synthesis_access():
+    from app.helpers import scout_needed
+    from app.prompts import synthesis_access
+    t = T.create_theme("all-pinned")
+    d = T.theme_dir(t["slug"])
+    (d / "context" / "big.txt").write_text("y" * 60_000)  # over auto-paste, so only pinning pastes it
+    t["access"] = "readonly"
+    t["helpers"] = {"scout": {"enabled": True}}
+    assert scout_needed(t, d)
+    t["pinned"] = ["context/big.txt"]
+    assert not scout_needed(t, d) and synthesis_access(t, d) == "paste"
+    t["access"] = "full"
+    assert synthesis_access(t, d) == "readonly"  # synthesis never writes
+    t["pinned"] = []
+    assert synthesis_access(t, d) == "readonly"
+
+
+def test_app_page_has_a_strict_csp(tmp_themes):
+    from app.main import app
+    with signed_in(app) as cl:
+        csp = cl.get("/").headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "img-src 'self' data:" in csp and "unsafe-inline" not in csp.split("style-src")[0]

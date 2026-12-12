@@ -240,7 +240,7 @@ def _strs(v, n: int) -> list[str]:
 
 def _cheap(model: str) -> bool:
     """Models fit for helpers. Everything else (Opus, Fable, the bigger Gemini) costs real quota."""
-    return any(k in model for k in ("haiku", "sonnet", "carbon", "hydrogen", "flash"))
+    return any(k in model for k in ("haiku", "sonnet", "hydrogen", "flash"))
 
 
 def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
@@ -254,8 +254,11 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
         "why": {k: str(v).strip() for k, v in (raw.get("why") or {}).items() if str(v).strip()}
         if isinstance(raw.get("why"), dict) else {},
     }
+    # settings the model leaves out stay as they are: only what it actually gave is applied
     acc = raw.get("access")
-    out["access"] = acc if acc in ACCESS_MODES else "readonly"
+    out["access"] = acc if acc in ACCESS_MODES else None
+    if acc is not None and acc not in ACCESS_MODES:
+        warn.append(f"Unknown access '{acc}': left out")
     pins = _strs(raw.get("pinned"), 50)
     out["pinned"] = [p for p in pins if p in file_paths]
     if len(out["pinned"]) < len(pins):
@@ -309,30 +312,35 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
     hs = {}
     for grp, dflt in DEFAULT_HELPERS.items():
         g = h.get(grp) if isinstance(h.get(grp), dict) else {}
-        be, mo, ef = _model(str(g.get("backend") or dflt["backend"]), str(g.get("model") or dflt["model"]),
-                            g.get("effort") or dflt["effort"], models, warn, f"{grp.title()} helper",
-                            (dflt["backend"], dflt["model"]))
-        item = {"backend": be, "model": mo, "effort": ef}
+        if not g:
+            continue
+        item = {}
+        if any(g.get(k) for k in ("backend", "model", "effort")):
+            be, mo, ef = _model(str(g.get("backend") or dflt["backend"]), str(g.get("model") or dflt["model"]),
+                                g.get("effort") or dflt["effort"], models, warn, f"{grp.title()} helper",
+                                (dflt["backend"], dflt["model"]))
+            item.update(backend=be, model=mo, effort=ef)
         for k, v in dflt.items():
-            if isinstance(v, bool):
+            if isinstance(v, bool) and k in g:
                 item[k] = _bool(g.get(k), v)
-        if grp == "scout":
+        if grp == "scout" and "max_words" in g:
             item["max_words"] = _int(g.get("max_words"), dflt["max_words"], 200, 10_000)
         on = item.get("enabled") if grp == "scout" else (item.get("facilitator") or item.get("judge"))
+        mo, ef = item.get("model", dflt["model"]), item.get("effort", dflt["effort"])
         if on and (not _cheap(mo) or ef in ("xhigh", "max")):
             warn.append(f"{grp.title()} helper uses {mo} at {ef}: helpers run often, a cheap model "
                         "(e.g. claude-haiku-5-5) at low or medium effort is usually enough")
-        hs[grp] = item
+        if item:
+            hs[grp] = item
     out["helpers"] = hs
 
     ts = raw.get("token_savers") if isinstance(raw.get("token_savers"), dict) else {}
-    out["token_savers"] = {
-        "lean_system": _bool(ts.get("lean_system"), DEFAULT_SAVERS["lean_system"]),
-        "auto_paste_kb": _int(ts.get("auto_paste_kb"), DEFAULT_SAVERS["auto_paste_kb"], 0, 2000),
-        "auto_digest": _bool(ts.get("auto_digest"), DEFAULT_SAVERS["auto_digest"]),
-        "digest_threshold": _int(ts.get("digest_threshold"), DEFAULT_SAVERS["digest_threshold"], 500, 500_000),
-        "keep_rounds": _int(ts.get("keep_rounds"), DEFAULT_SAVERS["keep_rounds"], 0, 20),
-    }
+    checks = {"lean_system": lambda v: _bool(v, DEFAULT_SAVERS["lean_system"]),
+              "auto_paste_kb": lambda v: _int(v, DEFAULT_SAVERS["auto_paste_kb"], 0, 2000),
+              "auto_digest": lambda v: _bool(v, DEFAULT_SAVERS["auto_digest"]),
+              "digest_threshold": lambda v: _int(v, DEFAULT_SAVERS["digest_threshold"], 500, 500_000),
+              "keep_rounds": lambda v: _int(v, DEFAULT_SAVERS["keep_rounds"], 0, 20)}
+    out["token_savers"] = {k: f(ts[k]) for k, f in checks.items() if k in ts}
     sy = raw.get("synthesis") if isinstance(raw.get("synthesis"), dict) else {}
     out["synthesis"] = {"template": sy.get("template") if sy.get("template") in SYNTH_TEMPLATES else "summary",
                         "by": lookup.get(str(sy.get("by") or "").strip().lower(), "")}
@@ -390,7 +398,8 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
             parts.remove("rounds")
     if "helpers" in parts and sug.get("helpers"):
         cur = theme.get("helpers") or {}
-        theme["helpers"] = {k: {**(cur.get(k) or {}), **v} for k, v in sug["helpers"].items()}
+        theme["helpers"] = {k: {**(cur.get(k) or {}), **(sug["helpers"].get(k) or {})}
+                            for k in {*cur, *sug["helpers"]}}
     if "token_savers" in parts and sug.get("token_savers"):
         theme["token_savers"] = {**(theme.get("token_savers") or {}), **sug["token_savers"]}
     if "access" in parts and sug.get("access"):

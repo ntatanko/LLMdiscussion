@@ -12,7 +12,7 @@ import re
 import threading
 from pathlib import Path
 
-from .prompts import savers, transcript
+from .prompts import pasted_files, savers, transcript
 from .themes import file_block, list_files, read_text_for_prompt, standing_instructions, theme_dir
 
 BRIEF = "context/brief.md"
@@ -72,6 +72,8 @@ def scout_needed(theme: dict, theme_path: Path) -> bool:
     files = [f["path"] for f in list_files(theme["slug"]) if f["path"] != BRIEF]
     if not files:
         return False  # nothing to read
+    if pasted_files(theme, theme_path)[1]:
+        return False  # every file is already pasted (pinned, or small enough): a brief would only add cost
     limit = savers(theme)["auto_paste_kb"] * 1024
     if limit and sum(len(read_text_for_prompt(theme_path / f)) for f in files) <= limit:
         return False  # small enough to paste in full: a brief would only add cost
@@ -80,14 +82,13 @@ def scout_needed(theme: dict, theme_path: Path) -> bool:
 
 # Up to this much file text the Scout gets the files pasted (about 1x their tokens, one call)
 # instead of reading them with tools (about 18x: every tool call re-sends the conversation).
+# A Gemini Scout uses the same limit: above agy's 120 KB argument limit its prompt is read from a
+# file (runner.OVERFLOW_READ, ~6x), which is still far cheaper than tool reads (~18x).
 SCOUT_PASTE_KB = 170
-# agy takes the prompt as one command-line argument (120 KB, base.MAX_ARG_PROMPT); a Gemini Scout
-# pastes less so its prompt stays under that and isn't read from a file (~6x the tokens)
-SCOUT_PASTE_KB_AGY = 100
 
 
 def scout_paste_kb(theme: dict) -> int:
-    return SCOUT_PASTE_KB_AGY if helpers(theme)["scout"]["backend"] == "agy" else SCOUT_PASTE_KB
+    return SCOUT_PASTE_KB
 
 
 def scout_access(theme: dict, theme_path: Path) -> str:
