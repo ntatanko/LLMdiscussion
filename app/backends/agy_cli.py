@@ -88,7 +88,7 @@ class AgyBackend(Backend):
                 return [Event("text", su["text_delta"])]
             if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
                 params = (su.get("tool_info") or {}).get("parameters") or {}
-                detail = params.get("Path") or params.get("Query") or params.get("CommandLine") or ""
+                detail = params.get("Path") or params.get("Query") or params.get("CommandLine") or params.get("query") or ""
                 return [Event("tool", f"{su.get('tool_name')} {detail}".strip()), Event("text", "\n\n")]
             return []
         if ev == "result":

@@ -2198,3 +2198,48 @@ def test_small_review_8_rules(monkeypatch):
     t = T.create_theme("left-out") | {"file_added": {"context/new.md": 2}}
     args = (t, T.theme_dir(t["slug"]), t["participants"][0], [], 2, "", [], None)
     assert "new.md" not in build_turn_prompt(*args, files="none") and "new.md" in build_turn_prompt(*args)
+
+
+# ---------- web search ----------
+
+def test_web_search_is_a_chat_setting(monkeypatch):
+    from pathlib import Path as P
+    from app import advisor as A
+    from app.backends.base import Event, TurnRequest
+    from app.main import app
+    from app.prompts import system_prompt
+
+    def cmd(access, web):
+        c, _ = ClaudeBackend().build_cmd(TurnRequest("p", P("/tmp"), "claude-haiku-5-5", "low", access, web=web), "p")
+        return c[c.index("--tools") + 1], "--allowedTools" in c
+    assert cmd("readonly", False) == ("Read,Grep,Glob", False) and cmd("readonly", True) == ("Read,Grep,Glob,WebSearch", True)
+    assert cmd("paste", False) == ("", False) and cmd("paste", True) == ("WebSearch", True)
+    assert "no tools" in system_prompt("paste") and "web search" in system_prompt("paste", True)
+
+    class Spy(FakeBackend):
+        reqs = []
+
+        async def stream(self, req, procs):
+            self.reqs.append(req)
+            yield Event("done", "x", {})
+    be = Spy([])
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "web"}).json()["slug"]
+        plan = [[T.load_theme(s)["participants"][0]["id"]]]
+        _run(runner._run_batch(s, 1, plan, ""))
+        assert not be.reqs[-1].web and "Web search is off" in be.reqs[-1].prompt
+        assert cl.put(f"/api/themes/{s}", json={"web_search": True}).json()["web_search"] is True
+        for files in ("all", "none"):
+            _run(runner._run_batch(s, 1, plan, "", files))
+            assert be.reqs[-1].web and "Web search is ON" in be.reqs[-1].prompt
+        t = T.load_theme(s)
+        assert any("Web search is on" in n for n in runner.estimate(t, 1, plan)["notes"])
+        _run(runner.run_turn(s, t, t["participants"][0], 0, "p", "paste", allow_fallback=False))
+        assert not be.reqs[-1].web  # helpers never get it
+    # the advisor knows the setting and may suggest it
+    prompt, _ = A.build_advisor_prompt(t, {"claude": {}, "agy": {}})
+    assert "Web search (now on)" in prompt
+    assert A.normalize({}, {}, [])["web_search"] is None
+    sug = A.normalize({"web_search": False}, {}, [])
+    assert A.apply(dict(t), sug, ["web_search"])["web_search"] is False and A.apply(dict(t), sug, ["access"])["web_search"] is True

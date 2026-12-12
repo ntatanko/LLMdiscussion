@@ -20,8 +20,8 @@ const openDialog = (sel) => { const dlg = $(sel); dlg.returnValue = ""; dlg.show
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
 const ACCESS = {
-  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are refused by the CLIs; Gemini can still run a web search. Any change they make is reverted. Only Docker also enforces this at the OS level."],
-  paste: ["Paste only", "Only pinned files, pasted into the prompt. No tools: fastest and most predictable."],
+  readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are refused by the CLIs. Any change they make is reverted. Only Docker also enforces this at the OS level."],
+  paste: ["Paste only", "Only pinned files, pasted into the prompt. No file tools: fastest and most predictable."],
   full: ["Full agent", "Pinned files are pasted; models may read everything and write drafts to work/. Each change is committed to the chat's git repo."],
 };
 
@@ -665,6 +665,8 @@ function renderSetup() {
       <div class="access">${Object.entries(ACCESS).map(([k, [l, d]]) => `
         <label><input type="radio" name="access" value="${k}" ${t.access === k ? "checked" : ""} ${busy ? "disabled" : ""}>
           <span><b>${l}</b><span class="muted">${d}</span></span></label>`).join("")}</div>
+      <label class="inline" style="margin-top:12px;align-items:flex-start"><input type="checkbox" id="web-search" ${t.web_search ? "checked" : ""} ${busy ? "disabled" : ""}>
+        <span><b>Web search</b> <span class="muted">Claude and Gemini participants can look up current facts and must name their sources. Uses more tokens, and the search terms, which can reflect your files, go to outside services. When off, Claude can't search and Gemini is told not to.</span></span></label>
       ${!S.catalog.sandbox && t.access !== "paste" && t.participants.some((p) => p.backend === "agy") ? `<p class="warn-note">⚠ Running outside Docker: read-only isn't enforced for agy (Gemini). It could write files outside this chat. Use Docker, or <b>Paste only</b>, for files you don't fully trust.</p>` : ""}
     </div>
     ${advisorCard(t)}
@@ -751,6 +753,7 @@ function wireSetup() {
     save({ token_savers: { [k]: v } });
   }));
   $("#timeout").addEventListener("change", (e) => save({ turn_timeout_s: Math.max(60, Math.round(+e.target.value * 60)) }));
+  $("#web-search").onchange = (e) => save({ web_search: e.target.checked }).then(renderDecision);
   document.querySelectorAll('input[name="access"]').forEach((r) => r.onchange = () => save({ access: r.value }).then(renderAll));
   $("#chat-project").onchange = async (e) => {
     const to = e.target.value || null;
@@ -959,7 +962,7 @@ function saversCard(t) {
 
 // ----- setup advisor: a model suggests the whole setup from the topic and files -----
 const PART_LABELS = { brief: "Questions to answer → topic", instructions: "Chat instructions", participants: "Participants",
-  rounds: "Round plan", helpers: "Helpers", token_savers: "Token savers", access: "File access", pinned: "Pinned files" };
+  rounds: "Round plan", helpers: "Helpers", token_savers: "Token savers", access: "File access", web_search: "Web search", pinned: "Pinned files" };
 function advisorModelOpts() {
   return [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
@@ -980,7 +983,7 @@ function paintAdvisor() {
 }
 // Every part starts unticked: you pick what to take (text in your files could steer the advisor).
 // These replace what you set yourself, so they say so.
-const ADV_REPLACES = new Set(["instructions", "participants", "helpers", "token_savers", "access", "pinned"]);
+const ADV_REPLACES = new Set(["instructions", "participants", "helpers", "token_savers", "access", "web_search", "pinned"]);
 // Round-plan names that won't match a participant after applying (participants ticked or not).
 function roundNameWarn(sug, t, withParticipants) {
   const names = new Set(((withParticipants ? sug.participants : t.participants) || []).map((p) => p.name.toLowerCase()));
@@ -1039,6 +1042,7 @@ function advisorCard(t) {
   if (Object.keys(H).length) secs.push(box("helpers", helperText(sc, rv) +
       `<div class="adv-cur"><span class="muted">Now:</span>${helperText(TH.scout, TH.review)}</div>`, "helpers"));
   if (sug.access) secs.push(box("access", `<p>${esc(ACCESS[sug.access]?.[0] || sug.access)}${sug.access === "full" ? ` <span class="warnline">· models can write files and run commands</span>` : ""}</p>${cur(esc(ACCESS[t.access]?.[0] || t.access))}`, "access"));
+  if (typeof sug.web_search === "boolean") secs.push(box("web_search", `<p>${sug.web_search ? `On <span class="warnline">· search terms go to outside services</span>` : "Off"}</p>${cur(t.web_search ? "on" : "off")}`));
   const pinList = (l) => l.length ? l.map((p) => `<span class="mono">${esc(p)}</span>`).join(", ") : "none";
   if (sug.pinned) secs.push(box("pinned", `<p>${pinList(sug.pinned)}</p>${cur(pinList(t.pinned || []))}`));
   const saverText = (ts) => `lean system prompt ${ts.lean_system ? "on" : "off"} · paste files up to ${ts.auto_paste_kb} KB · auto digest ${ts.auto_digest ? `on above ${ts.digest_threshold} tokens, keep last ${ts.keep_rounds} rounds` : "off"}`;
@@ -1485,7 +1489,7 @@ function loadEstimate() {
   const body = { rounds: S.dec.rounds, plan: steps, files: S.dec.files || "all" };
   // everything the server-side estimate depends on: a stale number is worse than none
   const key = JSON.stringify([S.slug, body, S.d.rounds.length, t.participants, t.access, t.token_savers, t.helpers,
-    t.claude_fallback, t.fallback_max_used, t.pinned, t.brief, t.instructions, t.digest_upto,
+    t.claude_fallback, t.fallback_max_used, t.web_search, t.pinned, t.brief, t.instructions, t.digest_upto,
     S.d.files.map((f) => [f.path, f.size]), S.d.project?.pinned, S.d.project?.instructions,
     S.d.rounds.map((r) => r.turns.map((x) => [x.dropped ? 1 : 0, (x.text || "").length]))]);
   if (S.est?.key === key) return;

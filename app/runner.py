@@ -320,7 +320,8 @@ async def _turn_or_error(slug: str, theme: dict, p: dict, round_n: int, prompt: 
     this participant's error, so the other turns of a parallel step still finish and are saved."""
     tid = uuid.uuid4().hex[:10]
     try:
-        return await run_turn(slug, theme, p, round_n, prompt, access, stage=stage, tid=tid)
+        return await run_turn(slug, theme, p, round_n, prompt, access, stage=stage, tid=tid,
+                              web=bool(theme.get("web_search")))
     except Exception as e:  # noqa: BLE001
         h = hub(slug)
         turn = {"id": tid, "stage": stage, "participant": participant_snapshot(p), "text": "",
@@ -332,7 +333,8 @@ async def _turn_or_error(slug: str, theme: dict, p: dict, round_n: int, prompt: 
 
 
 async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, access: str,
-                   stage: int = 0, allow_fallback: bool = True, tid: str | None = None) -> dict:
+                   stage: int = 0, allow_fallback: bool = True, tid: str | None = None, web: bool = False) -> dict:
+    """web: let the model search the web. Only participants get it: helpers and the synthesis work from the chat."""
     h = hub(slug)
     tid = tid or uuid.uuid4().hex[:10]
     snap = participant_snapshot(p)
@@ -350,7 +352,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
         stage_dir, baseline = await (asyncio.to_thread(empty_stage, tid) if access == "paste"
                                      else asyncio.to_thread(prepare_stage, chat_dir, access, tid))
     timeout = float(theme.get("turn_timeout_s", 1200))
-    sysp = system_prompt(access) if savers(theme)["lean_system"] else None
+    sysp = system_prompt(access, web) if savers(theme)["lean_system"] else None
     # helpers (Scout, Round reviewer, Digest) pass allow_fallback=False: cheap housekeeping
     # must not spend Antigravity quota on a bigger model
     want_fb = allow_fallback and p["backend"] == "claude" and theme.get("claude_fallback", True)
@@ -361,7 +363,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
             turn["error"] = "Cancelled"
         elif not skip_claude:
             req = TurnRequest(prompt=prompt, cwd=stage_dir or chat_dir, model=p["model"], effort=p["effort"],
-                              access=access, timeout_s=timeout, system_prompt=sysp)
+                              access=access, timeout_s=timeout, web=web, system_prompt=sysp)
             await (_attempt_agy(h, tid, req, turn) if p["backend"] == "agy"
                    else _attempt(h, tid, p["backend"], req, turn))
         hit = not h.cancelled and (skip_claude or (want_fb and is_limit_error(turn["error"], turn["usage"])))
@@ -387,7 +389,7 @@ async def run_turn(slug: str, theme: dict, p: dict, round_n: int, prompt: str, a
                                              else asyncio.to_thread(prepare_stage, chat_dir, access, f"{tid}-fb"))
                 await asyncio.to_thread(finish_stage, old_stage, chat_dir, "paste")  # removes it, merges nothing
             req = TurnRequest(prompt=_for_agy(prompt, fb_model, access), cwd=stage_dir or chat_dir, model=fb_model,
-                              effort=p["effort"], access=access, timeout_s=timeout, system_prompt=sysp)
+                              effort=p["effort"], access=access, timeout_s=timeout, web=web, system_prompt=sysp)
             await _attempt_agy(h, tid, req, turn)
             from .backends.agy_cli import resolve_model
 
@@ -1002,6 +1004,8 @@ def estimate(theme: dict, n_rounds: int, plan: list[list[str]], note: str = "", 
         fb_fams = set()
     fb_max = int(theme.get("fallback_max_used", 80))
     quota, warnings, notes = [], [], []
+    if theme.get("web_search"):
+        notes.append("Web search is on: searches add tokens that aren't counted here until a round has run with them")
     big = [p["name"] for k, p in per.items() if p["backend"] == "claude" and p.get("bytes", 0) > MAX_ARG_PROMPT]
     if big and fb_fams:  # same rule as _fallback_plan
         notes.append(f"{', '.join(big)}: prompt over {MAX_ARG_PROMPT // 1000} KB. Fine for the claude CLI, but at a Claude "

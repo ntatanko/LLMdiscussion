@@ -17,6 +17,8 @@ class ClaudeBackend(Backend):
 
     def build_cmd(self, req: TurnRequest, prompt_arg: str):
         tools = {"readonly": "Read,Grep,Glob", "paste": "", "full": "Read,Grep,Glob,Write,Edit"}[req.access]
+        if req.web:  # search only, not WebFetch: no model-made URL is opened (agy's plan mode refuses that too)
+            tools = f"{tools},WebSearch".lstrip(",")
         cmd = [
             "claude", "-p",
             "--output-format", "stream-json", "--verbose", "--include-partial-messages",
@@ -28,6 +30,8 @@ class ClaudeBackend(Backend):
             "--no-session-persistence",
             "--setting-sources", "",  # don't pull in the user's CLAUDE.md / hooks / plugins
         ]
+        if req.web:
+            cmd += ["--allowedTools", "WebSearch"]  # headless: nobody can answer a permission prompt
         if req.access == "full":
             cmd += ["--permission-mode", "acceptEdits"]
         if req.system_prompt:  # lean discussion prompt instead of Claude Code's coding-agent prompt
@@ -49,7 +53,7 @@ class ClaudeBackend(Backend):
             for block in obj.get("message", {}).get("content", []):
                 if block.get("type") == "tool_use":
                     inp = block.get("input", {})
-                    detail = inp.get("file_path") or inp.get("pattern") or inp.get("path") or ""
+                    detail = inp.get("file_path") or inp.get("pattern") or inp.get("path") or inp.get("query") or ""
                     out.append(Event("tool", f"{block.get('name')} {detail}".strip()))
             if out:
                 # text before a tool call is a preamble; mark a break in the live view

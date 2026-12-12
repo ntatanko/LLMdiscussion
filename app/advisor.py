@@ -30,7 +30,7 @@ ACCESS_MODES = {
     "paste": "Paste only: only pinned files, pasted into the prompt. No tools. Cheapest and most predictable.",
     "full": "Full agent: models may read everything and write drafts to work/ (committed to git).",
 }
-PARTS = ("brief", "instructions", "participants", "rounds", "helpers", "token_savers", "access", "pinned")
+PARTS = ("brief", "instructions", "participants", "rounds", "helpers", "token_savers", "access", "web_search", "pinned")
 
 
 def catalog_models(claude_models: list[dict], claude_efforts: list[str], agy_families: list[dict]) -> dict:
@@ -143,6 +143,9 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 ### File access modes
 {access_txt}
 
+### Web search (now {"on" if theme.get("web_search") else "off"})
+With `web_search` true, Claude and Gemini participants can search the web in every round, in any file access mode, and must name the source and date of what they find. Turn it on when the answer depends on current outside facts (prices, rates, grant limits, regulations, versions); leave it off when the files settle the question or their content is too confidential even for search queries. It costs extra tokens per participant: make one participant (e.g. the Fact-checker) responsible for the searching. They see search results but can't open arbitrary pages. While it is off nobody can look anything up. When you turn it on, don't ask the moderator to look up public facts: ask only what the moderator alone knows.
+
 ### Helpers (cheap models around the discussion)
 - Scout: before round 1 reads large context once and writes a pinned brief, so participants don't explore the files every turn. Worth it when the files are large (more than about {sv['auto_paste_kb']} KB of text); pointless for small ones. `brief_only` = participants get only the brief, no files and no tools (cheapest). Nobody can then check a claim against the files, a Fact-checker included: leave it off when claims must be checked.
 - Round reviewer, after each round: `facilitator` lists agreements, open points and 2–3 questions that become the next round's note; `judge` says whether another round would add anything, and with `stop_on_converge` stops a multi-round run early.
@@ -167,6 +170,7 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
   "discussion_questions": ["the concrete questions the discussion must answer (3-8)"],
   "instructions": "standing rules for every turn (language, length, format, evidence, what to avoid); keep anything useful from the current instructions",
   "access": "readonly | paste | full",
+  "web_search": false,
   "pinned": ["paths from the file list to paste into every prompt"],
   "participants": [
     {{"name": "short display name", "backend": "claude | agy", "model": "exact id", "effort": "one of its efforts",
@@ -182,7 +186,7 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
   }},
   "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": 8000, "keep_rounds": 2}},
   "synthesis": {{"template": "summary | decision | actions", "by": "participant name"}},
-  "why": {{"panel": "why these participants, models and efforts", "rounds": "why this round plan", "helpers": "why these helpers", "access": "why this access and pinning", "cost": "rough cost: calls per round and which are expensive"}}
+  "why": {{"panel": "why these participants, models and efforts", "rounds": "why this round plan", "helpers": "why these helpers", "access": "why this access, pinning and web search", "cost": "rough cost: calls per round and which are expensive"}}
 }}
 ```
 2 to 6 participants, unique names. Don't modify any file.
@@ -276,6 +280,7 @@ def normalize(raw: dict, models: dict, file_paths: list[str]) -> dict:
     out["access"] = acc if acc in ACCESS_MODES else None
     if acc is not None and acc not in ACCESS_MODES:
         warn.append(f"Unknown access '{acc}': left out")
+    out["web_search"] = _bool(raw.get("web_search"), None)
     pins = [next((q for q in (p, f"context/{p}", f"project/{p}", f"project/context/{p}") if q in file_paths), p)
             for p in _strs(raw.get("pinned"), 50)]
     good = [p for p in pins if p in file_paths]
@@ -444,6 +449,8 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
         theme["token_savers"] = {**(theme.get("token_savers") or {}), **sug["token_savers"]}
     if "access" in parts and sug.get("access"):
         theme["access"] = sug["access"]
+    if "web_search" in parts and sug.get("web_search") is not None:
+        theme["web_search"] = sug["web_search"]
     if "pinned" in parts and sug.get("pinned") is not None:
         keep = [p for p in theme.get("pinned", []) if p == BRIEF]  # the scout's brief stays pinned
         theme["pinned"] = list(dict.fromkeys([*keep, *sug["pinned"]]))
