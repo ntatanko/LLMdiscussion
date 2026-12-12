@@ -691,6 +691,51 @@ def drop_suggestion(slug: str):
     return {"ok": True}
 
 
+class SugParticipant(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    backend: Literal["claude", "agy"]
+    model: str
+    effort: str
+    role: str
+    role_prompt: str = Field(default="", max_length=20_000)
+    why: str = ""
+
+
+class SugRound(BaseModel):
+    steps: list[list[str]]
+    goal: str = Field(default="", max_length=5000)
+
+
+class SuggestionEdit(BaseModel):
+    at: str | None = None  # which suggestion was edited: a newer one must not get these edits
+    discussion_questions: list[str] = Field(default=[], max_length=50)
+    moderator_facts: list[str] = Field(default=[], max_length=50)
+    instructions: str = Field(default="", max_length=50_000)
+    participants: list[SugParticipant] = Field(default=[], min_length=2, max_length=6)
+    rounds: list[SugRound] = Field(default=[], max_length=20)
+    pause_after: int = Field(default=1, ge=1, le=10)
+    synthesis_by: str = ""
+
+
+@app.put("/api/themes/{slug}/suggestion")
+@locked
+def edit_suggestion(slug: str, body: SuggestionEdit):
+    """Save the moderator's edits to the suggestion. The chat's settings change only when it is applied."""
+    _theme_or_404(slug)
+    p = T.theme_dir(slug) / ADV.SUGGESTION
+    sug = T.read_json(p, None, tries=3)
+    if not sug:
+        raise HTTPException(404, "no suggestion")
+    if sug.get("at") != body.at:
+        raise HTTPException(409, "there is a newer suggestion; this edit was for the earlier one")
+    try:
+        ADV.edit(sug, body.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    T.write_json(p, sug)
+    return sug
+
+
 class ApplyBody(BaseModel):
     parts: list[str]
     answers: list[dict] | None = None

@@ -288,15 +288,19 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 .adv-pre { white-space: pre-wrap; font-size: 12.5px; max-height: 180px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 6px; margin: 4px 0; }
 .adv-cur { font-size: 12.5px; margin: 4px 0; }
 .adv-cur summary { cursor: pointer; }
-.adv-role { white-space: pre-wrap; font-size: 12px; color: var(--muted); max-height: 160px; overflow: auto; margin-top: 4px; }
-.adv-table details summary { cursor: pointer; font-size: 12px; }
-.adv-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.adv-table th, .adv-table td { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
-.adv-table td.claude b { color: var(--claude); }
-.adv-table td.agy b { color: var(--agy); }
+.adv-elist { margin: 4px 0; }
+.adv-erow { display: flex; gap: 6px; align-items: flex-start; margin: 4px 0; }
+.adv-erow > .muted { min-width: 20px; padding-top: 7px; text-align: right; }
+.adv-erow textarea { flex: 1; min-width: 0; }
+.adv-grid textarea { min-height: 34px; max-height: 420px; }
+.adv-grid .participants { margin: 6px 0; }
+.adv-round { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 6px 0; }
+.adv-round textarea { margin-top: 8px; }
+.adv-pause { margin: 8px 0; color: var(--text); }
+.adv-pause input { width: 64px; }
 .adv-qs label { display: block; margin: 8px 0; color: var(--text); }
 .adv-qs textarea { margin-top: 4px; min-height: 34px; resize: vertical; }
-.adv-grid .adv-sec:has([data-part="participants"]), .adv-grid .adv-sec:has([data-part="brief"]) { grid-column: 1 / -1; }
+.adv-grid .adv-sec:has([data-part="instructions"]), .adv-grid .adv-sec:has([data-part="participants"]), .adv-grid .adv-sec:has([data-part="rounds"]), .adv-grid .adv-sec:has([data-part="brief"]) { grid-column: 1 / -1; }
 @media (max-width: 900px) { .adv-grid { grid-template-columns: 1fr; } }
 .advisor > .row select { width: auto; flex: 0 0 auto; }
 .advisor > .row h2 { min-width: 200px; }

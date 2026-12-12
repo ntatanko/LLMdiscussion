@@ -52,7 +52,7 @@ async function api(method, url, body) {
     let msg = r.statusText;
     try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
     alert(`${method} ${url}: ${msg}`);
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: r.status });
   }
   return r.json();
 }
@@ -337,7 +337,7 @@ function saveProject(patch) {
 let projectQueue = Promise.resolve(), projectN = 0;
 // The save on its way, if any: unlike the queues it fails when the save fails, so whoever waits for it
 // before leaving the page or changing files hears about it. Cleared once settled.
-const onItsWay = { chat: null, project: null };
+const onItsWay = { chat: null, project: null, suggestion: null };
 function track(kind, run) {
   onItsWay[kind] = run;
   run.catch(() => {}).then(() => { if (onItsWay[kind] === run) onItsWay[kind] = null; });
@@ -508,8 +508,12 @@ async function refresh() {
   const was = S.slug, n = ++refreshN;
   const [d, sug] = await loadChat(was);
   if (S.slug !== was || n < refreshDone) return;
-  refreshDone = n; S.d = d; S.sug = sug;
+  refreshDone = n; S.d = d;
+  // the card's fields write into S.sug: keep the object while it is the same suggestion
+  if (sug && S.sug && S.sug.at === sug.at) Object.assign(S.sug, { applied: sug.applied, apply_notes: sug.apply_notes });
+  else S.sug = sug;
   if (S.pending?.slug === was) Object.assign(S.d.theme, S.pending.patch);  // typed, not sent yet
+  if (sug && S.sugPending?.slug === was && S.sugPending.at === sug.at) markEdited(S.sug, S.sugPending.patch);
   for (const l of S.d.live) S.live[l.turn_id] = l;
 }
 
@@ -851,7 +855,7 @@ function wireSetup() {
     }
     saveParticipants(ps);
   };
-  document.querySelectorAll(".pcard").forEach((card) => {
+  document.querySelectorAll(".pcard[data-i]").forEach((card) => {
     const i = +card.dataset.i;
     card.querySelectorAll("[data-f]").forEach((el) => {
       const ev = el.tagName === "SELECT" ? "change" : "input";
@@ -1008,6 +1012,180 @@ function advTicks() {
   if (S.advTick?.key !== key) S.advTick = { key, own: {} };
   return S.advTick.own;
 }
+// ----- editing the suggestion: S.sug holds the edited version, the server saves it in the suggestion's file -----
+const EDIT_PART = { discussion_questions: "brief", moderator_facts: "brief", instructions: "instructions",
+  participants: "participants", rounds: "rounds", pause_after: "rounds" };  // the same as advisor.py:EDITABLE
+// an edited part no longer counts as applied
+function markEdited(sug, patch) {
+  const keys = Object.keys(patch).filter((k) => EDIT_PART[k]), parts = new Set(keys.map((k) => EDIT_PART[k]));
+  sug.edited = [...new Set([...(sug.edited || []), ...keys])];
+  sug.applied = (sug.applied || []).filter((p) => !parts.has(p));
+}
+function sugEdit(...keys) {
+  const patch = Object.fromEntries(keys.map((k) => [k, structuredClone(S.sug[k])]));
+  if (keys.includes("participants")) patch.synthesis_by = S.sug.synthesis?.by || "";
+  markEdited(S.sug, patch);
+  S.sugPending = { slug: S.slug, at: S.sug.at, patch: { ...(S.sugPending?.patch || {}), ...patch } };
+  clearTimeout(S.sugT); S.sugT = setTimeout(() => flushSugSave().catch(() => {}), 500);
+  for (const part of new Set(keys.map((k) => EDIT_PART[k]))) {  // in place: a redraw would lose the focus
+    const st = $(`[data-state="${part}"]`), tick = $(`[data-part="${part}"]`);
+    if (st) st.innerHTML = advState(S.sug, part);
+    if (tick) tick.checked = advTicked(S.sug, part);
+  }
+}
+let sugQueue = Promise.resolve();
+async function flushSugSave() {
+  const p = S.sugPending; if (!p) return onItsWay.suggestion;
+  S.sugPending = null; clearTimeout(S.sugT);
+  const run = sugQueue.then(() => api("PUT", `/api/themes/${encodeURIComponent(p.slug)}/suggestion`, { at: p.at, ...p.patch }));
+  sugQueue = run.catch(() => {}); track("suggestion", run);
+  try { await run; }
+  catch (e) {
+    if (e.status === 404 || e.status === 409) return;  // discarded or replaced meanwhile: nothing to edit any more
+    if (!S.sugPending || S.sugPending.slug === p.slug) S.sugPending = { ...p, patch: { ...p.patch, ...S.sugPending?.patch } };
+    throw e;
+  }
+}
+const advPartEdited = (sug, part) => (sug.edited || []).some((k) => EDIT_PART[k] === part);
+function advHas(sug, part) {  // is there something to apply? (an emptied part counts: applying it clears yours)
+  if (part === "brief") return !!(sug.discussion_questions.length || sug.moderator_facts?.length) || advPartEdited(sug, part);
+  if (part === "instructions") return !!sug.instructions || advPartEdited(sug, part);
+  if (part === "rounds") return (sug.rounds || []).some((r) => r.steps.flat().length);
+  return true;
+}
+const advTicked = (sug, part) => advTicks()[part] ?? (!(sug.applied || []).includes(part) && advHas(sug, part));
+const advState = (sug, part) => [
+  (sug.applied || []).includes(part) ? `<span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? `<span class="muted">· replaces yours</span>` : "",
+  advPartEdited(sug, part) ? `<span class="muted">· edited by you</span>` : ""].filter(Boolean).join(" ");
+// the round plan goes by name, so every participant needs one of its own
+function advName(ps, i, typed) {
+  const base = typed.trim().slice(0, 90) || `Participant ${i + 1}`;
+  let name = base, k = 2;
+  while (ps.some((p, j) => j !== i && p.name.toLowerCase() === name.toLowerCase())) name = `${base} ${k++}`;
+  return name;
+}
+const stepOf = (r, name) => r.steps.findIndex((st) => st.includes(name)) + 1;  // 0: not in this round
+function setStep(r, names, name, k) {
+  const at = new Map(names.map((n) => [n, n === name ? k : stepOf(r, n)]));
+  // empty steps stay here (the server drops them), so the other numbers don't jump while you edit
+  r.steps = Array.from({ length: Math.max(0, ...at.values()) }, (_, i) => names.filter((n) => at.get(n) === i + 1));
+}
+const roundPreview = (r) => r.steps.filter((st) => st.length).map((st, i) => `<span class="step"><b>${i + 1}</b> ${st.map(esc).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`)
+  || `<span class="warnline">Nobody speaks: this round is skipped.</span>`;
+const editList = (key, items, add) => `<div class="adv-elist">${items.map((x, i) => `<div class="adv-erow"><span class="muted">${i + 1}.</span>
+    <textarea rows="1" data-fit data-li="${key}" data-n="${i}" aria-label="${add} ${i + 1}">${esc(x)}</textarea>
+    <button class="link" data-lrm="${key}" data-n="${i}" title="Remove">✕</button></div>`).join("")}
+  <button class="link" data-ladd="${key}">+ Add ${add}</button></div>`;
+function advPCard(p, i, n) {
+  const roleOpts = Object.entries(S.catalog.roles).map(([k, v]) => ({ id: k, label: v.label }));
+  const preset = S.catalog.roles[p.role]?.prompt;
+  return `<div class="pcard ${p.backend}" data-ap="${i}">
+    <div class="row" style="margin-bottom:8px">
+      <input class="grow" data-af="name" value="${esc(p.name)}" maxlength="90" aria-label="Name" style="font-weight:600">
+      <button class="link danger" data-aprm="${i}" ${n <= 2 ? "disabled" : ""} title="${n <= 2 ? "A discussion needs at least 2 participants" : "Remove"}">✕</button>
+    </div>
+    <div class="two">
+      <label>CLI<select data-af="backend">${opts(Object.entries(S.catalog.backends).map(([k, v]) => ({ id: k, label: v.label })), p.backend)}</select></label>
+      <label>Effort<select data-af="effort">${opts(efforts(p.backend, p.model), p.effort)}</select></label>
+    </div>
+    <label>Model<select data-af="model">${opts(modelOpts(p.backend), p.model)}</select></label>
+    <label>Role <span class="muted" data-adapted ${p.role !== "custom" && p.role_prompt !== preset ? "" : "hidden"}>(adapted)</span><select data-af="role">${opts(roleOpts, p.role)}</select></label>
+    <label>Role prompt<textarea data-af="role_prompt" data-fit rows="3" maxlength="20000">${esc(p.role_prompt)}</textarea></label>
+    ${p.why ? `<p class="adv-why">💡 ${esc(p.why)}</p>` : ""}
+  </div>`;
+}
+function advRound(r, i, ps, n) {
+  return `<div class="adv-round" data-ar="${i}">
+    <div class="row"><b>Round ${i + 1}</b><span class="grow"></span>
+      <button class="link" data-arup="${i}" ${i ? "" : "disabled"} title="Earlier">↑</button>
+      <button class="link" data-arup="${i + 1}" ${i < n - 1 ? "" : "disabled"} title="Later">↓</button>
+      <button class="link danger" data-arrm="${i}" title="Remove this round">✕</button></div>
+    <div class="plan">${ps.map((p, j) => `<label class="pchip ${p.backend}" title="Same step number = answer in parallel. Later steps see earlier answers."><span data-pn="${j}">${esc(p.name)}</span>
+      <select data-as="${j}">${opts([{ id: "0", label: "skip" }, ...ps.map((_, k) => ({ id: String(k + 1), label: `step ${k + 1}` }))], String(stepOf(r, p.name)))}</select></label>`).join("")}</div>
+    <div class="plan-preview">${roundPreview(r)}</div>
+    <textarea rows="1" data-fit data-goal maxlength="5000" placeholder="Goal of this round (becomes the moderator note)" aria-label="Goal of round ${i + 1}">${esc(r.goal)}</textarea>
+  </div>`;
+}
+function redrawAdvisor() {
+  const el = $(".advisor"), body = $("#tab-setup"); if (!el) return;
+  const top = body.scrollTop;
+  el.outerHTML = advisorCard(S.d.theme); wireAdvisor();
+  body.scrollTop = top;
+}
+function wireAdvisorEdit() {
+  const card = $(".advisor"), sug = S.sug, ps = sug.participants || [], rounds = sug.rounds || [];
+  const all = (sel, f) => card.querySelectorAll(sel).forEach(f);
+  const focusLast = (sel) => [...document.querySelectorAll(`.advisor ${sel}`)].pop()?.focus();
+  // questions and facts
+  all("[data-li]", (el) => el.addEventListener("input", () => { sug[el.dataset.li][+el.dataset.n] = el.value; sugEdit(el.dataset.li); }));
+  all("[data-lrm]", (b) => b.onclick = () => { const k = b.dataset.lrm; sug[k].splice(+b.dataset.n, 1); sugEdit(k); redrawAdvisor(); });
+  all("[data-ladd]", (b) => b.onclick = () => { const k = b.dataset.ladd; (sug[k] ||= []).push(""); sugEdit(k); redrawAdvisor(); focusLast(`[data-li="${k}"]`); });
+  const ins = card.querySelector("#adv-instr"); if (ins) ins.addEventListener("input", () => { sug.instructions = ins.value; sugEdit("instructions"); });
+  // round plan
+  const names = () => ps.map((p) => p.name);
+  const warn = () => {
+    const w = $("#adv-round-warn"); if (!w) return;
+    const msg = roundNameWarn(sug, S.d.theme, !!card.querySelector('[data-part="participants"]')?.checked);
+    w.hidden = !msg; w.textContent = msg ? `⚠ ${msg}` : "";
+  };
+  const paint = (el, r) => { el.querySelector(".plan-preview").innerHTML = roundPreview(r); };
+  all("[data-ar]", (el) => {
+    const r = rounds[+el.dataset.ar];
+    el.querySelectorAll("[data-as]").forEach((s) => s.onchange = () => { setStep(r, names(), ps[+s.dataset.as].name, +s.value); sugEdit("rounds"); paint(el, r); warn(); });
+    el.querySelector("[data-goal]").addEventListener("input", (e) => { r.goal = e.target.value; sugEdit("rounds"); });
+  });
+  all("[data-arup]", (b) => b.onclick = () => { const j = +b.dataset.arup; [rounds[j - 1], rounds[j]] = [rounds[j], rounds[j - 1]]; sugEdit("rounds"); redrawAdvisor(); });
+  all("[data-arrm]", (b) => b.onclick = () => { rounds.splice(+b.dataset.arrm, 1); sugEdit("rounds"); redrawAdvisor(); });
+  if ($("#adv-radd")) $("#adv-radd").onclick = () => {
+    // a new round starts with the plan of the one before it
+    (sug.rounds ||= []).push({ steps: structuredClone(rounds[rounds.length - 1]?.steps || [names()]), goal: "" });
+    sugEdit("rounds"); redrawAdvisor(); focusLast("[data-goal]");
+  };
+  if ($("#adv-pause")) $("#adv-pause").onchange = (e) => { e.target.value = sug.pause_after = Math.max(1, Math.min(10, Math.round(+e.target.value || 1))); sugEdit("pause_after"); };
+  // participants
+  all("[data-ap]", (el) => {
+    const i = +el.dataset.ap, p = ps[i];
+    const nameIn = el.querySelector('[data-af="name"]');
+    nameIn.addEventListener("input", () => {
+      const was = p.name; p.name = advName(ps, i, nameIn.value);
+      for (const r of rounds) r.steps = r.steps.map((st) => st.map((n) => n === was ? p.name : n));
+      if (sug.synthesis?.by === was) { sug.synthesis.by = p.name; $("#adv-synth-by").textContent = p.name; }
+      sugEdit("participants", "rounds");
+      all(`[data-pn="${i}"]`, (s) => { s.textContent = p.name; });
+      all("[data-ar]", (x) => paint(x, rounds[+x.dataset.ar])); warn();
+    });
+    nameIn.addEventListener("change", () => { nameIn.value = p.name; });  // blank or already taken: show the name it got
+    const rp = el.querySelector('[data-af="role_prompt"]');
+    rp.addEventListener("input", () => {
+      p.role_prompt = rp.value; sugEdit("participants");
+      el.querySelector("[data-adapted]").hidden = p.role === "custom" || rp.value === S.catalog.roles[p.role]?.prompt;
+    });
+    el.querySelectorAll("select[data-af]").forEach((s) => s.onchange = () => {
+      const f = s.dataset.af;
+      if (f === "role" && s.value !== "custom" && p.role_prompt.trim() && p.role_prompt !== S.catalog.roles[p.role]?.prompt
+        && !confirm("Replace this role prompt with the standard one for the new role?")) { s.value = p.role; return; }
+      p[f] = s.value;
+      if (f === "role" && s.value !== "custom") p.role_prompt = S.catalog.roles[s.value].prompt;
+      if (f === "backend") p.model = models(p.backend)[0]?.id || "";
+      if (f === "backend" || f === "model") {
+        const ef = efforts(p.backend, p.model); if (!ef.includes(p.effort)) p.effort = ef.includes("high") ? "high" : ef[ef.length - 1];
+      }
+      sugEdit("participants"); redrawAdvisor();
+    });
+  });
+  all("[data-aprm]", (b) => b.onclick = () => {
+    const [gone] = ps.splice(+b.dataset.aprm, 1);
+    for (const r of rounds) r.steps = r.steps.map((st) => st.filter((n) => n !== gone.name)).filter((st) => st.length);
+    if (sug.synthesis?.by === gone.name) sug.synthesis.by = "";
+    sugEdit("participants", "rounds"); redrawAdvisor();
+  });
+  if ($("#adv-padd")) $("#adv-padd").onclick = () => {
+    const { id, ...p } = newParticipant(ps, "judge");
+    p.name = advName(ps, ps.length, p.name); p.why = ""; ps.push(p);
+    for (const r of rounds) if (r.steps.flat().length) r.steps.push([p.name]);  // like in the bottom bar: speaks after everyone else
+    sugEdit("participants", "rounds"); redrawAdvisor(); focusLast('[data-af="name"]');
+  };
+}
 const OTHER = "Other";  // the same name as advisor.py:OTHER
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
@@ -1022,10 +1200,8 @@ function advisorCard(t) {
   if (!sug) return `<div class="card span2 advisor">${head}
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
-  const applied = new Set(sug.applied || []);
-  const own = advTicks(), ticked = (part) => own[part] ?? !applied.has(part);
   const box = (part, body, whyKey) => `<div class="adv-sec">
-      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${ticked(part) ? "checked" : ""} ${busy ? "disabled" : ""}><b>${PART_LABELS[part]}</b>${applied.has(part) ? ` <span class="ok">applied ✓</span>` : ADV_REPLACES.has(part) ? ` <span class="muted">· replaces yours</span>` : ""}</label>
+      <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${advTicked(sug, part) ? "checked" : ""} ${busy ? "disabled" : ""}><b>${PART_LABELS[part]}</b> <span data-state="${part}">${advState(sug, part)}</span></label>
       ${body}${whyKey ? why(whyKey) : ""}</div>`;
   const cur = (html) => `<p class="adv-cur"><span class="muted">Now:</span> ${html}</p>`;
   // one box per question, and a last one for anything else
@@ -1033,7 +1209,6 @@ function advisorCard(t) {
   const ans = S.advAnswers || (S.advAnswers = asked.map((q) => (sug.answers || []).find((a) => a.q === q)?.a || ""));
   const earlier = (sug.answers || []).filter((a) => a.a && !asked.includes(a.q));
   const ps = sug.participants || [];
-  const pname = (n) => esc(n);
   // the suggestion holds only what the advisor gave; the rest stays as it is now
   const HD = S.catalog.helper_defaults || {}, H = sug.helpers || {};
   const TH = { scout: { ...(HD.scout || {}), ...((t.helpers || {}).scout || {}) },
@@ -1042,20 +1217,20 @@ function advisorCard(t) {
   const u = sug.usage || {};
   const secs = [];
   const facts = sug.moderator_facts || [];
-  if (sug.discussion_questions.length) secs.push(box("brief", `<ol class="adv-list">${sug.discussion_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>
-      ${facts.length ? `<p class="muted">From your answers:</p><ul class="adv-list">${facts.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}
+  secs.push(box("brief", `${editList("discussion_questions", sug.discussion_questions, "question")}
+      ${facts.length || (sug.edited || []).includes("moderator_facts") ? `<p class="muted">From your answers:</p>${editList("moderator_facts", facts, "fact")}` : ""}
       <p class="muted">Added to the topic under “Questions to answer”, with ${facts.length ? "these facts and anything you type above before applying" : "your answers"}.</p>`));
-  if (sug.instructions) secs.push(box("instructions", `<pre class="adv-pre">${esc(sug.instructions)}</pre>
+  secs.push(box("instructions", `<textarea id="adv-instr" class="instr-input" data-fit rows="4" maxlength="50000" aria-label="Suggested chat instructions">${esc(sug.instructions)}</textarea>
       ${(t.instructions || "").trim() ? `<details class="adv-cur"><summary class="muted">Now: your current instructions (replaced if ticked)</summary><pre class="adv-pre">${esc(t.instructions)}</pre></details>` : cur("none")}`));
-  if (ps.length) secs.push(box("participants", `<table class="adv-table"><tr><th>Name</th><th>Model · effort</th><th>Role</th><th>Why</th></tr>
-      ${ps.map((p) => `<tr><td class="${p.backend}"><b>${esc(p.name)}</b></td><td>${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)}</td>
-        <td>${esc(S.catalog.roles[p.role]?.label || p.role)}${p.role === "custom" || p.role_prompt !== S.catalog.roles[p.role]?.prompt ? " <span class=muted>(adapted)</span>" : ""}
-          <div class="adv-role">${esc(p.role_prompt)}</div></td><td class="muted">${esc(p.why)}</td></tr>`).join("")}</table>
+  if (ps.length) secs.push(box("participants", `<div class="participants">${ps.map((p, i) => advPCard(p, i, ps.length)).join("")}</div>
+      <button class="link" id="adv-padd" ${ps.length >= MAXP ? "disabled" : ""}>+ Add participant</button>
       ${cur(t.participants.map((p) => `${esc(p.name)} <span class="muted">(${esc(modelLabel(p.backend, p.model))} · ${esc(p.effort)})</span>`).join(", ") || "none")}
       <p class="muted">Replaces the current participants.</p>`, "panel"));
-  if ((sug.rounds || []).length) secs.push(box("rounds", `<ol class="adv-list">${sug.rounds.map((r) => `<li>${r.steps.map((st) => st.map(pname).join(" ‖ ")).join(" → ")}${r.goal ? ` <span class="muted">— ${esc(r.goal)}</span>` : ""}</li>`).join("")}</ol>
+  if (ps.length) secs.push(box("rounds", `${(sug.rounds || []).map((r, i) => advRound(r, i, ps, sug.rounds.length)).join("")}
+      <button class="link" id="adv-radd" ${(sug.rounds || []).length >= 20 ? "disabled" : ""}>+ Add round</button>
+      <label class="inline adv-pause">Pause for your decision after <input type="number" id="adv-pause" min="1" max="10" value="${sug.pause_after || 1}"> round(s)</label>
       <p class="warn-note" id="adv-round-warn" ${roundNameWarn(sug, t, false) ? "" : "hidden"}>⚠ ${esc(roundNameWarn(sug, t, false))}</p>
-      <p class="muted">Pause for your decision after ${sug.pause_after} round${sug.pause_after > 1 ? "s" : ""}. ‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
+      <p class="muted">‖ = in parallel, → = in turn. Prefills the bottom bar for each round (plan and goal as the note); you can still change it. Needs the suggested participants (or ones with the same names).</p>`, "rounds"));
   const helperText = (sc, rv) => `<ul class="adv-list">
       <li>Scout: ${sc.enabled ? `on · ${esc(modelLabel(sc.backend, sc.model))} · ${esc(sc.effort)} · ${sc.max_words} words${sc.brief_only ? " · participants use only the brief" : ""}` : "off"}</li>
       <li>Round reviewer: ${rv.facilitator || rv.judge ? `${[rv.facilitator && "facilitator", rv.judge && `judge${rv.stop_on_converge ? " (stops early)" : ""}`].filter(Boolean).join(" + ")} · ${esc(modelLabel(rv.backend, rv.model))} · ${esc(rv.effort)}` : "off"}</li></ul>`;
@@ -1079,7 +1254,7 @@ function advisorCard(t) {
       <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion</button></div>
     <div class="adv-grid">${secs.join("")}</div>
     ${why("cost")}
-    ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by ${esc(sug.synthesis.by)}.</p>` : ""}
+    ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by <span id="adv-synth-by">${esc(sug.synthesis.by)}</span>.</p>` : ""}
     <div class="row" style="gap:8px;margin-top:12px">
       <button id="adv-apply" class="primary" ${busy ? "disabled" : ""}>Apply selected</button>
       <button class="link" id="adv-all">select all</button><button class="link" id="adv-none">none</button>
@@ -1099,13 +1274,21 @@ function wireAdvisor() {
     await refresh(); renderSetup(); renderDecision();
   };
   const answers = () => S.sug ? [...(S.sug.questions_for_moderator || []), OTHER].map((q, i) => ({ q, a: S.advAnswers?.[i] || "" })) : null;
-  $("#adv-run").onclick = () => go(answers(), true);
+  $("#adv-run").onclick = () => {
+    if (S.sug?.edited?.length && !confirm("Start over with a new suggestion? It replaces this one, with your edits.")) return;
+    go(answers(), true);
+  };
   document.querySelectorAll("[data-ans]").forEach((el) => {
     const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
     fit(); el.oninput = () => { S.advAnswers[+el.dataset.ans] = el.value; fit(); };
   });
   if ($("#adv-update")) $("#adv-update").onclick = () => go(answers());
   if (!$("#adv-apply")) return;
+  wireAdvisorEdit();
+  document.querySelectorAll(".advisor [data-fit]").forEach((el) => {
+    const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
+    fit(); el.addEventListener("input", fit);
+  });
   const boxes = () => [...document.querySelectorAll("[data-part]")];
   const warnRounds = () => {
     const w = $("#adv-round-warn"); if (!w) return;
@@ -1129,7 +1312,9 @@ function wireAdvisor() {
     await refresh(); renderSetup(); renderDecision();
   };
   $("#adv-drop").onclick = async () => {
-    if ((S.sug?.answers || []).some((a) => a.a) && !confirm("Discard the suggestion? The advisor then forgets your answers too.")) return;
+    const lost = [S.sug?.edited?.length && "Your edits to it are lost.", (S.sug?.answers || []).some((a) => a.a) && "The advisor then forgets your answers too."].filter(Boolean);
+    if (lost.length && !confirm(`Discard the suggestion? ${lost.join(" ")}`)) return;
+    clearTimeout(S.sugT); S.sugPending = null; await sugQueue;
     await api("DELETE", `/api/themes/${encodeURIComponent(S.slug)}/suggestion`);
     S.advAnswers = null; await refresh(); renderSetup();
   };
@@ -1568,6 +1753,10 @@ function planSteps() {
 }
 
 async function flushSave() {
+  const sent = await Promise.allSettled([flushChatSave(), flushSugSave()]);  // one failing doesn't stop the other
+  const bad = sent.find((r) => r.status === "rejected"); if (bad) throw bad.reason;
+}
+async function flushChatSave() {
   const p = S.pending; if (!p) return onItsWay.chat;  // nothing waiting; one may still be on its way
   S.pending = null; clearTimeout(S.saveT);
   try { await save(p.patch, p.slug); }
@@ -1583,6 +1772,7 @@ async function flushAll() {
   if (sent.every((r) => r.status === "fulfilled")) return true;
   if (!document.getElementById("signin") && !confirm("Your last edit couldn't be saved. Leave this page and lose it?")) return false;
   clearTimeout(S.saveT); S.pending = null;
+  clearTimeout(S.sugT); S.sugPending = null;
   if (pendingSave) { clearTimeout(pendingSave.timer); pendingSave = null; }
   return true;
 }

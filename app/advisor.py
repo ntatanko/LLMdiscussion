@@ -138,8 +138,13 @@ These are settled. Do not ask any of them again, also not reworded, split up or 
 """
     prev = ""
     if previous:
-        keep = {k: previous.get(k) for k in ("summary", "participants", "rounds", "helpers") if previous.get(k)}
-        prev = f"\n## Your previous suggestion (revise it using what the moderator told you)\n```json\n{json.dumps(keep, ensure_ascii=False, indent=1)[:12000]}\n```\n"
+        edited = previous.get("edited") or []
+        keep = {k: previous.get(k) for k in dict.fromkeys(["summary", *edited, "participants", "rounds", "helpers"])
+                if previous.get(k) or k in edited}
+        prev = f"\n## Your previous suggestion (revise it using what the moderator told you)\n```json\n{json.dumps(keep, ensure_ascii=False, indent=1)[:12000 if not edited else 40000]}\n```\n"
+        if edited:
+            prev += (f"The moderator edited these parts by hand: {', '.join(f'`{k}`' for k in edited)}. Keep their version; "
+                     "change it only where a new answer makes that necessary.\n")
     cur = [{k: p.get(k) for k in ("name", "backend", "model", "effort", "role")} for p in theme.get("participants", [])]
     prompt = f"""# Suggest a discussion setup
 
@@ -416,6 +421,45 @@ def normalize(raw: dict, models: dict, file_paths: list[str], answers: list[dict
     return out
 
 
+# ---------- the moderator's edits ----------
+
+# what can be edited in the card -> the part it is applied with
+EDITABLE = {"discussion_questions": "brief", "moderator_facts": "brief", "instructions": "instructions",
+            "participants": "participants", "rounds": "rounds", "pause_after": "rounds"}
+
+
+def edit(sug: dict, patch: dict) -> dict:
+    """Put the moderator's edits into a saved suggestion (changed in place). An edited part no longer
+    counts as applied. ValueError when two participants share a name: the round plan goes by name."""
+    for k in ("discussion_questions", "moderator_facts"):
+        if k in patch:
+            patch[k] = [x.strip() for x in patch[k] if x.strip()]
+    ps = patch.get("participants", sug.get("participants") or [])
+    for p in ps:
+        p["name"] = p["name"].strip()
+    lookup = {p["name"].lower(): p["name"] for p in ps}
+    if "" in lookup or len(lookup) < len(ps):
+        raise ValueError("every participant needs a name of its own")
+    if "participants" in patch or "rounds" in patch:
+        rounds = []
+        for r in patch.get("rounds", sug.get("rounds") or []):
+            steps, spoke = [], set()
+            for step in r["steps"]:
+                got = [n for n in dict.fromkeys(lookup.get(x.strip().lower()) for x in step) if n and n not in spoke]
+                spoke.update(got)
+                if got:
+                    steps.append(got)
+            rounds.append({"steps": steps, "goal": r.get("goal", "").strip()})  # may be empty: apply() skips it
+        sug["rounds"] = rounds
+    sug.update({k: v for k, v in patch.items() if k in EDITABLE and k != "rounds"})
+    if "synthesis_by" in patch and isinstance(sug.get("synthesis"), dict):
+        sug["synthesis"]["by"] = lookup.get(patch["synthesis_by"].strip().lower(), "")
+    changed = [k for k in EDITABLE if k in patch]
+    sug["edited"] = [k for k in EDITABLE if k in changed or k in (sug.get("edited") or [])]
+    sug["applied"] = [p for p in sug.get("applied") or [] if p not in {EDITABLE[k] for k in changed}]
+    return sug
+
+
 # ---------- apply ----------
 
 BLOCK_START, BLOCK_END = "<!-- advisor -->", "<!-- /advisor -->"
@@ -442,13 +486,14 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
     a part listed in `skipped` there was not applied."""
     notes = [] if notes is None else notes
     parts = [p for p in parts if p in PARTS]
+    edited = sug.get("edited") or []  # the moderator may also have emptied a part
     if "brief" in parts:
         extra = []
         if sug.get("discussion_questions"):
             extra.append("## Questions to answer\n" + "\n".join(f"{i + 1}. {q}" for i, q in enumerate(sug["discussion_questions"])))
         # the advisor's short version of the answers it knew, and word for word what was typed after that
         facts = sug.get("moderator_facts") or []
-        known = {a["q"]: a.get("a") for a in sug.get("answers") or []} if facts else {}
+        known = {a["q"]: a.get("a") for a in sug.get("answers") or []} if facts or "moderator_facts" in edited else {}
         answered = [a for a in (answers or []) if str(a.get("a", "")).strip() and known.get(a["q"]) != a["a"].strip()]
         rows = [f"- {f}" for f in facts] + [f"- **{'Also' if a['q'] == OTHER else a['q']}**{':' if a['q'] == OTHER else ''} {a['a'].strip()}"
                                             for a in answered]
@@ -456,13 +501,20 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
             extra.append("## Moderator's answers\n" + "\n".join(rows))
         if extra:
             theme["brief"] = _put_block(theme.get("brief", ""), "\n\n".join(extra))
-    if "instructions" in parts and sug.get("instructions"):
+        elif {"discussion_questions", "moderator_facts"} & set(edited):
+            theme["brief"] = _BLOCK.sub("", theme.get("brief", "")).rstrip()
+    if "instructions" in parts and (sug.get("instructions") or "instructions" in edited):
         theme["instructions"] = sug["instructions"]
     if "participants" in parts and sug.get("participants"):
-        theme["participants"] = [{"id": uuid.uuid4().hex[:8], **{k: p[k] for k in
+        # same name, same id: a round plan applied earlier still finds its participants
+        had = {p["name"].lower(): p["id"] for p in theme.get("participants") or []}
+        theme["participants"] = [{"id": had.pop(p["name"].lower(), None) or uuid.uuid4().hex[:8], **{k: p[k] for k in
                                   ("name", "backend", "model", "effort", "role", "role_prompt")}}
                                  for p in sug["participants"]]
-    if "rounds" in parts and sug.get("rounds"):
+    if "rounds" in parts and not any(r["steps"] for r in sug.get("rounds") or []):
+        notes.append("Round plan not applied: nobody speaks in it.")
+        parts.remove("rounds")
+    if "rounds" in parts:
         ids = {p["name"].lower(): p["id"] for p in theme["participants"]}
         wanted = {n for r in sug["rounds"] for st in r["steps"] for n in st}
         missing = sorted(n for n in wanted if n.lower() not in ids)

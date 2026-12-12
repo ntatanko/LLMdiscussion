@@ -2329,3 +2329,46 @@ def test_a_round_missing_from_the_listing_still_counts(monkeypatch):
     real = Path.glob
     monkeypatch.setattr(Path, "glob", lambda self, pat, **k: [f for f in real(self, pat, **k) if f.name != "round-02.json"])
     assert T.list_round_numbers(T.theme_dir(t["slug"])) == [1, 2]
+
+
+def test_a_suggestion_can_be_edited_before_applying():
+    import json as _json
+    from app import advisor as A
+    from app.main import app
+    t = T.create_theme("edit advice", "Mine")
+    s, d = t["slug"], T.theme_dir(t["slug"])
+    seat = {"backend": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "critic", "role_prompt": "x", "why": "w"}
+    (d / "rounds").mkdir(exist_ok=True)
+    (d / A.SUGGESTION).write_text(_json.dumps({
+        "at": "t1", "discussion_questions": ["Old?"], "moderator_facts": ["Fact"], "instructions": "Old rules",
+        "participants": [{"name": "A", **seat}, {"name": "B", **seat}], "rounds": [{"steps": [["A", "B"]], "goal": "g"}],
+        "pause_after": 1, "synthesis": {"template": "summary", "by": "A"}, "answers": [{"q": "Q?", "a": "Fact long"}]}))
+    c, url = signed_in(app), f"/api/themes/{s}/suggestion"
+    every = {"parts": ["brief", "instructions", "participants", "rounds"]}
+    before = c.post(f"{url}/apply", json=every).json()
+    assert c.put(url, json={"at": "t0", "instructions": "late"}).status_code == 409  # meant for an older suggestion
+    two = [{"name": "A", **seat}, {"name": " a ", **seat}]
+    assert c.put(url, json={"at": "t1", "participants": two}).status_code == 400     # the plan goes by name
+    assert c.put(url, json={"at": "t1", "participants": two[:1]}).status_code == 422
+
+    sug = c.put(url, json={"at": "t1", "discussion_questions": ["New?", " "], "moderator_facts": [],
+                           "participants": [{"name": "A", **seat, "role_prompt": "mine"}, {"name": "Zed", **seat}],
+                           "rounds": [{"steps": [["Zed"], [], ["a", "Zed", "Ghost"]], "goal": "first"}, {"steps": [], "goal": ""}],
+                           "pause_after": 2, "synthesis_by": "Zed"}).json()
+    assert sug["discussion_questions"] == ["New?"] and sug["synthesis"]["by"] == "Zed"
+    assert sug["rounds"][0]["steps"] == [["Zed"], ["A"]] and sug["applied"] == ["instructions"]
+    assert T.load_theme(s)["participants"] == before["participants"]  # nothing changes until it is applied
+    th = c.post(f"{url}/apply", json={**every, "answers": [{"q": "Q?", "a": "Fact long"}]}).json()
+    ids = {p["name"]: p["id"] for p in th["participants"]}
+    assert ids["A"] == before["participants"][0]["id"] and th["participants"][0]["role_prompt"] == "mine"
+    assert th["suggested_rounds"] == [{"plan": [[ids["Zed"]], [ids["A"]]], "note": "first"}] and th["suggested_pause"] == 2
+    assert "New?" in th["brief"] and "Old?" not in th["brief"] and "Fact" not in th["brief"]  # a removed fact stays out
+    # the advisor sees the edits when it revises
+    prompt, _ = A.build_advisor_prompt(th, {"claude": {}, "agy": {}}, None, c.get(url).json())
+    assert "edited these parts by hand" in prompt and "New?" in prompt
+    # emptied parts clear what was applied; an empty plan is reported
+    c.put(url, json={"at": "t1", "discussion_questions": [], "instructions": "", "rounds": []})
+    th = c.post(f"{url}/apply", json=every).json()
+    assert th["brief"] == "Mine" and th["instructions"] == ""
+    sug = c.get(url).json()
+    assert "rounds" not in sug["applied"] and "nobody speaks" in sug["apply_notes"][0]
