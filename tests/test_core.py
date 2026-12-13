@@ -2517,3 +2517,13 @@ def test_the_reviewer_can_suggest_a_panel_change(monkeypatch):
     # the suggested setup's plan for the coming round is what a change is compared with
     th |= {"suggested_rounds": [{"plan": plan}, {"plan": [[before[0]["id"]]]}], "suggested_from": 0}
     assert H.planned_next(th, rs) == [[before[0]["id"]]] and H.parse_change(th, rs, '{"steps": [["Claude"]]}') is None
+
+
+def test_a_new_role_is_applied_to_the_same_participant():
+    from app import helpers as H
+
+    t = T.create_theme("role")
+    a, b = [dict(p) for p in t["participants"][:2]]
+    plan = H.apply_change(t, {"steps": [[b["name"]], [a["name"]]], "role": {"name": b["name"], "role_prompt": "You check."}})
+    assert plan == t["round_plan"] == [[b["id"]], [a["id"]]] and t["participants"][0] == a
+    assert t["participants"][1] == b | {"role": "custom", "role_prompt": "You check."}
