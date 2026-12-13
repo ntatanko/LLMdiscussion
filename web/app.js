@@ -1722,7 +1722,7 @@ function renderDecision() {
         <select id="synth-by" style="max-width:220px">${opts(synthOpts, sel("ld.synth"))}</select>
       </div>
       <input id="synth-name" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
-      <input id="synth-extra" style="margin-top:8px" placeholder="Extra instruction for the synthesis (optional)">
+      <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'"></textarea>
       <div class="row" style="margin-top:12px">
         <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
         <button id="digest" ${nR >= 2 ? "" : "disabled"} title="Replace rounds 1..N in future prompts with a compressed digest, written by the model selected above">Compress rounds 1–</button>
