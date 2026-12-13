@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -2640,3 +2641,33 @@ def test_a_deleted_document_can_be_erased_for_good():
         for bad in (file, "../../chat.json", "../../b.md"):
             assert cl.post(f"/api/themes/{s}/outputs-purge", json={"file": bad}).status_code == 404
         assert (d / "b.md").exists() and (d / "chat.json").exists()
+
+
+def test_pages_say_what_is_running_and_pdfs_come_as_a_zip(monkeypatch):
+    import io
+    import zipfile
+    from app import pdf as P
+    from app.main import app
+
+    h = runner.Hub()
+    q = asyncio.Queue()
+    h.subscribers.add(q)
+    h.activity = "Running discussion round 2"
+    h.activity = "Running discussion round 2"  # the same text again: no new event
+    assert q.qsize() == 1 and q.get_nowait() == {"type": "activity", "text": "Running discussion round 2"}
+
+    monkeypatch.setattr(P, "render_pdf", lambda text, theme, out: out.write_bytes(b"%PDF " + text.encode()))
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "zip", "brief": "b"}).json()["slug"]
+        for n in ("a.md", "b.md"):
+            (T.theme_dir(s) / n).write_text(n)
+        r = cl.post(f"/api/themes/{s}/pdfs", json={"names": ["a.md", "b.md", "a.md"]})
+        z = zipfile.ZipFile(io.BytesIO(r.content))
+        assert r.headers["content-type"] == "application/zip" and sorted(z.namelist()) == ["a.pdf", "b.pdf"]
+        assert z.read("b.pdf") == b"%PDF b.md" and (T.theme_dir(s) / "a.pdf").exists()
+        for bad in (["chat.json"], ["rounds/digest.md"], ["c.md"], []):
+            assert cl.post(f"/api/themes/{s}/pdfs", json={"names": bad}).status_code in (400, 404, 422)
+        runner.hub(s).activity = "Generating report"
+        runner.hub(s).task = type("Job", (), {"done": lambda self: False})()  # busy
+        assert next(t for t in cl.get("/api/themes").json() if t["slug"] == s)["activity"] == "Generating report"
+        runner.hub(s).task = None

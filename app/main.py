@@ -13,7 +13,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -231,7 +231,12 @@ class ThemeUpdate(BaseModel):
 
 @app.get("/api/themes")
 def get_themes():
-    return T.list_themes()
+    out = T.list_themes()
+    for t in out:  # what a running chat is doing, for the sidebar and project pages
+        h = runner.HUBS.get(t["slug"])
+        if h and h.busy and h.activity:
+            t["activity"] = h.activity
+    return out
 
 
 @app.post("/api/themes")
@@ -644,6 +649,37 @@ def pdf(slug: str, name: str = "summary.md"):
     except PdfUnavailable as e:
         raise HTTPException(501, str(e))
     return FileResponse(out, media_type="application/pdf", filename=f"{slug}-{out.name}")
+
+
+class PdfsBody(BaseModel):
+    names: list[str] = Field(min_length=1, max_length=50)
+
+
+@app.post("/api/themes/{slug}/pdfs")
+def pdfs(slug: str, body: PdfsBody):
+    """Render several documents to PDF (each also saved in the chat folder) and download them as one zip."""
+    import io
+    import zipfile
+
+    from .pdf import PdfUnavailable, render_pdf
+    theme = _theme_or_404(slug)
+    names = list(dict.fromkeys(body.names))
+    if any(not T.is_output_name(n) or n.startswith("rounds/") for n in names):
+        raise HTTPException(400, "unknown document")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in names:
+            text = T.read_output(slug, n)
+            if text is None:
+                raise HTTPException(404, f"{n} not found")
+            out = T.theme_dir(slug) / (Path(n).stem + ".pdf")
+            try:
+                render_pdf(text, theme, out)
+            except PdfUnavailable as e:
+                raise HTTPException(501, str(e))
+            z.write(out, out.name)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{slug}-pdfs.zip"'})
 
 
 @app.delete("/api/themes/{slug}/outputs/{name:path}")

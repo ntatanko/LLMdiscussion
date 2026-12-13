@@ -19,6 +19,8 @@ if (window.DOMPurify) DOMPurify.addHook("afterSanitizeAttributes", (el) => {
 const openDialog = (sel) => { const dlg = $(sel); dlg.returnValue = ""; dlg.showModal(); };
 try { S.decMin = localStorage.getItem("ld.decMin") === "1"; } catch { S.decMin = false; }
 const STATUS = { idle: "Not started", running: "Running", awaiting_decision: "Your move", finished: "Finished" };
+// what a chat is doing, e.g. "Running discussion round 3" or "Generating report", instead of a bare "Running"
+const statusText = (t) => (t.status === "running" && t.activity) || STATUS[t.status] || t.status;
 const ACCESS = {
   readonly: ["Hybrid · read-only tools", "Pinned files go into the prompt; models can open and search other files in the chat themselves. Shell commands, reads outside the chat and URL fetches are refused by the CLIs. Any change they make is reverted. Only Docker also enforces this at the OS level."],
   paste: ["Paste only", "Only pinned files, pasted into the prompt. No file tools: fastest and most predictable."],
@@ -176,7 +178,7 @@ async function loadThemes() {
   const chat = (t, inProj) => `
     <a href="#${esc(t.slug)}" data-slug="${esc(t.slug)}" class="${t.slug === S.slug ? "active" : ""} ${inProj ? "in-proj" : ""}">
       <div class="t">${esc(t.title)}</div>
-      <div class="s"><span class="dot ${t.status}"></span>${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</div>
+      <div class="s"><span class="dot ${t.status}"></span>${esc(statusText(t))} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</div>
     </a>`;
   const closed = closedProjects(), known = new Set(S.projects.map((p) => p.slug));
   const projects = S.projects.map((p) => {
@@ -431,7 +433,7 @@ function renderProject() {
         <button id="pnew-chat" class="primary">+ New chat in this project</button></div>
       <div class="proj-chats">${chats.map((t) => `
         <a href="#${esc(t.slug)}" data-open="${esc(t.slug)}"><span class="dot ${t.status}"></span><b>${esc(t.title)}</b>
-          <span class="muted">${STATUS[t.status] || t.status} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</span></a>`).join("") ||
+          <span class="muted">${esc(statusText(t))} · ${t.rounds} round${t.rounds === 1 ? "" : "s"}</span></a>`).join("") ||
         `<p class="muted">No chats yet. Each chat has its own topic, participants and discussion, and shares this project's files and instructions.</p>`}</div>
       <p class="muted">Folder: <span class="mono">${esc(S.pd.path)}</span></p>
     </div>
@@ -607,6 +609,10 @@ function connect() {
         loadThemes();
         if (ev.status !== "running") loadQuota(true);  // a round just used quota
         break;
+      case "activity":
+        if (S.d) { S.d.activity = ev.text; paintStatus(); }
+        loadThemes();
+        break;
       case "error":
         alert(ev.message);
         break;
@@ -638,6 +644,13 @@ function isNearBottom() { const b = $("#tab-discussion"); return b.scrollHeight 
 function scrollToEnd() { const b = $("#tab-discussion"); b.scrollTop = b.scrollHeight; }
 
 // ---------- rendering ----------
+function paintStatus() {
+  if (!S.d) return;
+  const st = S.d.busy ? "running" : S.d.theme.status;
+  $("#status-pill").className = `pill ${st}`;
+  $("#status-pill").textContent = statusText({ status: st, activity: S.d.activity });
+  const bar = $("#running-text"); if (bar) bar.textContent = S.d.activity || "Running…";
+}
 function renderAll() {
   $("#empty").hidden = !!S.d; $("#theme").hidden = !S.d;
   if (!S.d) return;
@@ -647,9 +660,7 @@ function renderAll() {
   $("#crumb").innerHTML = pr ? `📁 <a href="#project/${esc(t.project)}" data-crumb="${esc(t.project)}">${esc(pr.title)}</a> ›` : "";
   if (pr) $("#crumb a").onclick = (e) => { e.preventDefault(); openProject(t.project); };
   if (document.activeElement !== $("#title")) $("#title").value = t.title;
-  const st = S.d.busy ? "running" : t.status;
-  $("#status-pill").className = `pill ${st}`;
-  $("#status-pill").textContent = S.d.busy && S.d.activity ? `${STATUS.running}: ${S.d.activity}` : STATUS[st] || st;
+  paintStatus();
   $("#notice").hidden = !t.notice; $("#notice").textContent = t.notice || "";
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === S.tab));
   for (const k of ["setup", "discussion", "outputs"]) $(`#tab-${k}`).hidden = k !== S.tab;
@@ -1022,7 +1033,7 @@ function advisorSpec() {
   const ef = efforts(sp.backend, sp.model); if (!ef.includes(sp.effort)) sp.effort = ef.includes("high") ? "high" : ef[ef.length - 1];
   return sp;
 }
-const advRunning = () => S.d.busy && /^Advisor/.test(S.d.activity || "");
+const advRunning = () => S.d.busy && /^Suggesting the setup/.test(S.d.activity || "");
 function advisorProgress() {
   const l = Object.values(S.live).find((x) => x.participant?.name === "Advisor");
   if (!l) return "Starting…";  // the chat is being prepared, no model is called yet
@@ -1602,7 +1613,7 @@ function changeBox(t, nR) {
 function renderDecision() {
   const el = $("#decision"), t = S.d.theme;
   if (S.d.busy) {
-    el.innerHTML = `<div class="running-bar"><span class="dot running"></span><span class="grow">${esc(S.d.activity || "Running…")}</span>
+    el.innerHTML = `<div class="running-bar"><span class="dot running"></span><span class="grow" id="running-text">${esc(S.d.activity || "Running…")}</span>
       <button class="danger" id="stop">■ Stop</button></div>`;
     $("#stop").onclick = () => api("POST", `/api/themes/${encodeURIComponent(S.slug)}/cancel`);
     return;
@@ -1911,7 +1922,8 @@ async function renderOutputs() {
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${docs.filter((d) => d && !d.name.startsWith("rounds/")).length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
-      <span class="grow"></span><button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : ""}
+      <span class="grow"></span><button class="link" id="docs-pdf" disabled>⤓ save selected as PDF</button>
+      <button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : ""}
     ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row">${d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${esc(d.name)}</h2>
       ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
@@ -1981,9 +1993,23 @@ async function renderOutputs() {
     const n = docPicked().length, all = $("#docs-all"); if (!all) return;
     all.checked = n > 0 && n === docPicks().length; all.indeterminate = n > 0 && n < docPicks().length;
     $("#docs-del").disabled = !n || S.d.busy; $("#docs-del").textContent = `🗑 delete selected${n ? ` (${n})` : ""}`;
+    $("#docs-pdf").disabled = !n; $("#docs-pdf").textContent = `⤓ save selected as PDF${n ? ` (${n})` : ""}`;
   };
   docPicks().forEach((c) => c.onchange = syncDocs);
   if ($("#docs-all")) $("#docs-all").onchange = (e) => { docPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
+  if ($("#docs-pdf")) $("#docs-pdf").onclick = async () => {
+    const b = $("#docs-pdf"), names = docPicked().map((c) => c.dataset.docpick), slug = S.slug;
+    b.disabled = true; b.textContent = "rendering…";
+    try {  // one: the PDF itself; several: one zip, since browsers block many downloads at once
+      const r = names.length === 1
+        ? await fetch(`/api/themes/${encodeURIComponent(slug)}/pdf?name=${encodeURIComponent(names[0])}`)
+        : await fetch(`/api/themes/${encodeURIComponent(slug)}/pdfs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names }) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.detail || r.statusText); return; }
+      const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+      a.href = url; a.download = names.length === 1 ? `${slug}-${names[0].replace(/\.md$/, "")}.pdf` : `${slug}-pdfs.zip`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } finally { if (S.slug === slug) syncDocs(); }
+  };
   if ($("#docs-del")) $("#docs-del").onclick = async () => {
     const slug = S.slug, names = docPicked().map((c) => c.dataset.docpick);
     if (!confirm(`Delete ${names.length === 1 ? names[0] : `these ${names.length} documents`} (and their PDFs)?\n\n${names.join("\n")}\n\nYou can restore them from “Deleted documents” at the bottom of this tab.`)) return;

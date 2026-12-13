@@ -56,6 +56,13 @@ class Hub:
         for q in list(self.subscribers):
             q.put_nowait(ev)
 
+    def __setattr__(self, name, value):
+        # what the chat is doing is shown on every page: tell the open pages when it changes
+        changed = name == "activity" and value != getattr(self, "activity", None)
+        super().__setattr__(name, value)
+        if changed and "subscribers" in self.__dict__:
+            self.publish({"type": "activity", "text": value})
+
     @property
     def busy(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -492,7 +499,8 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         for k, step in enumerate(steps, start=1):
             if h.cancelled or stop_reason:
                 break
-            h.activity = f"Round {n}, step {k}/{len(steps)}" + (f" (batch {i + 1}/{n_rounds})" if n_rounds > 1 else "")
+            h.activity = (f"Running discussion round {n}" + (f", step {k} of {len(steps)}" if len(steps) > 1 else "")
+                          + (f" ({i + 1} of {n_rounds} in this run)" if n_rounds > 1 else ""))
             members = [by_id[pid] for pid in step]
             visible = [t for t in rnd["turns"] if not t.get("dropped")]
             prompts = await asyncio.to_thread(lambda: [
@@ -572,7 +580,7 @@ async def _run_scout(slug: str) -> None:
     h = hub(slug)
     theme = T.load_theme(slug)
     spec = helpers(theme)["scout"]
-    h.activity = "Scout is reading the context"
+    h.activity = "Scout is reading the files"
     d = T.theme_dir(slug)
     access = await asyncio.to_thread(scout_access, theme, d)
     # taken before the files are read: one added or changed while the Scout works makes the brief stale
@@ -633,6 +641,7 @@ def start_scout(slug: str) -> None:
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
+    h.activity = "Scout is reading the files"
     h.task = asyncio.create_task(_job(slug, lambda: _run_scout(slug), "awaiting_decision"))
 
 
@@ -647,7 +656,7 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
     h = hub(slug)
     theme = T.load_theme(slug)
     d = T.theme_dir(slug)
-    h.activity = "Advisor is reading the topic and files"
+    h.activity = "Suggesting the setup"
     fams = await asyncio.to_thread(list_agy_families, False)
     models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
     prev_path = d / A.SUGGESTION
@@ -684,7 +693,7 @@ def start_advisor(slug: str, spec: dict, answers: list[dict] | None = None, fres
     _check_free(h)
     h.cancelled = False
     status = T.load_theme(slug).get("status", "idle")  # suggesting doesn't change where the chat is
-    h.activity = "Advisor is reading the topic and files"  # set now, so the first refresh shows progress
+    h.activity = "Suggesting the setup"  # set now, so the first refresh shows progress
     h.task = asyncio.create_task(_job(slug, lambda: _run_advisor(slug, spec, answers, fresh), status, status))
 
 
@@ -708,8 +717,7 @@ async def _job(slug: str, coro_factory, final_status: str, failed_status: str = 
             kill_proc(proc)
         end = failed_status if h.cancelled and status == "finished" else status
         await asyncio.to_thread(T.update_theme, slug, lambda theme: theme.update(status=end))
-        h.cancelled = False
-        h.activity = ""
+        h.cancelled = False  # the activity stays until the next job sets its own: pages read it only while busy
         h.live.clear()
         h.claude_limited.clear()
         h.publish({"type": "status", "status": end})
@@ -720,6 +728,8 @@ def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str, fil
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
+    # said before the job starts, so no page shows a bare "Running" (the steps then say more)
+    h.activity = f"Running discussion round {len(T.list_round_numbers(T.theme_dir(slug))) + 1}"
     h.task = asyncio.create_task(
         _job(slug, lambda: _run_batch(slug, n_rounds, plan, note, files), "awaiting_decision"))
 
@@ -737,15 +747,15 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str, name: str 
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
+    tpl = SYNTH_TEMPLATES[template]
+    out = name or tpl["file"]
+    h.activity = f"Generating {tpl['label'].lower()}" + ("" if out == tpl["file"] else f" {out}")
 
     async def go():
         theme = T.load_theme(slug)
         p = _pick(theme, spec) | {"name": f"{_pick(theme, spec)['name']} — synthesis"}
-        tpl = SYNTH_TEMPLATES[template]
-        out = name or tpl["file"]
         prompt = await asyncio.to_thread(build_synthesis_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
                                          tpl["prompt"], extra)
-        h.activity = f"Writing {out}"
         access = await asyncio.to_thread(synthesis_access, theme, T.theme_dir(slug))
         t = await run_turn(slug, theme, p, 0, prompt, access)
         await asyncio.to_thread(enforce_access, slug, access, "synthesis")
@@ -771,7 +781,7 @@ def start_digest(slug: str, spec: dict, upto: int) -> None:
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
-
+    h.activity = f"Compressing rounds 1–{upto}"
     h.task = asyncio.create_task(_job(slug, lambda: _digest_to(slug, spec, upto), "awaiting_decision"))
 
 
