@@ -226,6 +226,13 @@ button.big { padding: 8px 22px; font-size: 15px; }
 .out-head .out-open { font-weight: 650; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .out-head .icon { font-size: 15px; padding: 2px 6px; }
 .out-meta { font-size: 11.5px; padding: 0 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.out-card.folded { height: auto; }
+.out-card.folded > .body { display: none; }
+.out-card.folded > .out-meta { padding-bottom: 0; }
+.out-grid { align-items: start; }
+.out-head .fold { font-size: 12px; padding: 2px 4px; color: var(--muted); }
+.out-group-row { display: flex; align-items: center; gap: 8px; }
+.out-folds { display: flex; gap: 2px; font-size: 12px; }
 .out-section { display: flex; flex-direction: column; gap: 10px; }
 .out-section + .out-section { margin-top: 8px; }
 .out-group { margin: 4px 0 0; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }

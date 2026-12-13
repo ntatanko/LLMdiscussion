@@ -1903,6 +1903,13 @@ const HISTORY = "rounds/discussion.md", roundDoc = (n) => `rounds/round-${String
 const DELETED = "__deleted__";  // the "Deleted (n)" entry of the document list: no file name starts with "_"
 // the list on the left: groups (click a group to see only its cards) and their documents
 const GROUPS = { "@reports": "Reports", "@history": "History", "@other": "Other" };
+// collapsed cards, per chat, kept in this browser
+const foldKey = () => `ld.fold.${S.slug}`;
+const folded = () => { try { return new Set(JSON.parse(localStorage.getItem(foldKey()) || "[]")); } catch { return new Set(); } };
+function setFolded(names, on) {
+  const f = folded(); names.forEach((n) => on ? f.add(n) : f.delete(n));
+  try { localStorage.setItem(foldKey(), JSON.stringify([...f])); } catch {}
+}
 async function renderOutputs() {
   const el = $("#tab-outputs"), slug = S.slug, by = S.d.theme.outputs_by || {};
   const gone = S.d.deleted_outputs || [];
@@ -1953,8 +1960,9 @@ async function renderOutputs() {
         <button class="link" data-restore="${esc(x.file)}" ${off}>↺ restore</button>
         <button class="link danger" data-purge="${esc(x.file)}" data-name="${esc(x.name)}" ${off} title="Erase it for good: it can't be restored afterwards">✕ delete forever</button></div>`).join("")}</details>` : "";
   // a card of the same size for every document; the one chosen in the list is shown whole
-  const card = (d) => `<div class="card out-card ${isHist(d.name) ? "history" : ""}" data-out="${esc(d.name)}">
-      <div class="out-head">${isReport(d.name) ? `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>` : ""}
+  const fold = folded();
+  const card = (d) => `<div class="card out-card ${isHist(d.name) ? "history" : ""} ${fold.has(d.name) ? "folded" : ""}" data-out="${esc(d.name)}">
+      <div class="out-head"><button class="link icon fold" data-fold="${esc(d.name)}" aria-expanded="${!fold.has(d.name)}" title="${fold.has(d.name) ? "Expand" : "Collapse"}">${fold.has(d.name) ? "▸" : "▾"}</button>${isReport(d.name) ? `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>` : ""}
         <button class="link out-open ${isReport(d.name) ? "mono" : ""}" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(title(d.name))}</button><span class="grow"></span>
         <button class="link icon" data-pdf="${esc(d.name)}" title="Save as PDF">⤓</button>
         <button class="link icon" data-copy="${esc(d.name)}" title="Copy markdown">⧉</button>
@@ -1973,7 +1981,8 @@ async function renderOutputs() {
     const bulk = g === "@reports" && ds.length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
       <span class="grow"></span><button class="link" id="docs-pdf" disabled>⤓ save selected as PDF</button>
       <button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : "";
-    return `<section class="out-section">${sel === g ? "" : `<h3 class="out-group"><button class="link" data-outsel="${g}">${GROUPS[g]}</button></h3>`}${bulk}
+    const folds = ds.length > 1 ? `<span class="out-folds"><button class="link" data-foldall="${g}" data-v="1">collapse all</button><button class="link" data-foldall="${g}" data-v="0">expand all</button></span>` : "";
+    return `<section class="out-section"><div class="out-group-row">${sel === g ? "" : `<h3 class="out-group"><button class="link" data-outsel="${g}">${GROUPS[g]}</button></h3>`}<span class="grow"></span>${folds}</div>${bulk}
       ${ds.length ? `<div class="out-grid">${ds.map(card).join("")}</div>` : ""}${dl}</section>`;
   };
   const body = one ? docs.map(whole).join("") : sel === DELETED ? deleted
@@ -1983,6 +1992,14 @@ async function renderOutputs() {
     ${sel in GROUPS ? `<h3 class="out-group">${GROUPS[sel]}</h3>` : ""}
     ${body}
   </div></div>`;
+  el.querySelectorAll("[data-fold]").forEach((b) => b.onclick = () => {
+    const c = b.closest(".out-card"), on = !c.classList.contains("folded");
+    setFolded([b.dataset.fold], on); c.classList.toggle("folded", on);
+    b.textContent = on ? "▸" : "▾"; b.title = on ? "Expand" : "Collapse"; b.setAttribute("aria-expanded", String(!on));
+  });
+  el.querySelectorAll("[data-foldall]").forEach((b) => b.onclick = () => {
+    setFolded(members[b.dataset.foldall], b.dataset.v === "1"); renderOutputs();
+  });
   el.querySelectorAll("[data-outsel]").forEach((b) => b.onclick = () => {
     S.outSel = b.dataset.outsel || null; renderOutputs();
     el.scrollTop = 0;
