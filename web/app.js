@@ -1754,7 +1754,7 @@ function renderDecision() {
   $("#synth").onclick = async () => {
     const extra = $("#synth-extra").value, name = $("#synth-name").value.trim();
     const file = docName(name, S.catalog.templates[$("#tpl").value].file);
-    const same = (S.d.theme.outputs || []).find((o) => o.toLowerCase() === file.toLowerCase());
+    const same = (S.d.outputs || []).find((o) => o.toLowerCase() === file.toLowerCase());
     if (same && !confirm(`${same} already exists. Replace it?\n\nTo keep it, Cancel and type another file name.`)) return;
     await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/synthesize`, { template: $("#tpl").value, extra, name, ...spec() });
     S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
@@ -1889,8 +1889,7 @@ function docName(wanted, dflt) {
 }
 async function renderOutputs() {
   // newest first: with several reports saved at different stages, the latest is on top
-  const by = S.d.theme.outputs_by || {}, el = $("#tab-outputs");
-  const outs = (S.d.theme.outputs || []).map((n, i) => [n, by[n]?.at || "", i]).sort((a, b) => b[1].localeCompare(a[1]) || b[2] - a[2]).map(([n]) => n);
+  const el = $("#tab-outputs"), outs = [...(S.d.outputs || [])];  // newest first, from the folder
   if (S.d.has_digest) outs.push("rounds/digest.md");
   if (!outs.length) {
     el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
@@ -1921,7 +1920,7 @@ async function renderOutputs() {
   });
   el.querySelectorAll("[data-deldoc]").forEach((b) => b.onclick = async () => {
     const name = b.dataset.deldoc, slug = S.slug;
-    if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nIt is moved to rounds/.bak/outputs/ in the chat folder; move it back to restore it.`)) return;
+    if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nIt is moved to rounds/.bak/outputs/ in the chat folder. To restore it, move it back and remove the date in front of its name.`)) return;
     await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/outputs/${encodeURIComponent(name)}`);
     if (S.slug !== slug) return;
     await refresh(); renderOutputs();

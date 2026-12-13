@@ -532,6 +532,19 @@ def output_name(wanted: str, default: str) -> str:
     return name
 
 
+def list_outputs(theme: dict) -> list[str]:
+    """The documents in the chat folder, newest first: every <name>.md next to chat.json, also one moved
+    back by hand after a delete. Newest by when the app wrote it, else by the file's own time."""
+    d = theme_dir(theme["slug"])
+    by = theme.get("outputs_by") or {}
+    found = []
+    for f in d.glob("*.md"):
+        if f.is_file() and is_output_name(f.name):
+            at = (by.get(f.name) or {}).get("at") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime))
+            found.append((at, f.name))
+    return [n for _, n in sorted(found, reverse=True)]
+
+
 def read_output(slug: str, name: str) -> str | None:
     if not is_output_name(name):
         raise ValueError(name)

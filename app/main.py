@@ -255,6 +255,7 @@ def get_theme(slug: str):
         "busy": h.busy,
         "activity": h.activity,
         "live": list(h.live.values()),
+        "outputs": T.list_outputs(theme),  # what is in the folder, not only what the app wrote
         "has_digest": (T.theme_dir(slug) / "rounds" / "digest.md").exists(),
         "brief_stale": scout_needed(theme, T.theme_dir(slug)),
         "project": T.project_info(theme),
@@ -597,7 +598,7 @@ async def synthesize(slug: str, body: SynthBody):
     try:
         name = T.output_name(body.name, SYNTH_TEMPLATES[body.template]["file"])
         # names differing only in case are one file on macOS and Windows: replace the existing one under its own name
-        name = next((o for o in theme.get("outputs") or [] if o.lower() == name.lower()), name)
+        name = next((o for o in T.list_outputs(theme) if o.lower() == name.lower()), name)
     except ValueError as e:
         raise HTTPException(400, f"File name: {e}")
     try:
@@ -647,10 +648,11 @@ def pdf(slug: str, name: str = "summary.md"):
 @app.delete("/api/themes/{slug}/outputs/{name:path}")
 @locked
 def delete_output(slug: str, name: str):
-    """Delete a document: it and its PDF move to rounds/.bak/outputs/, so it can be restored by hand."""
+    """Delete a document: it and its PDF move to rounds/.bak/outputs/. Moved back into the chat folder (under
+    its own name), it is listed again."""
     theme = _theme_or_404(slug)
     _not_busy(slug)  # not while a synthesis may be writing it
-    if not T.is_output_name(name) or name.startswith("rounds/") or name not in (theme.get("outputs") or []):
+    if not T.is_output_name(name) or name.startswith("rounds/") or name not in T.list_outputs(theme):
         raise HTTPException(404, "no such document")
     d = T.theme_dir(slug)
     bak = d / "rounds" / ".bak" / "outputs"
@@ -661,8 +663,7 @@ def delete_output(slug: str, name: str):
         if f.is_file():
             f.replace(bak / f"{stamp}-{f.name}")
             kept.append(f"rounds/.bak/outputs/{stamp}-{f.name}")
-    theme["outputs"] = [o for o in theme["outputs"] if o != name]
-    (theme.get("outputs_by") or {}).pop(name, None)
+    theme["outputs"] = [o for o in theme.get("outputs") or [] if o != name]  # who wrote it stays, for a restore
     T.save_theme(theme)
     return {"ok": True, "moved_to": kept}
 

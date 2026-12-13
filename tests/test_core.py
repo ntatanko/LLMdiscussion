@@ -2582,10 +2582,15 @@ def test_a_document_can_be_deleted_and_restored_by_hand():
         for n in ("a.md", "b.md"):
             (d / n).write_text(f"# {n}")
         (d / "a.pdf").write_bytes(b"%PDF")
-        T.update_theme(s, lambda t: t.update(outputs=["a.md", "b.md"], outputs_by={"a.md": {"at": "x"}}))
+        T.update_theme(s, lambda t: t.update(outputs=["a.md", "b.md"], outputs_by={"a.md": {"at": "2020-01-01 00:00:00"}}))
         for bad in ("chat.json", "rounds/digest.md", "c.md", "../a.md"):
             assert cl.delete(f"/api/themes/{s}/outputs/{bad}").status_code in (404, 405)  # ../ never reaches the route
         moved = cl.delete(f"/api/themes/{s}/outputs/a.md").json()["moved_to"]
         assert len(moved) == 2 and all((d / m).exists() for m in moved) and not (d / "a.md").exists() and not (d / "a.pdf").exists()
-        t = T.load_theme(s)
-        assert t["outputs"] == ["b.md"] and "a.md" not in t["outputs_by"] and (d / "b.md").exists()
+        assert cl.get(f"/api/themes/{s}").json()["outputs"] == ["b.md"]
+        # moved back by hand, with its name: listed again, newest first, and who wrote it is still known
+        (d / moved[0]).rename(d / "a.md")
+        (d / "notes.md").write_text("mine")  # any document put next to chat.json counts
+        assert cl.get(f"/api/themes/{s}").json()["outputs"][-1] == "a.md"
+        assert set(cl.get(f"/api/themes/{s}").json()["outputs"]) == {"a.md", "b.md", "notes.md"}
+        assert T.load_theme(s)["outputs_by"]["a.md"] == {"at": "2020-01-01 00:00:00"}
