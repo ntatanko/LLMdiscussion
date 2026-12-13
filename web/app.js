@@ -1999,7 +1999,7 @@ async function renderOutputs() {
         ${isReport(d.name) ? `<button class="link icon danger" data-deldoc="${esc(d.name)}" ${off} title="Delete this document and its PDF">🗑</button>` : ""}</div>
       <div class="muted out-meta">${meta(d.name)}</div>
       <div class="body">${md(d.text)}</div></div>`;
-  const whole = (d) => `<div class="card ${isHist(d.name) ? "history" : ""}" data-out="${esc(d.name)}"><div class="row"><h2 class="grow ${isReport(d.name) ? "mono" : ""}">${esc(title(d.name))}</h2>
+  const whole = (d) => `<div class="card ${isHist(d.name) ? "history" : ""}" data-out="${esc(d.name)}"><div class="row out-whole-head"><h2 class="grow ${isReport(d.name) ? "mono" : ""}">${esc(title(d.name))}</h2>
       <span class="muted">${meta(d.name)}</span>
       <button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
