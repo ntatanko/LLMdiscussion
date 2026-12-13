@@ -186,6 +186,10 @@ button.big { padding: 8px 22px; font-size: 15px; }
 /* outputs */
 .deleted-docs summary { cursor: pointer; }
 .deleted-docs .row { margin-top: 6px; }
+.doc-pick { width: auto; margin: 0; }
+.docs-bulk { padding: 6px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
+.docs-bulk label { margin: 0; font-weight: 400; display: flex; gap: 6px; align-items: center; }
+.docs-bulk input { width: auto; margin: 0; }
 .deleted-docs input[type="checkbox"] { width: auto; margin: 0; }
 .deleted-bulk { padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .deleted-bulk label { margin: 0; font-weight: 400; display: flex; gap: 6px; align-items: center; }

@@ -1910,7 +1910,9 @@ async function renderOutputs() {
   if (slug !== S.slug) return;  // another chat was opened meanwhile
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
-    ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
+    ${docs.filter((d) => d && !d.name.startsWith("rounds/")).length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
+      <span class="grow"></span><button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : ""}
+    ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row">${d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${esc(d.name)}</h2>
       ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
@@ -1973,6 +1975,22 @@ async function renderOutputs() {
       b.textContent = `✓ saved (${b.dataset.pdf.replace(/\.md$/, ".pdf")} in chat folder)`;
     } finally { b.disabled = false; }
   });
+  // reports: select all, then delete the ticked ones (they go to Deleted documents, so it can be undone)
+  const docPicks = () => [...el.querySelectorAll("[data-docpick]")], docPicked = () => docPicks().filter((c) => c.checked);
+  const syncDocs = () => {
+    const n = docPicked().length, all = $("#docs-all"); if (!all) return;
+    all.checked = n > 0 && n === docPicks().length; all.indeterminate = n > 0 && n < docPicks().length;
+    $("#docs-del").disabled = !n || S.d.busy; $("#docs-del").textContent = `🗑 delete selected${n ? ` (${n})` : ""}`;
+  };
+  docPicks().forEach((c) => c.onchange = syncDocs);
+  if ($("#docs-all")) $("#docs-all").onchange = (e) => { docPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
+  if ($("#docs-del")) $("#docs-del").onclick = async () => {
+    const slug = S.slug, names = docPicked().map((c) => c.dataset.docpick);
+    if (!confirm(`Delete ${names.length === 1 ? names[0] : `these ${names.length} documents`} (and their PDFs)?\n\n${names.join("\n")}\n\nYou can restore them from “Deleted documents” at the bottom of this tab.`)) return;
+    try {
+      for (const n of names) await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/outputs/${encodeURIComponent(n)}`);
+    } finally { if (S.slug === slug) { await refresh(); renderOutputs(); } }
+  };
   el.querySelectorAll("[data-deldoc]").forEach((b) => b.onclick = async () => {
     const name = b.dataset.deldoc, slug = S.slug;
     if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nYou can restore it from “Deleted documents” at the bottom of this tab.`)) return;
