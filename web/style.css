@@ -197,6 +197,12 @@ button.big { padding: 8px 22px; font-size: 15px; }
 .outputs.one { max-width: 1000px; }
 #tab-outputs { padding-left: 12px; }
 #tab-outputs > .outputs-layout { max-width: none; margin-left: 0; }
+/* history: round > participant > the answer's own headings, each a step smaller */
+.history .body h1 { font-size: 22px; margin: 26px 0 8px; padding-bottom: 4px; border-bottom: 2px solid var(--border); }
+.history .body h2 { font-size: 17px; margin: 20px 0 6px; color: var(--accent); }
+.history .body h3 { font-size: 15px; margin: 14px 0 4px; }
+.history .body h4 { font-size: 14px; margin: 12px 0 4px; }
+.history .body h5, .history .body h6 { font-size: 13px; margin: 10px 0 2px; color: var(--muted); }
 .out-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 12px 10px 2px; }
 .outputs-layout { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); gap: 20px; align-items: start; }
 .out-nav { position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 220px); overflow-y: auto; }

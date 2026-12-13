@@ -336,6 +336,22 @@ def note_author(rnd: dict) -> str:
     return "Facilitator (model-written)" if rnd.get("note_source") == "facilitator" else "Moderator"
 
 
+def demote_headings(text: str, by: int = 2) -> str:
+    """Headings in an answer go below the transcript's own (# round, ## participant): '# X' -> '### X'.
+    Fenced code is left as it is (a '# comment' there is no heading); level 6 is the smallest."""
+    out, fence = [], ""
+    for line in text.split("\n"):
+        m = re.match(r"\s{0,3}(`{3,}|~{3,})", line)
+        if m and (not fence or m[1][0] == fence[0] and len(m[1]) >= len(fence)):
+            fence = "" if fence else m[1]
+        elif not fence:
+            h = re.match(r"( {0,3})(#{1,6})(?=\s|$)", line)
+            if h:
+                line = h[1] + "#" * min(6, len(h[2]) + by) + line[h.end():]
+        out.append(line)
+    return "\n".join(out)
+
+
 def render_round_md(rnd: dict) -> str:
     lines = [f"# Round {rnd['n']} ({rnd['order']})", ""]
     if rnd.get("note"):
@@ -350,8 +366,8 @@ def render_round_md(rnd: dict) -> str:
             f"tokens_in={t.get('usage', {}).get('input_tokens', '')} "
             f"tokens_out={t.get('usage', {}).get('output_tokens', '')} -->",
             "",
-            (t["text"] + f"\n\n**[cut off: {t['error']}]**") if cut_off(t)
-            else t.get("text") or (f"*Error: {t['error']}*" if t.get("error") else ""),
+            demote_headings(t["text"] + f"\n\n**[cut off: {t['error']}]**") if cut_off(t)
+            else demote_headings(t.get("text") or "") or (f"*Error: {t['error']}*" if t.get("error") else ""),
             "",
         ]
     v = rnd.get("review") or {}

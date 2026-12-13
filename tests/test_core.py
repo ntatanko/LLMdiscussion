@@ -2690,3 +2690,11 @@ def test_the_history_can_be_read_in_outputs():
             assert cl.get(f"/api/themes/{s}/outputs/{bad}").status_code == 400
         assert cl.delete(f"/api/themes/{s}/outputs/rounds/discussion.md").status_code == 404  # not deletable
         assert cl.get(f"/api/themes/{s}").json()["outputs"] == []  # not a document
+
+
+def test_headings_inside_answers_sit_below_the_round_headings():
+    text = "# Title\n## Part\n###### Tiny\nText # not a heading\n```py\n# a comment\n```\n#no-space\n   ## Indented"
+    assert T.demote_headings(text) == ("### Title\n#### Part\n###### Tiny\nText # not a heading\n```py\n# a comment\n```\n"
+                                       "#no-space\n   #### Indented")
+    md = T.render_round_md({"n": 1, "order": "sequential", "turns": [turn("A", "# Big\n\nbody")]})
+    assert "# Round 1" in md and "## A" in md and "\n### Big" in md and "\n# Big" not in md
