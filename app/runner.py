@@ -664,6 +664,8 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
     answers = A.merge_answers(last, answers)  # every answer so far, not only the newest ones
     # "Suggest again" starts over, but still knows the answers; an update also revises the last suggestion
     previous = None if fresh or not (answers or (theme.get("advisor_note") or "").strip()) else last
+    if previous and int(previous.get("continues_after") or 0) != len(T.load_rounds(slug)):
+        previous = None  # made for another point of the chat (e.g. the setup before round 1): start over
     prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous,
                                            spec["backend"])
     # like the other helpers: never spend Antigravity quota on a Claude limit
@@ -679,6 +681,9 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
     except Exception as e:  # noqa: BLE001 - any odd shape: keep the answer, report, don't crash
         raise RuntimeError(f"Setup suggestion not usable ({type(e).__name__}: {e}). "
                            f"The answer is saved in {A.RAW_ANSWER}.") from e
+    after = len(T.load_rounds(slug))
+    if after:  # a continuation: apply() keeps the topic's first block and adds one for this goal
+        sug |= {"continues_after": after, "next_goal": (theme.get("next_goal") or "").strip()}
     sug |= {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
             "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "answers": answers}

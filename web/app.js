@@ -1237,18 +1237,29 @@ function wireAdvisorEdit() {
   };
 }
 const OTHER = "Other";  // the same name as advisor.py:OTHER
+// a suggestion made at another point of the chat (before round 1, or after an earlier round) doesn't plan from here
+function advStale() {
+  const nR = S.d.rounds.length;
+  return !S.sug || (nR > 0 && (S.sug.continues_after || 0) !== nR);
+}
 function advisorCard(t) {
   const sp = advisorSpec(), sug = S.sug, busy = S.d.busy;
-  const canRun = (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
+  const nR = S.d.rounds.length, stale = advStale();
+  const canRun = nR || (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
   const head = `<div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
-      <h2 class="grow" style="margin:0">✨ Suggest the setup</h2>
+      <h2 class="grow" style="margin:0">✨ ${nR ? `Suggest the next rounds <span class="muted" style="font-size:13px;font-weight:400">after round ${nR}</span>` : "Suggest the setup"}</h2>
       <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${opts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>
       <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
-      <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? (sug ? "Start over with a new suggestion; your answers are remembered. One call; nothing changes until you apply it" : "One call; nothing changes until you apply it") : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
+      <button id="adv-run" class="${sug && !stale ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? (sug ? "Start over with a new suggestion; your answers are remembered. One call; nothing changes until you apply it" : "One call; nothing changes until you apply it") : "Write the topic or add files first"}">${sug && !stale ? "Suggest again" : nR ? "Suggest next rounds" : "Suggest setup"}</button>
     </div>`;
-  const note = `<div class="adv-qs"><label>Instructions for the advisor <span class="muted">(optional · only the advisor sees them)</span>
+  const goal = nR ? `<div class="adv-qs"><label>What should the discussion do next? <span class="muted">(the participants get it as the goal of the next rounds)</span>
+      <textarea id="adv-goal" data-fit rows="2" maxlength="10000" placeholder="e.g. “Write the questions we must ask the client before we can quote, grouped by topic, each with why it matters.”">${esc(t.next_goal || "")}</textarea></label></div>` : "";
+  const note = goal + `<div class="adv-qs"><label>Instructions for the advisor <span class="muted">(optional · only the advisor sees them)</span>
       <textarea id="adv-note" data-fit rows="2" maxlength="10000" placeholder="e.g. “Use 3 participants, at least one Gemini. Plan for 4 rounds. Focus on cost, and keep it cheap.”">${esc(t.advisor_note || "")}</textarea></label></div>`;
   if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">${advisorProgress()}</div></div>`;
+  if (nR && stale) return `<div class="card span2 advisor">${head}
+    <p class="muted">The advisor reads where the ${nR} round${nR === 1 ? "" : "s"} so far left off (the last round review, what was agreed, what is open, what needs outside input) and your goal, then suggests the next rounds: who takes part, what each round must produce, and the document to write at the end. Nothing changes until you apply it.</p>
+    ${sug ? `<p class="muted">The saved suggestion was made ${sug.continues_after ? `after round ${sug.continues_after}` : "before round 1"}, so it doesn't plan from here. A new one replaces it; your earlier answers to the advisor are kept.</p>` : ""}${note}</div>`;
   if (!sug) return `<div class="card span2 advisor">${head}
     <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p>${note}</div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
@@ -1307,7 +1318,7 @@ function advisorCard(t) {
       <button id="adv-update" ${busy ? "disabled" : ""}>Update suggestion</button></div>
     <div class="adv-grid">${secs.join("")}</div>
     ${why("cost")}
-    ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by <span id="adv-synth-by">${esc(sug.synthesis.by)}</span>.</p>` : ""}
+    ${sug.synthesis?.by ? `<p class="muted">At the end: ${esc(S.catalog.templates[sug.synthesis.template]?.label || sug.synthesis.template)} by <span id="adv-synth-by">${esc(sug.synthesis.by)}</span>.${sug.synthesis.instruction ? ` Instruction for it: “${esc(sug.synthesis.instruction)}” (put into the Finish panel when you apply).` : ""}</p>` : ""}
     <div class="row" style="gap:8px;margin-top:12px">
       <button id="adv-apply" class="primary" ${busy ? "disabled" : ""}>Apply selected</button>
       <button class="link" id="adv-all">select all</button><button class="link" id="adv-none">none</button>
@@ -1328,8 +1339,8 @@ function wireAdvisor() {
   };
   const answers = () => S.sug ? [...(S.sug.questions_for_moderator || []), OTHER].map((q, i) => ({ q, a: S.advAnswers?.[i] || "" })) : null;
   $("#adv-run").onclick = () => {
-    if (S.sug?.edited?.length && !confirm("Start over with a new suggestion? It replaces this one, with your edits.")) return;
-    go(answers(), true);
+    if (!advStale() && S.sug?.edited?.length && !confirm("Start over with a new suggestion? It replaces this one, with your edits.")) return;
+    go(advStale() ? null : answers(), true);
   };
   document.querySelectorAll("[data-ans]").forEach((el) => {
     const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
@@ -1337,6 +1348,7 @@ function wireAdvisor() {
   });
   if ($("#adv-update")) $("#adv-update").onclick = () => go(answers());
   $("#adv-note")?.addEventListener("input", (e) => debounceSave({ advisor_note: e.target.value }));
+  $("#adv-goal")?.addEventListener("input", (e) => debounceSave({ next_goal: e.target.value }));
   if ($("#adv-apply")) wireAdvisorEdit();
   document.querySelectorAll(".advisor [data-fit]").forEach((el) => {
     const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
@@ -1660,6 +1672,8 @@ function renderDecision() {
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
   ];
   const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+  const hint = t.synth_hint || {}, hintP = hint.by && t.participants.find((p) => p.name.toLowerCase() === hint.by.toLowerCase());
+  const hintBy = hintP ? `p:${hintP.id}` : "";
   const preview = steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`;
   if (S.decMin) {
     // minimized: one line with the plan, the estimate and Run
@@ -1718,11 +1732,11 @@ function renderDecision() {
       <h4>Finish or compress</h4>
       <div class="dec-label">Result and who writes it</div>
       <div class="row">
-        <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), sel("ld.tpl"))}</select>
-        <select id="synth-by" style="max-width:220px">${opts(synthOpts, sel("ld.synth"))}</select>
+        <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), hint.template || sel("ld.tpl"))}</select>
+        <select id="synth-by" style="max-width:220px">${opts(synthOpts, hintBy || sel("ld.synth"))}</select>
       </div>
       <input id="synth-name" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
-      <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'"></textarea>
+      <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'">${esc(hint.instruction || "")}</textarea>
       <div class="row" style="margin-top:12px">
         <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
         <button id="digest" ${nR >= 2 ? "" : "disabled"} title="Replace rounds 1..N in future prompts with a compressed digest, written by the model selected above">Compress rounds 1–</button>
@@ -1730,6 +1744,10 @@ function renderDecision() {
         ${t.digest_upto ? `<button class="link" id="undigest">digest covers 1–${t.digest_upto} · remove</button>` : ""}
         ${t.status === "finished" ? `<span class="muted">Finished. Run again to continue.</span>` : ""}
       </div>
+      ${nR ? `<h4 style="margin-top:18px">Continue with a new goal</h4>
+      <textarea id="next-goal" rows="3" style="resize: vertical" maxlength="10000" placeholder="e.g. “Write the questions we must ask the client before we can quote, grouped by topic.”">${esc(t.next_goal || "")}</textarea>
+      <div class="row" style="margin-top:8px"><button id="next-suggest" title="The setup advisor reads where the discussion is and suggests the next rounds for this goal. One call; nothing changes until you apply it on the Setup tab">✨ Suggest next rounds</button>
+        ${!advStale() ? `<button class="link" id="next-open">open the suggestion</button>` : ""}</div>` : ""}
     </div>
     <button class="link dec-toggle corner" id="dec-toggle" title="Minimize this bar to one line">▾ Minimize</button>
   </div>`;
@@ -1756,6 +1774,16 @@ function renderDecision() {
   };
   $("#dec-toggle").onclick = () => setDecMin(true);
   $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
+  if ($("#next-goal")) {
+    $("#next-goal").oninput = (e) => debounceSave({ next_goal: e.target.value });
+    $("#next-suggest").onclick = async () => {
+      if (!$("#next-goal").value.trim() && !confirm("No goal written. Ask the advisor to plan rounds that close what is still open?")) return;
+      await flushSave();
+      await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggest`, { ...advisorSpec(), answers: null, fresh: true });
+      S.tab = "setup"; await refresh(); renderAll();
+    };
+    if ($("#next-open")) $("#next-open").onclick = () => { S.tab = "setup"; renderAll(); };
+  }
   const spec = () => {
     const v = $("#synth-by").value;
     try { localStorage.setItem("ld.synth", v); localStorage.setItem("ld.tpl", $("#tpl").value); } catch {}

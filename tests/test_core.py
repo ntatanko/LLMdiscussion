@@ -620,7 +620,7 @@ def test_advisor_checks_and_applies_a_suggestion(monkeypatch):
     assert sug["pinned"] == ["context/req.md"] and sug["warnings"]
     assert sug["rounds"] == [{"steps": [["Architect", "Skeptic"], ["Checker"]], "goal": "independent views"}]
     assert sug["helpers"]["scout"]["effort"] == "medium" and sug["token_savers"]["auto_paste_kb"] == 2000
-    assert sug["synthesis"] == {"template": "decision", "by": "Architect"}
+    assert sug["synthesis"] == {"template": "decision", "by": "Architect", "instruction": ""}
 
     sug["answers"] = [{"q": "Old question?", "a": "Old answer"}, {"q": "Skipped?", "a": ""}]  # from before a revision
     (d / A.SUGGESTION).write_text(__import__("json").dumps(sug))
@@ -2698,3 +2698,37 @@ def test_headings_inside_answers_sit_below_the_round_headings():
                                        "#no-space\n   #### Indented")
     md = T.render_round_md({"n": 1, "order": "sequential", "turns": [turn("A", "# Big\n\nbody")]})
     assert "# Round 1" in md and "## A" in md and "\n### Big" in md and "\n# Big" not in md
+
+
+def test_the_advisor_plans_a_continuation_after_the_rounds(monkeypatch):
+    from app import advisor as A
+    t = T.create_theme("Continue test", "Is the bid feasible?")
+    slug = t["slug"]
+    models = {"claude": {"claude-opus-5-5": ["low", "high"]}}
+    p0, _ = A.build_advisor_prompt(t, models)
+    assert "continuation" not in p0                                   # before round 1: the plain setup
+    T.save_round(slug, {"n": 1, "order": "sequential", "note": "Goal of round 1: first pass",
+                        "turns": [turn("Claude", "x"), turn("Gemini", "y")],
+                        "review": {"converged": "True", "reason": "done", "agreed": "- Feasible in 12 months",
+                                   "outside": "- Exact MCU part from the client"}})
+    t = T.update_theme(slug, lambda th: th.update(next_goal="Questions for the client"))
+    prompt, _ = A.build_advisor_prompt(t, models)
+    assert "this is a continuation" in prompt and "after round 1" in prompt
+    assert "Questions for the client" in prompt and "Exact MCU part from the client" in prompt
+    assert "Round 1: Claude, Gemini. Note: Goal of round 1: first pass" in prompt and "Converged. done" in prompt
+
+    raw = {"participants": [{"name": "Writer", "backend": "claude", "model": "claude-opus-5-5", "effort": "high", "role": "proposer"},
+                            {"name": "Checker", "backend": "claude", "model": "claude-opus-5-5", "effort": "low", "role": "fact_checker"}],
+           "discussion_questions": ["Which inputs are missing?"], "rounds": [{"steps": [["Writer"], ["Checker"]], "goal": "List them"}],
+           "synthesis": {"template": "summary", "by": "writer", "instruction": "Numbered questions for the client, by topic"}}
+    sug = A.normalize(raw, models, [])
+    assert sug["synthesis"] == {"template": "summary", "by": "Writer", "instruction": "Numbered questions for the client, by topic"}
+    sug |= {"continues_after": 1, "next_goal": "Questions for the client"}
+    th = T.update_theme(slug, lambda th: th.update(brief=A._put_block("Is the bid feasible?", "## Questions to answer\n1. Feasible?")))
+    th = A.apply(th, sug, ["brief", "participants", "rounds"], [{"q": "Old?", "a": "old answer"}])
+    assert "1. Feasible?" in th["brief"]                               # the first block stays
+    assert "## Next goal (after round 1)\nQuestions for the client" in th["brief"]
+    assert "## Questions to answer next\n1. Which inputs are missing?" in th["brief"] and "old answer" not in th["brief"]
+    assert th["synth_hint"]["instruction"].startswith("Numbered questions")
+    th = A.apply(th, sug | {"next_goal": "Other goal"}, ["brief"])    # again: replaced, not stacked
+    assert th["brief"].count("## Next goal") == 1 and "Other goal" in th["brief"] and "1. Feasible?" in th["brief"]

@@ -16,13 +16,15 @@ from .model_info import EFFORT_INFO, info_for
 from .prompts import DEFAULT_SAVERS, savers
 from .roles import ROLES, SYNTH_TEMPLATES
 from .backends.base import MAX_ARG_PROMPT
-from .themes import file_block, file_listing, list_files, nbytes, project_info, read_text_for_prompt, theme_dir
+from .themes import (file_block, file_listing, list_files, list_outputs, load_rounds, nbytes, project_info,
+                     read_text_for_prompt, theme_dir)
 
 SUGGESTION = "rounds/setup-suggestion.json"  # rounds/ is gitignored: app-owned
 RAW_ANSWER = "rounds/setup-suggestion.raw.md"  # the advisor's answer as it came, kept so a paid-for call is never lost
 # UTF-8 bytes of file text pasted into the advisor prompt (about 1x their tokens); above this it reads
 # with tools, which costs several times more (every tool call re-sends the conversation)
 PASTE_LIMIT = 170_000
+SYNTH_INSTRUCTION_MAX = 3000  # the extra instruction suggested for the final document
 GOAL_MAX = 1000  # a round's goal becomes the moderator note: a sentence or two, not a document
 DEFAULT_ADVISOR = {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "high"}
 ACCESS_MODES = {
@@ -76,6 +78,56 @@ def _same_question(a: str, b: str) -> bool:
     def norm(s: str) -> str:
         return " ".join(re.findall(r"\w+", s.lower()))
     return SequenceMatcher(None, norm(a), norm(b)).ratio() > 0.8
+
+
+REVIEW_PART_MAX = 8000  # characters of each part of the last round review in the advisor prompt
+
+
+def discussion_so_far(theme: dict) -> str:
+    """For a chat that already has rounds: what ran, where the last round review left it, and what the
+    moderator wants next. Empty before round 1."""
+    rounds = load_rounds(theme["slug"])
+    if not rounds:
+        return ""
+    names = {p.get("id"): p.get("name") for p in theme.get("participants") or []}
+    rows = []
+    for r in rounds:
+        spoke = [t["participant"]["name"] for t in r.get("turns") or [] if not t.get("dropped")]
+        goal = " ".join(str(r.get("note") or "").split())[:400]
+        rows.append(f"- Round {r['n']}: {', '.join(dict.fromkeys(spoke)) or '(nobody)'}" + (f". Note: {goal}" if goal else ""))
+    last = next((r for r in reversed(rounds) if r.get("review")), None)
+    rev = ""
+    if last:
+        v = last["review"]
+        parts = [(label, str(v[k]).strip()[:REVIEW_PART_MAX]) for k, label in
+                 (("agreed", "Agreed"), ("open", "Open"), ("minor", "Minor"), ("outside", "Needs input from outside"))
+                 if str(v.get(k) or "").strip()]
+        if parts or v.get("converged") is not None:
+            conv = ("" if v.get("converged") is None else
+                    f"{'Converged' if str(v['converged']).lower() == 'true' else 'Not converged'}. {v.get('reason', '')}".strip() + "\n\n")
+            rev = (f"\n### Round review after round {last['n']}\n{conv}"
+                   + "\n\n".join(f"**{label}**\n{text}" for label, text in parts) + "\n")
+    docs = list_outputs(theme)
+    docs_txt = f"\nDocuments written so far: {', '.join(docs)}.\n" if docs else ""
+    goal = (theme.get("next_goal") or "").strip()
+    goal_txt = goal or "(not given: plan rounds that close what is still open, if anything)"
+    n = len(rounds)
+    return f"""## The discussion so far: this is a continuation
+{n} round{'s' if n != 1 else ''} already ran. Everything above (topic, instructions, files) is what they ran with.
+{chr(10).join(rows)}
+{rev}{docs_txt}
+## What the moderator wants next
+{goal_txt}
+
+Suggest the setup for the rounds that come next, after round {n}, not for the discussion from the start:
+- The participants see the earlier rounds in every turn (old rounds may be compressed into a digest), so don't make them redo settled work: build on what was agreed, and keep earlier conclusions unless the new goal needs them reopened.
+- `rounds` holds only the new rounds; each goal names what it must produce for the new goal. Usually 1 to 3 rounds are enough.
+- `discussion_questions` holds only the new questions for this continuation; `summary` says what the continuation is for.
+- Keep the panel when it fits; change it when the new goal needs other roles or expertise (e.g. someone who writes for the client).
+- `synthesis` is the document written at the end of the continuation: pick the template and use `instruction` to say what it must contain.
+- `instructions`: keep the current ones and add only what the new goal needs.
+
+"""
 
 
 def build_advisor_prompt(theme: dict, models: dict, answers: list[dict] | None = None,
@@ -153,6 +205,7 @@ These are settled. Do not ask any of them again, also not reworded, split up or 
             prev += (f"The moderator edited these parts by hand: {', '.join(f'`{k}`' for k in edited)}. Keep their version; "
                      "change it only where a new answer makes that necessary.\n")
     cur = [{k: p.get(k) for k in ("name", "backend", "model", "effort", "role")} for p in theme.get("participants", [])]
+    so_far = discussion_so_far(theme)
     prompt = f"""# Suggest a discussion setup
 
 You are the setup advisor of "LLM Discussion", an app where a human moderator runs a discussion between AI models (Claude through the claude CLI, Gemini through the agy CLI) on a topic, round by round. Every turn is a fresh call: each participant gets its role prompt, the topic, the chat instructions, the pinned files and the transcript so far. Between batches of rounds the moderator reads the answers, can add a note, and decides what happens next. At the end one model writes a synthesis.
@@ -165,7 +218,7 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 ## Topic / question (written by the moderator)
 {theme.get('brief') or '(empty: infer the task from the title and files)'}
 
-{note}{project_part}## Current chat instructions
+{note}{so_far}{project_part}## Current chat instructions
 {theme.get('instructions') or '(none)'}
 
 {files_part}
@@ -231,7 +284,7 @@ Answer with ONE JSON object in a ```json fenced block, nothing else after it:
     "review": {{"facilitator": false, "judge": false, "stop_on_converge": true, "backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"}}
   }},
   "token_savers": {{"lean_system": true, "auto_paste_kb": 30, "auto_digest": true, "digest_threshold": {DEFAULT_SAVERS['digest_threshold']}, "keep_rounds": 2}},
-  "synthesis": {{"template": "summary | decision | actions", "by": "participant name"}},
+  "synthesis": {{"template": "summary | decision | actions", "by": "participant name", "instruction": "optional: what the final document must contain and how it is laid out, when the template alone doesn't say it (e.g. 'a numbered list of questions for the client, grouped by topic, each with why it matters')"}},
   "why": {{"panel": "why these participants, models and efforts", "rounds": "why this many rounds, what each one closes, what may need an extra one", "helpers": "why these helpers", "access": "why this access, pinning and web search", "cost": "rough cost: calls per round and which are expensive"}}
 }}
 ```
@@ -424,7 +477,8 @@ def normalize(raw: dict, models: dict, file_paths: list[str], answers: list[dict
     out["token_savers"] = {k: f(ts[k]) for k, f in checks.items() if k in ts}
     sy = raw.get("synthesis") if isinstance(raw.get("synthesis"), dict) else {}
     out["synthesis"] = {"template": sy.get("template") if sy.get("template") in SYNTH_TEMPLATES else "summary",
-                        "by": lookup.get(str(sy.get("by") or "").strip().lower(), "")}
+                        "by": lookup.get(str(sy.get("by") or "").strip().lower(), ""),
+                        "instruction": str(sy.get("instruction") or "").strip()[:SYNTH_INSTRUCTION_MAX]}
     out["warnings"] = warn
     return out
 
@@ -476,13 +530,23 @@ _BLOCK = re.compile(rf"{BLOCK_START}.*?{BLOCK_END}", re.S)
 _OLD_BLOCK = re.compile(r"^## Questions to answer\n(?:\d+\. .*(?:\n|\Z))+\n*|^## Moderator's answers\n(?:- \*\*.*(?:\n|\Z))+\n*", re.M)
 
 
-def _put_block(brief: str, text: str) -> str:
+NEXT_START, NEXT_END = "<!-- advisor-next -->", "<!-- /advisor-next -->"  # a continuation's goal and questions
+_NEXT_BLOCK = re.compile(rf"{NEXT_START}.*?{NEXT_END}", re.S)
+
+
+def _put_block(brief: str, text: str, start: str = BLOCK_START, end: str = BLOCK_END) -> str:
     """Put the advisor's questions and answers into the topic between markers, replacing an earlier
     block in place. Whatever the moderator wrote before or after it stays."""
-    block = f"{BLOCK_START}\n{text.replace(BLOCK_START, '').replace(BLOCK_END, '')}\n{BLOCK_END}"
-    if _BLOCK.search(brief):
-        return _BLOCK.sub(lambda m: block, brief, count=1)
-    brief = _OLD_BLOCK.sub("", brief).rstrip()
+    for m in (BLOCK_START, BLOCK_END, NEXT_START, NEXT_END):
+        text = text.replace(m, "")
+    block = f"{start}\n{text}\n{end}"
+    pat = re.compile(rf"{re.escape(start)}.*?{re.escape(end)}", re.S)
+    if pat.search(brief):
+        return pat.sub(lambda m: block, brief, count=1)
+    if start == BLOCK_START:
+        brief = _OLD_BLOCK.sub("", brief).rstrip()
+    else:
+        brief = brief.rstrip()
     return (brief + "\n\n" if brief else "") + block
 
 
@@ -503,11 +567,23 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
         facts = sug.get("moderator_facts") or []
         known = {a["q"]: a.get("a") for a in sug.get("answers") or []} if facts or "moderator_facts" in edited else {}
         answered = [a for a in (answers or []) if str(a.get("a", "")).strip() and known.get(a["q"]) != a["a"].strip()]
+        if sug.get("continues_after"):  # answers from before are in the first block already
+            asked = {*(sug.get("questions_for_moderator") or []), OTHER}
+            answered = [a for a in answered if a["q"] in asked]
         rows = [f"- {f}" for f in facts] + [f"- **{'Also' if a['q'] == OTHER else a['q']}**{':' if a['q'] == OTHER else ''} {a['a'].strip()}"
                                             for a in answered]
         if rows:
             extra.append("## Moderator's answers\n" + "\n".join(rows))
-        if extra:
+        after = int(sug.get("continues_after") or 0)
+        if after:  # a continuation: its own block, so the questions of the start stay as they were
+            if sug.get("next_goal"):
+                extra.insert(0, f"## Next goal (after round {after})\n{sug['next_goal']}")
+            extra = [x.replace("## Questions to answer\n", "## Questions to answer next\n", 1) for x in extra]
+            if extra:
+                theme["brief"] = _put_block(theme.get("brief", ""), "\n\n".join(extra), NEXT_START, NEXT_END)
+            elif {"discussion_questions", "moderator_facts"} & set(edited):
+                theme["brief"] = _NEXT_BLOCK.sub("", theme.get("brief", "")).rstrip()
+        elif extra:
             theme["brief"] = _put_block(theme.get("brief", ""), "\n\n".join(extra))
         elif {"discussion_questions", "moderator_facts"} & set(edited):
             theme["brief"] = _BLOCK.sub("", theme.get("brief", "")).rstrip()
@@ -555,5 +631,8 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
     if "pinned" in parts and sug.get("pinned") is not None:
         keep = [p for p in theme.get("pinned", []) if p == BRIEF]  # the scout's brief stays pinned
         theme["pinned"] = list(dict.fromkeys([*keep, *sug["pinned"]]))
+    sy = sug.get("synthesis") or {}
+    if parts and (sy.get("by") or sy.get("instruction")):  # pre-fills the Finish panel; the moderator can change it
+        theme["synth_hint"] = {k: sy.get(k, "") for k in ("template", "by", "instruction")}
     theme["_applied_parts"] = parts
     return theme
