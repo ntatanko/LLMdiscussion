@@ -580,6 +580,19 @@ def restore_output(slug: str, file: str) -> str:
     return name
 
 
+def purge_output(slug: str, file: str) -> list[str]:
+    """Erase a deleted document and its PDF for good. Returns the files removed; ValueError if unknown."""
+    if not any(x["file"] == file for x in deleted_outputs(slug)):
+        raise ValueError("no such deleted document")
+    bak = theme_dir(slug) / DELETED_OUTPUTS
+    gone = []
+    for f in (bak / file, bak / (file[:-3] + ".pdf")):
+        if f.is_file():
+            f.unlink()
+            gone.append(f.name)
+    return gone
+
+
 def read_output(slug: str, name: str) -> str | None:
     if not is_output_name(name):
         raise ValueError(name)

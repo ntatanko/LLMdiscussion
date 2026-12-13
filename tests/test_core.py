@@ -2620,3 +2620,23 @@ def test_a_deleted_document_can_be_restored():
         assert T.load_theme(s)["outputs_by"]["a-restored.md"]["at"] == "2020-01-01 00:00:00"
         for bad in (file, "../../chat.json", "x.md"):
             assert cl.post(f"/api/themes/{s}/outputs-restore", json={"file": bad}).status_code == 404
+
+
+def test_a_deleted_document_can_be_erased_for_good():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "purge", "brief": "b"}).json()["slug"]
+        d = T.theme_dir(s)
+        for n in ("a.md", "b.md"):
+            (d / n).write_text(n)
+        (d / "a.pdf").write_bytes(b"%PDF")
+        T.update_theme(s, lambda t: t.update(outputs=["a.md", "b.md"]))
+        assert cl.post(f"/api/themes/{s}/outputs-purge", json={"file": "a.md"}).status_code == 404  # only deleted ones
+        cl.delete(f"/api/themes/{s}/outputs/a.md")
+        file = cl.get(f"/api/themes/{s}").json()["deleted_outputs"][0]["file"]
+        assert sorted(cl.post(f"/api/themes/{s}/outputs-purge", json={"file": file}).json()["removed"]) == sorted([file, file[:-3] + ".pdf"])
+        got = cl.get(f"/api/themes/{s}").json()
+        assert got["deleted_outputs"] == [] and got["outputs"] == ["b.md"] and not list((d / T.DELETED_OUTPUTS).iterdir())
+        for bad in (file, "../../chat.json", "../../b.md"):
+            assert cl.post(f"/api/themes/{s}/outputs-purge", json={"file": bad}).status_code == 404
+        assert (d / "b.md").exists() and (d / "chat.json").exists()

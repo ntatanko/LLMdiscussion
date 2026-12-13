@@ -693,6 +693,18 @@ def restore_output(slug: str, body: RestoreBody):
     return {"ok": True, "name": name}
 
 
+@app.post("/api/themes/{slug}/outputs-purge")
+@locked
+def purge_output(slug: str, body: RestoreBody):
+    """Erase a deleted document for good (it can't be restored afterwards)."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    try:
+        return {"ok": True, "removed": T.purge_output(slug, body.file)}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
 @app.delete("/api/themes/{slug}/digest")
 @locked
 def drop_digest(slug: str):

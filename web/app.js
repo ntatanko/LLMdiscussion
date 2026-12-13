@@ -1894,7 +1894,8 @@ async function renderOutputs() {
   const gone = S.d.deleted_outputs || [];
   const deleted = gone.length ? `<details class="card deleted-docs"><summary><b>Deleted documents</b> <span class="muted">(${gone.length})</span></summary>
       ${gone.map((x) => `<div class="row"><span class="mono grow">${esc(x.name)}</span><span class="muted">deleted ${esc(x.at)}</span>
-        <button class="link" data-restore="${esc(x.file)}" ${S.d.busy ? "disabled" : ""}>↺ restore</button></div>`).join("")}</details>` : "";
+        <button class="link" data-restore="${esc(x.file)}" ${S.d.busy ? "disabled" : ""}>↺ restore</button>
+        <button class="link danger" data-purge="${esc(x.file)}" data-name="${esc(x.name)}" ${S.d.busy ? "disabled" : ""} title="Erase it for good: it can't be restored afterwards">✕ delete forever</button></div>`).join("")}</details>` : "";
   if (!outs.length && !gone.length) {
     el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
       <p class="mono">${esc(S.d.path)}</p></div>`;
@@ -1919,6 +1920,14 @@ async function renderOutputs() {
     await refresh(); await renderOutputs();
     document.querySelector(`[data-out="${CSS.escape(r.name)}"]`)?.scrollIntoView({ block: "start" });
     if (!r.name.endsWith(b.dataset.restore.slice(16))) alert(`A document with that name exists, so it was restored as ${r.name}.`);
+  });
+  el.querySelectorAll("[data-purge]").forEach((b) => b.onclick = async () => {
+    const slug = S.slug;
+    if (!confirm(`Delete ${b.dataset.name} for good?\n\nIt and its PDF are erased from the disk. This can't be undone.`)) return;
+    await api("POST", `/api/themes/${encodeURIComponent(slug)}/outputs-purge`, { file: b.dataset.purge });
+    if (S.slug !== slug) return;
+    await refresh(); await renderOutputs();
+    const det = document.querySelector(".deleted-docs"); if (det) det.open = true;  // keep the list open for the next one
   });
   el.querySelectorAll("[data-pdf]").forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = "rendering…";
