@@ -1892,8 +1892,12 @@ async function renderOutputs() {
   const el = $("#tab-outputs"), outs = [...(S.d.outputs || [])];  // newest first, from the folder
   if (S.d.has_digest) outs.push("rounds/digest.md");
   const gone = S.d.deleted_outputs || [];
+  const off = S.d.busy ? "disabled" : "";
   const deleted = gone.length ? `<details class="card deleted-docs"><summary><b>Deleted documents</b> <span class="muted">(${gone.length})</span></summary>
-      ${gone.map((x) => `<div class="row"><span class="mono grow">${esc(x.name)}</span><span class="muted">deleted ${esc(x.at)}</span>
+      <div class="row deleted-bulk"><label class="inline"><input type="checkbox" id="del-all" ${off}> select all</label><span class="grow"></span>
+        <button class="link" id="del-restore" disabled>↺ restore selected</button>
+        <button class="link danger" id="del-purge" disabled>✕ delete selected forever</button></div>
+      ${gone.map((x) => `<div class="row"><input type="checkbox" data-pick="${esc(x.file)}" data-name="${esc(x.name)}" aria-label="Select ${esc(x.name)}" ${off}><span class="mono grow">${esc(x.name)}</span><span class="muted">deleted ${esc(x.at)}</span>
         <button class="link" data-restore="${esc(x.file)}" ${S.d.busy ? "disabled" : ""}>↺ restore</button>
         <button class="link danger" data-purge="${esc(x.file)}" data-name="${esc(x.name)}" ${S.d.busy ? "disabled" : ""} title="Erase it for good: it can't be restored afterwards">✕ delete forever</button></div>`).join("")}</details>` : "";
   if (!outs.length && !gone.length) {
@@ -1921,6 +1925,35 @@ async function renderOutputs() {
     document.querySelector(`[data-out="${CSS.escape(r.name)}"]`)?.scrollIntoView({ block: "start" });
     if (!r.name.endsWith(b.dataset.restore.slice(16))) alert(`A document with that name exists, so it was restored as ${r.name}.`);
   });
+  // the selection: select all, then restore or erase the ticked ones one after another
+  const picks = () => [...el.querySelectorAll("[data-pick]")], picked = () => picks().filter((c) => c.checked);
+  const syncPicks = () => {
+    const n = picked().length, all = $("#del-all"); if (!all) return;
+    all.checked = n > 0 && n === picks().length; all.indeterminate = n > 0 && n < picks().length;
+    $("#del-restore").disabled = $("#del-purge").disabled = !n || S.d.busy;
+    $("#del-restore").textContent = `↺ restore selected${n ? ` (${n})` : ""}`;
+    $("#del-purge").textContent = `✕ delete selected forever${n ? ` (${n})` : ""}`;
+  };
+  picks().forEach((c) => c.onchange = syncPicks);
+  if ($("#del-all")) $("#del-all").onchange = (e) => { picks().forEach((c) => { c.checked = e.target.checked; }); syncPicks(); };
+  const bulk = async (what) => {
+    const slug = S.slug, sel = picked(), renamed = [];
+    if (what === "purge" && !confirm(`Delete ${sel.length === 1 ? sel[0].dataset.name : `these ${sel.length} documents`} for good?\n\n${sel.map((c) => c.dataset.name).join("\n")}\n\nThey and their PDFs are erased from the disk. This can't be undone.`)) return;
+    try {
+      for (const c of sel) {
+        const r = await api("POST", `/api/themes/${encodeURIComponent(slug)}/outputs-${what}`, { file: c.dataset.pick });
+        if (what === "restore" && r.name !== c.dataset.name) renamed.push(`${c.dataset.name} → ${r.name}`);
+      }
+    } finally {
+      if (S.slug === slug) {
+        await refresh(); await renderOutputs();
+        const det = document.querySelector(".deleted-docs"); if (det) det.open = true;
+        if (renamed.length) alert(`These names were taken, so they were restored as:\n${renamed.join("\n")}`);
+      }
+    }
+  };
+  if ($("#del-restore")) $("#del-restore").onclick = () => bulk("restore");
+  if ($("#del-purge")) $("#del-purge").onclick = () => bulk("purge");
   el.querySelectorAll("[data-purge]").forEach((b) => b.onclick = async () => {
     const slug = S.slug;
     if (!confirm(`Delete ${b.dataset.name} for good?\n\nIt and its PDF are erased from the disk. This can't be undone.`)) return;
