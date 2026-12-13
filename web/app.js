@@ -1905,7 +1905,8 @@ async function renderOutputs() {
     ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
       ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
-      <button class="link" data-copy="${esc(d.name)}">copy markdown</button></div><div class="body">${md(d.text)}</div></div>`).join("")}
+      <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
+      ${d.name.startsWith("rounds/") ? "" : `<button class="link danger" data-deldoc="${esc(d.name)}" ${S.d.busy ? "disabled" : ""} title="Delete this document and its PDF">🗑 delete</button>`}</div><div class="body">${md(d.text)}</div></div>`).join("")}
   </div>`;
   el.querySelectorAll("[data-pdf]").forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = "rendering…";
@@ -1917,6 +1918,13 @@ async function renderOutputs() {
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       b.textContent = `✓ saved (${b.dataset.pdf.replace(/\.md$/, ".pdf")} in chat folder)`;
     } finally { b.disabled = false; }
+  });
+  el.querySelectorAll("[data-deldoc]").forEach((b) => b.onclick = async () => {
+    const name = b.dataset.deldoc, slug = S.slug;
+    if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nIt is moved to rounds/.bak/outputs/ in the chat folder; move it back to restore it.`)) return;
+    await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/outputs/${encodeURIComponent(name)}`);
+    if (S.slug !== slug) return;
+    await refresh(); renderOutputs();
   });
   el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => {
     const d = docs.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";

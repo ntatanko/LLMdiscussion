@@ -644,6 +644,29 @@ def pdf(slug: str, name: str = "summary.md"):
     return FileResponse(out, media_type="application/pdf", filename=f"{slug}-{out.name}")
 
 
+@app.delete("/api/themes/{slug}/outputs/{name:path}")
+@locked
+def delete_output(slug: str, name: str):
+    """Delete a document: it and its PDF move to rounds/.bak/outputs/, so it can be restored by hand."""
+    theme = _theme_or_404(slug)
+    _not_busy(slug)  # not while a synthesis may be writing it
+    if not T.is_output_name(name) or name.startswith("rounds/") or name not in (theme.get("outputs") or []):
+        raise HTTPException(404, "no such document")
+    d = T.theme_dir(slug)
+    bak = d / "rounds" / ".bak" / "outputs"
+    bak.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    kept = []
+    for f in (d / name, d / (Path(name).stem + ".pdf")):
+        if f.is_file():
+            f.replace(bak / f"{stamp}-{f.name}")
+            kept.append(f"rounds/.bak/outputs/{stamp}-{f.name}")
+    theme["outputs"] = [o for o in theme["outputs"] if o != name]
+    (theme.get("outputs_by") or {}).pop(name, None)
+    T.save_theme(theme)
+    return {"ok": True, "moved_to": kept}
+
+
 @app.delete("/api/themes/{slug}/digest")
 @locked
 def drop_digest(slug: str):

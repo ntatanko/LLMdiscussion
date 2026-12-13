@@ -2572,3 +2572,20 @@ def test_documents_can_be_saved_under_their_own_names(monkeypatch):
         assert cl.get(f"/api/themes/{s}/outputs/stage-1.md").json()["text"] == "# Report 3\n"
         assert cl.get(f"/api/themes/{s}/outputs/summary.md").json()["text"] == "# Report 1\n"
         assert cl.get(f"/api/themes/{s}/outputs/chat.json").status_code == 400
+
+
+def test_a_document_can_be_deleted_and_restored_by_hand():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "del", "brief": "b"}).json()["slug"]
+        d = T.theme_dir(s)
+        for n in ("a.md", "b.md"):
+            (d / n).write_text(f"# {n}")
+        (d / "a.pdf").write_bytes(b"%PDF")
+        T.update_theme(s, lambda t: t.update(outputs=["a.md", "b.md"], outputs_by={"a.md": {"at": "x"}}))
+        for bad in ("chat.json", "rounds/digest.md", "c.md", "../a.md"):
+            assert cl.delete(f"/api/themes/{s}/outputs/{bad}").status_code in (404, 405)  # ../ never reaches the route
+        moved = cl.delete(f"/api/themes/{s}/outputs/a.md").json()["moved_to"]
+        assert len(moved) == 2 and all((d / m).exists() for m in moved) and not (d / "a.md").exists() and not (d / "a.pdf").exists()
+        t = T.load_theme(s)
+        assert t["outputs"] == ["b.md"] and "a.md" not in t["outputs_by"] and (d / "b.md").exists()
