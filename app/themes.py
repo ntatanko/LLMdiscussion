@@ -509,10 +509,31 @@ def _read_text(path: Path, limit: int) -> str:
 
 
 OUTPUT_NAMES = ("summary.md", "decision.md", "action-items.md", "rounds/digest.md")
+# a document saved under a name of the moderator's: a plain .md file next to chat.json
+_DOC_NAME = re.compile(r"[^\W_][\w.-]{0,79}\.md")
+
+
+def is_output_name(name: str) -> bool:
+    return name in OUTPUT_NAMES or (bool(_DOC_NAME.fullmatch(name)) and ".." not in name)
+
+
+def output_name(wanted: str, default: str) -> str:
+    """The moderator's name for a document, made a safe file name: 'Summary after round 3' ->
+    'Summary-after-round-3.md'. ValueError when nothing usable is left."""
+    stem = re.sub(r"\.md$", "", wanted.strip(), flags=re.I)
+    stem = re.sub(r"[^\w.-]+", "-", stem).strip("-._")[:80].strip("-._")
+    if not stem:
+        if wanted.strip():
+            raise ValueError("use letters or digits in the name")
+        return default
+    name = stem + ".md"
+    if not is_output_name(name) or name == "rounds/digest.md":
+        raise ValueError("use letters or digits in the name")
+    return name
 
 
 def read_output(slug: str, name: str) -> str | None:
-    if name not in OUTPUT_NAMES:
+    if not is_output_name(name):
         raise ValueError(name)
     p = theme_dir(slug) / name
     return p.read_text() if p.exists() else None

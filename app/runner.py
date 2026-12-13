@@ -733,7 +733,7 @@ def _pick(theme: dict, spec: dict) -> dict:
 
 
 @_claims
-def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
+def start_synthesis(slug: str, spec: dict, template: str, extra: str, name: str | None = None) -> None:
     h = hub(slug)
     _check_free(h)
     h.cancelled = False
@@ -742,24 +742,26 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         theme = T.load_theme(slug)
         p = _pick(theme, spec) | {"name": f"{_pick(theme, spec)['name']} — synthesis"}
         tpl = SYNTH_TEMPLATES[template]
+        out = name or tpl["file"]
         prompt = await asyncio.to_thread(build_synthesis_prompt, theme, T.theme_dir(slug), T.load_rounds(slug),
                                          tpl["prompt"], extra)
-        h.activity = f"Writing {tpl['file']}"
+        h.activity = f"Writing {out}"
         access = await asyncio.to_thread(synthesis_access, theme, T.theme_dir(slug))
         t = await run_turn(slug, theme, p, 0, prompt, access)
         await asyncio.to_thread(enforce_access, slug, access, "synthesis")
-        _require_ok(h, t, tpl["file"])
+        _require_ok(h, t, out)
         # who wrote it is kept in chat.json: the document itself doesn't mention models
-        (T.theme_dir(slug) / tpl["file"]).write_text(t["text"].strip() + "\n")
+        (T.theme_dir(slug) / out).write_text(t["text"].strip() + "\n")
         def note_output(theme):
             theme.setdefault("outputs", [])
-            theme.setdefault("outputs_by", {})[tpl["file"]] = {
+            theme.setdefault("outputs_by", {})[out] = {
                 "backend": t["participant"]["backend"], "model": t["participant"]["model"],
-                "effort": t["participant"]["effort"], "at": time.strftime("%Y-%m-%d %H:%M")}
-            if tpl["file"] not in theme["outputs"]:
-                theme["outputs"].append(tpl["file"])
+                "effort": t["participant"]["effort"], "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "template": template, "after_round": len(T.load_rounds(slug))}
+            if out not in theme["outputs"]:
+                theme["outputs"].append(out)
         await asyncio.to_thread(T.update_theme, slug, note_output)
-        h.publish({"type": "output", "file": tpl["file"]})
+        h.publish({"type": "output", "file": out, "document": True})
 
     h.task = asyncio.create_task(_job(slug, go, "finished"))
 

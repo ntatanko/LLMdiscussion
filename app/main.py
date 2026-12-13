@@ -579,6 +579,7 @@ class SynthBody(BaseModel):
     model: str | None = None
     effort: str | None = None
     extra: str = ""
+    name: str = Field("", max_length=200)  # file name of the document; empty: the template's own
 
 
 @app.post("/api/themes/{slug}/synthesize")
@@ -594,7 +595,13 @@ async def synthesize(slug: str, body: SynthBody):
     elif body.backend == "agy" and body.model not in {m["id"] for m in await asyncio.to_thread(list_agy_families)}:
         raise HTTPException(400, f"unknown agy model {body.model!r}")
     try:
-        runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip())
+        name = T.output_name(body.name, SYNTH_TEMPLATES[body.template]["file"])
+        # names differing only in case are one file on macOS and Windows: replace the existing one under its own name
+        name = next((o for o in theme.get("outputs") or [] if o.lower() == name.lower()), name)
+    except ValueError as e:
+        raise HTTPException(400, f"File name: {e}")
+    try:
+        runner.start_synthesis(slug, body.model_dump(), body.template, body.extra.strip(), name)
     except runner.Busy as e:
         raise HTTPException(409, str(e))
     return {"ok": True}
@@ -622,7 +629,7 @@ async def digest(slug: str, body: DigestBody):
 def pdf(slug: str, name: str = "summary.md"):
     """Render an output document to <name>.pdf in the chat folder and download it."""
     theme = _theme_or_404(slug)
-    if name not in T.OUTPUT_NAMES:
+    if not T.is_output_name(name):
         raise HTTPException(400, "unknown document")
     text = T.read_output(slug, name)
     if text is None:

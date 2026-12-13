@@ -2530,3 +2530,45 @@ def test_a_new_role_is_applied_to_the_same_participant():
     plan = H.apply_change(t, {"steps": [[b["name"]], [a["name"]]], "role": {"name": b["name"], "role_prompt": "You check."}})
     assert plan == t["round_plan"] == [[b["id"]], [a["id"]]] and t["participants"][0] == a
     assert t["participants"][1] == b | {"role": "custom", "role_prompt": "You check."}
+
+
+def test_documents_can_be_saved_under_their_own_names(monkeypatch):
+    from app.backends.base import Event
+    from app.main import app
+
+    class Writer:
+        n = 0
+
+        async def stream(self, req, procs):
+            self.n += 1
+            yield Event("done", f"# Report {self.n}", {})
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": Writer(), "agy": Writer()})
+    assert T.output_name("", "summary.md") == "summary.md"
+    assert T.output_name(" Отчёт после раунда 3.md ", "x.md") == "Отчёт-после-раунда-3.md"
+    assert T.output_name("../../chat.json", "x.md") == "chat.json.md"
+    for bad in ("../", "  ...  ", "///"):
+        with pytest.raises(ValueError):
+            T.output_name(bad, "x.md")
+    for bad in ("../x.md", "chat.json", "rounds/round-01.md", ".hidden.md", "a/b.md"):
+        assert not T.is_output_name(bad)
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "docs", "brief": "b"}).json()["slug"]
+        T.save_round(s, {"n": 1, "order": "sequential", "turns": [turn("A", "x")]})
+        spec = {"backend": "claude", "model": "claude-haiku-5-5", "effort": "low"}
+        for name in ("", "stage 1", "stage 1"):  # the same name again replaces that file only
+            async def go():
+                runner.start_synthesis(s, spec, "summary", "", T.output_name(name, "summary.md"))
+                await runner.hub(s).task
+            _run(go())
+        assert cl.post(f"/api/themes/{s}/synthesize", json={**spec, "name": "///"}).status_code == 400
+        got = []
+        monkeypatch.setattr(runner, "start_synthesis", lambda *a: got.append(a))
+        assert cl.post(f"/api/themes/{s}/synthesize", json={**spec, "name": "Stage 2.md", "template": "decision"}).status_code == 200
+        assert got[-1][2:] == ("decision", "", "Stage-2.md")
+        cl.post(f"/api/themes/{s}/synthesize", json={**spec, "name": "STAGE-1"})
+        assert got[-1][4] == "stage-1.md"  # one file on a Mac: keep the existing name
+        th = T.load_theme(s)
+        assert th["outputs"] == ["summary.md", "stage-1.md"] and th["outputs_by"]["stage-1.md"]["after_round"] == 1
+        assert cl.get(f"/api/themes/{s}/outputs/stage-1.md").json()["text"] == "# Report 3\n"
+        assert cl.get(f"/api/themes/{s}/outputs/summary.md").json()["text"] == "# Report 1\n"
+        assert cl.get(f"/api/themes/{s}/outputs/chat.json").status_code == 400

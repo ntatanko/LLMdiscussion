@@ -596,7 +596,7 @@ function connect() {
         break;
       case "output":
         if (!await reload()) break;
-        if (Object.values(S.catalog.templates).some((t) => t.file === ev.file)) {  // the report is ready: show it
+        if (ev.document) {  // the report is ready: show it
           S.tab = "outputs"; renderAll();
           await renderOutputs();
           if (S.es === es && S.tab === "outputs") document.querySelector(`[data-out="${CSS.escape(ev.file)}"]`)?.scrollIntoView({ block: "start" });
@@ -1709,6 +1709,7 @@ function renderDecision() {
         <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), sel("ld.tpl"))}</select>
         <select id="synth-by" style="max-width:220px">${opts(synthOpts, sel("ld.synth"))}</select>
       </div>
+      <input id="synth-name" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
       <input id="synth-extra" style="margin-top:8px" placeholder="Extra instruction for the synthesis (optional)">
       <div class="row" style="margin-top:12px">
         <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
@@ -1751,8 +1752,11 @@ function renderDecision() {
     return { backend, model, effort: ef.includes("high") ? "high" : ef[ef.length - 1] };
   };
   $("#synth").onclick = async () => {
-    const extra = $("#synth-extra").value;
-    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/synthesize`, { template: $("#tpl").value, extra, ...spec() });
+    const extra = $("#synth-extra").value, name = $("#synth-name").value.trim();
+    const file = docName(name, S.catalog.templates[$("#tpl").value].file);
+    const same = (S.d.theme.outputs || []).find((o) => o.toLowerCase() === file.toLowerCase());
+    if (same && !confirm(`${same} already exists. Replace it?\n\nTo keep it, Cancel and type another file name.`)) return;
+    await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/synthesize`, { template: $("#tpl").value, extra, name, ...spec() });
     S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
   };
   $("#digest").onclick = async () => {
@@ -1878,8 +1882,15 @@ async function flushAll() {
 }
 
 // ----- outputs -----
+// the same file name the server makes of a typed name (themes.py:output_name), to warn before replacing
+function docName(wanted, dflt) {
+  const stem = wanted.trim().replace(/\.md$/i, "").replace(/[^\p{L}\p{N}_.-]+/gu, "-").replace(/^[-._]+|[-._]+$/g, "").slice(0, 80).replace(/[-._]+$/, "");
+  return stem ? `${stem}.md` : dflt;
+}
 async function renderOutputs() {
-  const el = $("#tab-outputs"), outs = [...(S.d.theme.outputs || [])];
+  // newest first: with several reports saved at different stages, the latest is on top
+  const by = S.d.theme.outputs_by || {}, el = $("#tab-outputs");
+  const outs = (S.d.theme.outputs || []).map((n, i) => [n, by[n]?.at || "", i]).sort((a, b) => b[1].localeCompare(a[1]) || b[2] - a[2]).map(([n]) => n);
   if (S.d.has_digest) outs.push("rounds/digest.md");
   if (!outs.length) {
     el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
@@ -1892,7 +1903,7 @@ async function renderOutputs() {
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
-      ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at)}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
+      ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button></div><div class="body">${md(d.text)}</div></div>`).join("")}
   </div>`;

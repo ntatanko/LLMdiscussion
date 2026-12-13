@@ -183,7 +183,7 @@ The **decision bar** offers:
 - Edit or drop any turn (edit/drop links on each card).
 - Delete the last round to re-run it.
 - Compress rounds 1–N into a digest.
-- Synthesize and finish: a chosen model writes a report (`summary.md`), decision record or action items, and the Outputs tab opens when it is ready. The document is a regular report on the subject: it doesn't mention the discussion, participants, roles or models, and neither does its PDF. Which model wrote it is shown only in the Outputs tab. It always reads every round in full, also when older rounds were compressed into a digest for the participants (dropped turns stay out).
+- Synthesize and finish: a chosen model writes a report (`summary.md`), decision record or action items, and the Outputs tab opens when it is ready. Type a *File name* to save it under its own name (e.g. `report-after-round-3`), so documents from different stages are all kept; without one, the same file is replaced, after asking. The Outputs tab lists the newest first, with the round it was written after. The document is a regular report on the subject: it doesn't mention the discussion, participants, roles or models, and neither does its PDF. Which model wrote it is shown only in the Outputs tab. It always reads every round in full, also when older rounds were compressed into a digest for the participants (dropped turns stay out).
 
 ## Running a review cheaply
 
