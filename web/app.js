@@ -140,6 +140,36 @@ async function boot() {
 }
 
 // Collapsed projects in the sidebar (remembered).
+// ----- side panel: drag its edge to resize, double-click the edge to reset, « to hide -----
+const SIDE = { min: 180, max: 560, normal: 260 };
+function setSide({ width, hidden }, keep = true) {
+  const root = document.documentElement;
+  if (width) {
+    width = Math.round(Math.max(SIDE.min, Math.min(SIDE.max, innerWidth * 0.6, width)));
+    root.style.setProperty("--side-w", `${width}px`); $("#side-grip").setAttribute("aria-valuenow", width);
+  }
+  if (hidden != null) {
+    root.classList.toggle("side-hidden", hidden);
+    const b = $("#side-toggle"); b.textContent = hidden ? "»" : "«"; b.title = hidden ? "Show the side panel" : "Hide the side panel";
+    b.setAttribute("aria-label", b.title); b.setAttribute("aria-expanded", String(!hidden));
+  }
+  if (keep) try {
+    if (width) localStorage.setItem("ld.sideW", width);
+    if (hidden != null) localStorage.setItem("ld.sideHidden", hidden ? "1" : "");
+  } catch {}
+}
+(() => {
+  let w = 0, h = false; try { w = +localStorage.getItem("ld.sideW"); h = localStorage.getItem("ld.sideHidden") === "1"; } catch {}
+  setSide({ width: w || SIDE.normal, hidden: h }, false);
+  const grip = $("#side-grip"), now = () => $("#sidebar").getBoundingClientRect().width;
+  $("#side-toggle").onclick = () => setSide({ hidden: !document.documentElement.classList.contains("side-hidden") });
+  grip.onpointerdown = (e) => { e.preventDefault(); grip.setPointerCapture(e.pointerId); document.documentElement.classList.add("side-drag"); };
+  grip.onpointermove = (e) => { if (grip.hasPointerCapture(e.pointerId)) setSide({ width: e.clientX }, false); };
+  grip.onlostpointercapture = () => { document.documentElement.classList.remove("side-drag"); setSide({ width: now() }); };
+  grip.ondblclick = () => setSide({ width: SIDE.normal });
+  grip.onkeydown = (e) => { const d = { ArrowLeft: -20, ArrowRight: 20 }[e.key]; if (d) { e.preventDefault(); setSide({ width: now() + d }); } };
+})();
+
 const closedProjects = () => { try { return new Set(JSON.parse(localStorage.getItem("ld.projClosed") || "[]")); } catch { return new Set(); } };
 async function loadThemes() {
   [S.themes, S.projects] = await Promise.all([api("GET", "/api/themes"), api("GET", "/api/projects")]);
@@ -534,7 +564,7 @@ function connect() {
         break;
       case "turn_start":
         S.live[ev.turn_id] = { ...ev, text: "", tools: [] };
-        renderDiscussion(); scrollToEnd(); paintAdvisor();
+        renderDiscussion(); paintAdvisor();  // follows only if the page was at the bottom
         break;
       case "delta": {
         const l = S.live[ev.turn_id]; if (!l) break;
@@ -565,7 +595,12 @@ function connect() {
         if (await reload()) renderDiscussion();
         break;
       case "output":
-        if (await reload()) renderOutputs();
+        if (!await reload()) break;
+        if (Object.values(S.catalog.templates).some((t) => t.file === ev.file)) {  // the report is ready: show it
+          S.tab = "outputs"; renderAll();
+          await renderOutputs();
+          if (S.es === es && S.tab === "outputs") document.querySelector(`[data-out="${CSS.escape(ev.file)}"]`)?.scrollIntoView({ block: "start" });
+        } else renderOutputs();
         break;
       case "status":
         if (await reload()) renderAll();
@@ -590,11 +625,13 @@ function paintLive(tid) {
     delete paintTimers[tid];
     const l = S.live[tid]; const el = document.getElementById(`live-${tid}`);
     if (!l || !el) return;
-    const nearBottom = isNearBottom();
+    // the card has a fixed size and scrolls inside: it follows the text unless you scrolled up in it
+    const body = $(".body", el), follow = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
     $(".tools", el).innerHTML = l.tools.slice(-4).map((t) => `<div>⚙ ${esc(t)}</div>`).join("");
-    $(".body", el).innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking… ${sinceHtml(l)}</div>`;
-    $(".body", el).classList.toggle("typing", !!l.text);
-    if (nearBottom) scrollToEnd();
+    body.innerHTML = l.text ? md(l.text) : `<div class="waiting">thinking… ${sinceHtml(l)}</div>`;
+    body.classList.toggle("typing", !!l.text);
+    if (follow && l.readAt == null) body.scrollTop = body.scrollHeight;
+    else if (l.readAt != null) { body.scrollTop = l.readAt; l.readAt = null; }  // the card was drawn again
   }, (S.live[tid]?.text.length || 0) > 20000 ? 500 : 120);  // a long answer is re-rendered whole each time
 }
 function isNearBottom() { const b = $("#tab-discussion"); return b.scrollHeight - b.scrollTop - b.clientHeight < 160; }
@@ -1424,6 +1461,10 @@ function renderDiscussion() {
     return;
   }
   const digestUpto = S.d.theme.digest_upto || 0;
+  for (const l of liveList) {  // scrolled up in a live card: keep the place when the cards are drawn again
+    const b = document.querySelector(`#live-${CSS.escape(l.turn_id)} .body`);
+    if (b && b.scrollHeight - b.scrollTop - b.clientHeight >= 40) l.readAt = b.scrollTop;
+  }
   el.innerHTML = `<div class="rounds">${rounds.map((r) => {
     const liveHere = liveList.filter((l) => l.round === r.n);
     const saved = new Set(r.turns.map((t) => t.id));
@@ -1504,7 +1545,7 @@ function turnCard(r, t) {
 
 function liveCard(l) {
   return `
-  <article class="turn ${l.participant.backend}" id="live-${l.turn_id}">
+  <article class="turn live ${l.participant.backend}" id="live-${l.turn_id}">
     <div class="turn-head">${head(l.participant)}<span class="sp"></span><span class="dot running"></span></div>
     <div class="tools"></div>
     <div class="body"><div class="waiting">thinking… ${sinceHtml(l)}</div></div>
@@ -1850,7 +1891,8 @@ async function renderOutputs() {
   if (slug !== S.slug) return;  // another chat was opened meanwhile
   el.innerHTML = `<div class="outputs">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
-    ${docs.filter(Boolean).map((d) => `<div class="card"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
+    ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row"><h2 class="grow mono">${esc(d.name)}</h2>
+      ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at)}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button></div><div class="body">${md(d.text)}</div></div>`).join("")}
   </div>`;

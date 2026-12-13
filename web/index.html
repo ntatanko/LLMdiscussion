@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LLM Discussion</title>
   <script src="/theme-init.js"></script>
-  <link rel="stylesheet" href="style.css?v=40">
+  <link rel="stylesheet" href="style.css?v=41">
   <script src="/vendor/marked-12.0.2.min.js"></script>
   <script src="/vendor/purify-3.1.6.min.js"></script>
 </head>
 <body>
   <aside id="sidebar">
-    <div class="brand">LLM&nbsp;Discussion</div>
+    <div class="side-top"><div class="brand">LLM&nbsp;Discussion</div><button id="side-toggle" class="link">«</button></div>
     <div class="row side-new"><button id="new-theme" class="primary grow">+ New chat</button><button id="new-project" title="A project groups chats that share files and instructions">+ Project</button></div>
     <nav id="theme-list"></nav>
     <section id="quota" class="quota" aria-label="Antigravity quota"></section>
@@ -21,6 +21,7 @@
       <button data-theme-set="dark" role="radio" title="Always dark">☾ Dark</button>
     </div>
     <div class="side-foot" id="themes-dir"></div>
+    <div id="side-grip" role="separator" aria-orientation="vertical" aria-label="Side panel width" aria-valuemin="180" aria-valuemax="560" tabindex="0" title="Drag to resize; double-click to reset"></div>
   </aside>
   <main id="main">
     <div id="empty" class="empty">
@@ -98,6 +99,6 @@
     </form>
   </dialog>
 
-  <script src="app.js?v=40"></script>
+  <script src="app.js?v=41"></script>
 </body>
 </html>

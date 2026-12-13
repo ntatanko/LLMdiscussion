@@ -749,11 +749,13 @@ def start_synthesis(slug: str, spec: dict, template: str, extra: str) -> None:
         t = await run_turn(slug, theme, p, 0, prompt, access)
         await asyncio.to_thread(enforce_access, slug, access, "synthesis")
         _require_ok(h, t, tpl["file"])
-        header = (f"<!-- written by {p['name']} ({p['backend']}/{p['model']}/{p['effort']}) "
-                  f"on {time.strftime('%Y-%m-%d %H:%M')} -->\n\n")
-        (T.theme_dir(slug) / tpl["file"]).write_text(header + t["text"] + "\n")
+        # who wrote it is kept in chat.json: the document itself doesn't mention models
+        (T.theme_dir(slug) / tpl["file"]).write_text(t["text"].strip() + "\n")
         def note_output(theme):
             theme.setdefault("outputs", [])
+            theme.setdefault("outputs_by", {})[tpl["file"]] = {
+                "backend": t["participant"]["backend"], "model": t["participant"]["model"],
+                "effort": t["participant"]["effort"], "at": time.strftime("%Y-%m-%d %H:%M")}
             if tpl["file"] not in theme["outputs"]:
                 theme["outputs"].append(tpl["file"])
         await asyncio.to_thread(T.update_theme, slug, note_output)

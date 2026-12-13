@@ -137,19 +137,20 @@ PRESETS: dict[str, dict] = {
 
 SYNTH_TEMPLATES: dict[str, dict] = {
     "summary": {
-        "label": "Summary",
+        "label": "Report",
         "file": "summary.md",
         "prompt": (
-            "Write a final summary of the whole discussion for the moderator: the question, the key "
-            "positions, points of agreement, unresolved disagreements, and the strongest conclusions. "
-            "Use headings. Be faithful to what was actually said; don't add new arguments."
+            "Write the final report on the topic: a short executive summary with the answer first, the question "
+            "and scope, the findings by subject (answer every question of the topic), risks and limitations, "
+            "open questions, conclusions. Adapt the sections to the subject and use headings, and tables where "
+            "they help. Add no arguments or facts that are not in the material."
         ),
     },
     "decision": {
         "label": "Decision record",
         "file": "decision.md",
         "prompt": (
-            "Write a decision record: Context, Options considered (with pros/cons as argued), "
+            "Write a decision record: Context, Options considered (with pros/cons), "
             "Recommended decision, Rationale, Risks and mitigations, Open questions."
         ),
     },
@@ -157,8 +158,8 @@ SYNTH_TEMPLATES: dict[str, dict] = {
         "label": "Action items",
         "file": "action-items.md",
         "prompt": (
-            "Extract a prioritized list of concrete action items that came out of the discussion, "
-            "each with a short rationale and, where possible, owner/effort hints. Then list open questions."
+            "Write a prioritized list of concrete action items on the topic, each with a short rationale and, "
+            "where possible, owner/effort hints. Then list open questions."
         ),
     },
 }

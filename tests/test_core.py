@@ -2431,6 +2431,9 @@ def test_the_synthesis_reads_every_round_in_full_despite_a_digest(monkeypatch):
     p = be.prompts[-1]
     assert "detail 1" in p and "detail 2" in p and "DIGEST" not in p and "dropped 1" not in p
     assert (T.theme_dir(s) / "summary.md").exists() and T.load_theme(s)["digest_upto"] == 1  # the digest stays for later rounds
+    # the document is a plain report: no word about who wrote it, in the file or the PDF
+    assert "Never mention the discussion" in p and (T.theme_dir(s) / "summary.md").read_text() == "# Summary\n"
+    assert T.load_theme(s)["outputs_by"]["summary.md"]["model"] == "claude-haiku-5-5"
 
 
 def test_instructions_for_the_advisor_reach_only_the_advisor(monkeypatch):

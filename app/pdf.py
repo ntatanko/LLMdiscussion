@@ -43,12 +43,11 @@ def render_pdf(markdown_text: str, theme: dict, out: Path) -> Path:
             f"(macOS: `brew install pango`, Debian/Ubuntu: `apt install libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0`). ({e})"
         ) from e
 
-    text = re.sub(r"^<!--.*?-->\s*", "", markdown_text, flags=re.S)  # drop the 'written by' comment
+    text = re.sub(r"^<!--.*?-->\s*", "", markdown_text, flags=re.S)  # older files start with a 'written by' comment
     body = markdown.markdown(text, extensions=["tables", "fenced_code", "sane_lists"])
-    who = ", ".join(f"{p['name']} ({p['model']}·{p['effort']})" for p in theme.get("participants", []))
     doc = f"""<!doctype html><html><head><meta charset="utf-8"><style>{CSS}</style></head><body>
 <div class="meta"><div class="chat">{html.escape(theme.get('title', ''))}</div>
-<div class="sub">Participants: {html.escape(who)} · exported {time.strftime('%Y-%m-%d %H:%M')}</div></div>
+<div class="sub">{time.strftime('%Y-%m-%d')}</div></div>
 {body}</body></html>"""
     def no_fetch(url, *a, **k):  # model-written HTML must not pull in remote or local resources
         raise ValueError(f"blocked resource: {url[:80]}")

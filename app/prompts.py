@@ -297,14 +297,22 @@ Write your contribution as markdown, addressed to the other participants and the
 """
 
 
+REPORT_RULES = """The document is a regular professional report about the subject, for a reader who knows nothing about how it was made. These rules go before the template and the standing instructions (those were written for the discussion):
+- Never mention the discussion, rounds, participants, their names or roles, the moderator, AI or models, in any wording ("the panel", "one expert argued", "it was agreed in round 2"). State the findings themselves: "X is not feasible because ...".
+- Where views differed, give the conclusion the evidence supports best. If it stays unsettled, write it as an open question, a range or alternatives with their conditions, without saying whose they are.
+- Use only final, corrected values and claims; leave out how they changed.
+- Keep outside sources (datasheets, standards, web pages with dates) as references, and say plainly which figures are estimates or not verified. Tags and abbreviations used in the discussion must be explained or replaced by plain words. Call the source files by their document titles, not by file paths.
+- Write in the language of the discussion unless the additional instruction says otherwise."""
+
+
 def build_synthesis_prompt(theme: dict, theme_path: Path, rounds: list[dict], template_prompt: str,
                            extra: str) -> str:
     """Every round in full, also when later rounds used a digest: one call, and the document should
     not miss details the digest dropped."""
     hist = transcript(rounds, None, 0, 10_000)
-    return f"""# Synthesis of a moderated discussion: {theme['title']}
+    return f"""# Final document: {theme['title']}
 
-You are acting as a neutral rapporteur for the human moderator.
+You write the final document from the working material below: the topic, the files and a discussion about them. The reader gets only your document.
 
 ## Original topic / question
 {theme.get('brief') or '(see context)'}
@@ -319,7 +327,9 @@ You are acting as a neutral rapporteur for the human moderator.
 
 ## Task
 {template_prompt}
-{('Additional instruction from the moderator: ' + extra) if extra else ''}
+
+{REPORT_RULES}
+{(chr(10) + 'Additional instruction (it goes before everything above): ' + extra) if extra else ''}
 
 Output only the document in markdown, starting with a level-1 heading.
 """

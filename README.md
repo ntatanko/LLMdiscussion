@@ -174,6 +174,8 @@ The answer is marked *via agy*. For the rest of that run, the participant goes s
 - *Paste only:* the models get only the pinned files and no tools.
 - *Full agent:* the models may also write to `work/`.
 
+**Window.** Drag the edge of the side panel to resize it (double-click resets), or hide it with «. Answers being written stay in a box of fixed size that scrolls inside; scroll up in it to read, and it stops following the text.
+
 The **decision bar** offers:
 - Run N more rounds, with a round plan and a moderator note. *Files left out* (next to the number of rounds) sends only the topic and the discussion so far, with no files: much cheaper for rounds that debate what was already said. It applies to that run only. Below the plan, an **estimate** shows the number of model calls and rough input tokens (per CLI; hover for each participant), and warns when an Antigravity model a participant uses is over 80% of its quota, or when the Claude fallback's model is at the limit set in Run settings (the fallback would then be refused). Before the first round, reading files with tools is estimated from the file sizes: about 3.5× the files' tokens per participant in its first round, 0.5× later, and 18× for the Scout (measured on a real review). After the first round the estimate uses each participant's measured input (from rounds run the same way: with or without files). The Scout, the Round reviewer and automatic digests are counted too, with their tokens and quota. It also lists the Claude calls by model and effort (e.g. "6 × Opus 5.5 high"), since the Claude limit is the one you're most likely to hit. *Run* asks first only when a run makes more than 20 calls; warnings are shown above the button. It also warns when a Gemini participant's prompt is over agy's 120 KB command-line limit (agy then reads it from a file, about 6× the tokens: pin fewer files for Gemini), and when pinned files total more than 150 KB, since they go into every call. An answer that was cut off (timeout, cancel) is marked "cut off" on its card, in the round's Markdown file and in later prompts.
 - Add files.
@@ -181,7 +183,7 @@ The **decision bar** offers:
 - Edit or drop any turn (edit/drop links on each card).
 - Delete the last round to re-run it.
 - Compress rounds 1–N into a digest.
-- Synthesize and finish: a chosen model writes a summary, decision record or action items. It always reads every round in full, also when older rounds were compressed into a digest for the participants (dropped turns stay out).
+- Synthesize and finish: a chosen model writes a report (`summary.md`), decision record or action items, and the Outputs tab opens when it is ready. The document is a regular report on the subject: it doesn't mention the discussion, participants, roles or models, and neither does its PDF. Which model wrote it is shown only in the Outputs tab. It always reads every round in full, also when older rounds were compressed into a digest for the participants (dropped turns stay out).
 
 ## Running a review cheaply
 
