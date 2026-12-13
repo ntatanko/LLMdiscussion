@@ -663,7 +663,7 @@ function renderAll() {
   if (document.activeElement !== $("#title")) $("#title").value = t.title;
   paintStatus();
   $("#notice").hidden = !t.notice; $("#notice").textContent = t.notice || "";
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === S.tab));
+  document.querySelectorAll(".tabs button").forEach((b) => { const on = b.dataset.tab === S.tab; b.classList.toggle("active", on); b.setAttribute("aria-selected", on); });
   for (const k of ["setup", "discussion", "outputs"]) $(`#tab-${k}`).hidden = k !== S.tab;
   renderSetup(); renderDiscussion(); renderOutputs(); renderDecision();
 }
