@@ -1354,7 +1354,7 @@ function helpersCard(t) {
       <div>
         <b>Round reviewer</b> <span class="muted">(one cheap call after each round)</span>
         <label class="inline saver" style="margin-top:6px"><input type="checkbox" data-helper="review.facilitator" ${rv.facilitator ? "checked" : ""}>
-          Facilitator: keeps the list of agreements, open points and points that need outside input; asks up to 3 questions, which become the next round's note together with the open points</label>
+          Facilitator: keeps the list of agreements, open points and points that need outside input; asks up to 3 questions, which become the next round's note together with the open points. Can suggest a change to the panel, which you apply or ignore</label>
         <label class="inline saver"><input type="checkbox" data-helper="review.judge" ${rv.judge ? "checked" : ""}>
           Convergence judge: says whether another round would add anything</label>
         <label class="inline saver" style="padding-left:22px"><input type="checkbox" data-helper="review.stop_on_converge" ${rv.stop_on_converge ? "checked" : ""} ${rv.judge ? "" : "disabled"}>
@@ -1542,6 +1542,22 @@ function standing(t, nR) {
   }
   return out.length ? `<div class="dec-row muted" id="standing">${esc(out.join(" "))}</div>` : "";
 }
+// The Round reviewer's suggested change to the panel: shown until the next round, applied only on a click.
+function changeBox(t, nR) {
+  const c = S.d.rounds[nR - 1]?.review?.change; if (!c) return "";
+  const seat = c.add || c.role, speaks = new Set(c.steps.flat());
+  const out = t.participants.map((p) => p.name).filter((n) => !speaks.has(n));
+  const what = [c.add && `Add <b>${esc(c.add.name)}</b> <span class="muted">(${esc(modelLabel(c.add.backend, c.add.model))} · ${esc(c.add.effort)})</span>`,
+    c.role && `New role for <b>${esc(c.role.name)}</b>`].filter(Boolean).join("");
+  return `<div class="dec-row change-box" id="change-box">
+      <div class="row" style="gap:8px"><b class="grow">${c.applied ? "✓ Change applied" : "Suggested change for the next round"}</b>
+        ${c.applied ? "" : `<button id="change-apply" title="Changes the participants and the round plan below; you can still edit both">Apply</button>`}</div>
+      ${c.why ? `<div>${esc(c.why)}</div>` : ""}
+      ${what ? `<div>${what}</div>` : ""}
+      <div class="plan-preview">${roundPreview(c)}${out.length ? ` <span class="muted">· sits out: ${out.map(esc).join(", ")}</span>` : ""}</div>
+      ${seat ? `<details><summary class="muted">Role prompt</summary><div class="muted">${esc(seat.role_prompt)}</div></details>` : ""}
+    </div>`;
+}
 function renderDecision() {
   const el = $("#decision"), t = S.d.theme;
   if (S.d.busy) {
@@ -1566,6 +1582,11 @@ function renderDecision() {
       while (k < t.suggested_pause && same(t.suggested_rounds[k])) k++;
       S.dec.rounds = k;
     }
+  }
+  const chg = S.d.rounds[nR - 1]?.review?.change;
+  if (chg?.applied && S.dec.chgFor !== nR) {  // an applied change goes before the suggested plan, also after a reload
+    S.dec.chgFor = nR;
+    S.plan = Object.fromEntries(ps.map((p) => [p.id, chg.plan.findIndex((st) => st.includes(p.id)) + 1]));
   }
   const steps = planSteps();
   const newFiles = Object.entries(t.file_added || {}).filter(([, n]) => n === nR + 1).map(([p]) => p);
@@ -1594,6 +1615,7 @@ function renderDecision() {
     <div class="dec-min">
       <b>${nR ? `Next step after round ${nR}` : "Start the discussion"}</b>
       <div class="plan-preview">${preview}</div>
+      ${chg && !chg.applied ? `<span class="badge conv-no" title="Show the bar to see it">change suggested</span>` : ""}
       <div id="estimate" class="estimate grow">${S.est?.html || ""}</div>
       <button class="primary" id="run" ${steps.length ? "" : "disabled"} title="Run ${S.dec.rounds} round(s) with this plan${S.dec.note ? " and your note" : ""}">▶ Run ${S.dec.rounds > 1 ? `${S.dec.rounds} rounds` : ""}</button>
       <button class="link dec-toggle" id="dec-toggle" title="Show the full bar">▴ Show</button>
@@ -1608,7 +1630,7 @@ function renderDecision() {
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
-      ${nR ? standing(t, nR) : ""}
+      ${nR ? standing(t, nR) + changeBox(t, nR) : ""}
       <div class="dec-row">
         <div class="dec-label">Round plan</div>
         <div class="plan">
@@ -1671,6 +1693,13 @@ function renderDecision() {
   $("#plan-seq").onclick = () => { ps.forEach((p, i) => S.plan[p.id] = i + 1); renderDecision(); };
   $("#plan-par").onclick = () => { ps.forEach((p) => S.plan[p.id] = 1); renderDecision(); };
   $("#run").onclick = runNow;
+  if ($("#change-apply")) $("#change-apply").onclick = async () => {
+    const slug = S.slug;
+    await flushSave();
+    await api("POST", `/api/themes/${encodeURIComponent(slug)}/rounds/${S.d.rounds[nR - 1].n}/change`);
+    if (S.slug !== slug) return;
+    await refresh(); renderAll();
+  };
   $("#dec-toggle").onclick = () => setDecMin(true);
   $("#to-setup").onclick = () => { S.tab = "setup"; renderAll(); };
   const spec = () => {

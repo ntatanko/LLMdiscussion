@@ -16,7 +16,7 @@ from .backends.base import MAX_ARG_PROMPT, Backend, TurnRequest, kill_proc
 from .backends.claude_cli import ClaudeBackend
 from .prompts import (synthesis_access, approx_tokens, build_digest_prompt, build_synthesis_prompt, build_turn_prompt,
                       effective_access, pasted_files, prompt_sections, role_label, savers, system_prompt, transcript)
-from .helpers import (BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_review,
+from .helpers import (BRIEF, build_review_prompt, build_scout_prompt, files_signature, helpers, parse_change, parse_review,
                       scout_access, scout_needed)
 from .roles import SYNTH_TEMPLATES
 from .sandbox import SANDBOX, empty_stage, finish_stage, prepare_stage
@@ -617,6 +617,11 @@ async def _review_round(slug: str, rnd: dict) -> dict | None:
             h.publish({"type": "error", "message": f"Round review not used: {t['error']}"})
         return None
     review = parse_review(t["text"]) | {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {})}
+    change = review.pop("change", "")
+    if change and not review.get("converged"):
+        change = parse_change(theme, T.load_rounds(slug), change)
+        if change:
+            review["change"] = change
     rnd["review"] = review
     T.save_round(slug, rnd)
     h.publish({"type": "round_end", "round": rnd})

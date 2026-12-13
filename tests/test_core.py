@@ -2465,3 +2465,55 @@ def test_instructions_for_the_advisor_reach_only_the_advisor(monkeypatch):
         assert "cheap seats" not in build_turn_prompt(t, T.theme_dir(s), t["participants"][0], [], 1, "", [], None)
         cl.put(f"/api/themes/{s}", json={"advisor_note": ""})
         assert "instructions to you, the advisor" not in A.build_advisor_prompt(T.load_theme(s), {"claude": {}, "agy": {}})[0]
+
+
+def test_the_reviewer_can_suggest_a_panel_change(monkeypatch):
+    import json as _json
+    from app import helpers as H
+    from app.main import app
+    from app.backends.base import Event
+
+    change = {"why": "Nobody knows costs", "steps": [["Cost"], ["Claude"]],
+              "add": {"name": "Cost", "same_model_as": "gemini", "role_prompt": "You are the cost expert."}}
+
+    class Be:
+        reviews = []
+
+        async def stream(self, req, procs):
+            review = req.prompt.startswith("# Round review")
+            if review:
+                self.reviews.append(req.prompt)
+            yield Event("done", f"OPEN:\n- o\nCONVERGED: no\nREASON: r\nQUESTIONS:\n1. Q?\nCHANGE:\n```json\n{_json.dumps(change)}\n```"
+                        if review else "answer", {})
+    be = Be()
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "panel"}).json()["slug"]
+        t = T.update_theme(s, lambda th: th.update(helpers={"review": {"facilitator": True, "judge": True}}))
+        before = t["participants"]
+        plan = [[p["id"] for p in before]]
+        _run(runner._run_batch(s, 1, plan, ""))
+        assert "## Participants now" in be.reviews[-1] and '[["Claude", "Gemini"]]' in be.reviews[-1]
+        r = T.load_rounds(s)[0]["review"]
+        assert r["questions"] == "1. Q?" and r["change"]["add"]["backend"] == "agy"
+        assert T.load_theme(s)["participants"] == before  # only suggested
+        assert cl.post(f"/api/themes/{s}/rounds/2/change").status_code == 400
+        new = cl.post(f"/api/themes/{s}/rounds/1/change").json()
+        cost = new["participants"][2]
+        assert new["participants"][:2] == before and cost["name"] == "Cost" and cost["role"] == "custom"
+        assert new["round_plan"] == [[cost["id"]], [before[0]["id"]]] == T.load_rounds(s)[0]["review"]["change"]["plan"]
+        assert cl.post(f"/api/themes/{s}/rounds/1/change").status_code == 400  # once only
+        _run(runner._run_batch(s, 1, new["round_plan"], ""))
+        assert [x["participant"]["name"] for x in T.load_rounds(s)[1]["turns"]] == ["Cost", "Claude"]
+        assert "change" not in T.load_rounds(s)[1]["review"]  # the name is taken and the plan is the same: nothing to change
+
+    th, rs = {"participants": before}, [{"n": 1, "plan": plan}]
+    for bad in ("{not json", '{"steps": [["Gemini", "Claude"]]}', '{"steps": [["Nobody"]]}', '["x"]', '{"role": {"name": "X", "role_prompt": "p"}}'):
+        assert H.parse_change(th, rs, bad) is None
+    c = H.parse_change(th, rs, '{"why": "w", "steps": [["Claude"]], "role": {"name": "gemini", "role_prompt": "You check."}}')
+    assert c["steps"] == [["Claude"], ["Gemini"]] and c["role"]["name"] == "Gemini"  # a new role has to speak
+    with pytest.raises(ValueError, match="no participant named Gemini"):
+        H.apply_change({"participants": before[:1]}, c)
+    # the suggested setup's plan for the coming round is what a change is compared with
+    th |= {"suggested_rounds": [{"plan": plan}, {"plan": [[before[0]["id"]]]}], "suggested_from": 0}
+    assert H.planned_next(th, rs) == [[before[0]["id"]]] and H.parse_change(th, rs, '{"steps": [["Claude"]]}') is None

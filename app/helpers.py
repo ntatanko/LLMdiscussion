@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
+import uuid
 from pathlib import Path
 
 from .prompts import pasted_files, savers, transcript
@@ -144,7 +146,7 @@ def build_review_prompt(theme: dict, theme_path: Path, rounds: list[dict], diges
                         facilitator: bool, judge: bool) -> str:
     n = rounds[-1]["n"]
     hist = transcript(rounds, digest, theme.get("digest_upto", 0), n + 1)
-    lists, verdict, questions, earlier = "", "", "", ""
+    lists, verdict, questions, earlier, panel, change = "", "", "", "", "", ""
     if facilitator:
         # the lists are carried from review to review, so a point can't drop out just because nobody repeated it
         last = next((r["review"] for r in reversed(rounds[:-1]) if r.get("review")), {})
@@ -169,6 +171,24 @@ def build_review_prompt(theme: dict, theme_path: Path, rounds: list[dict], diges
                      "addressed to participants by name where useful. Never ask about a point in MINOR or OUTSIDE, and "
                      "don't ask again, also not reworded, what an earlier round was asked and answered as far as it can "
                      "be. Write `none` if OPEN is `none`.\n")
+        names = {p["id"]: p["name"] for p in theme["participants"]}
+        seats = "\n".join(f"- {p['name']} ({p['backend']} {p['model']}): {' '.join((p.get('role_prompt') or '').split())[:300]}"
+                          for p in theme["participants"])
+        plan = json.dumps([[names[i] for i in st] for st in planned_next(theme, rounds)], ensure_ascii=False)
+        panel = (f"\n## Participants now\n{seats}\n\nPlan for the next round (steps in order; names in one step answer in "
+                 f"parallel): {plan}\n")
+        more = ('- "add": {"name": "...", "same_model_as": "a participant", "role_prompt": "You are ..."}: a new participant, '
+                "only when a point in OPEN needs expertise nobody on the panel has.\n" if len(names) < MAX_SEATS else "")
+        change = ("CHANGE: `none`, or ONE change to the panel that would clearly help settle OPEN in the next round. "
+                  "`none` is the usual answer: also when no further round is needed, or when the questions alone will do. "
+                  "Otherwise one JSON object: {\"why\": \"one sentence for the moderator\", \"steps\": [[\"names\"], [\"names\"]]} "
+                  "with the whole plan for the next round; whoever is left out of it sits the round out (when no point in "
+                  "OPEN is theirs). Prefer changing who speaks and in what order. It may also have one of these:\n"
+                  f"{more}"
+                  '- "role": {"name": "a participant", "role_prompt": "You are ..."}: a new role for somebody, the last '
+                  "resort: only when their present role has nothing left to do.\n"
+                  "A role_prompt is complete, 2-5 sentences, and names the points to settle. The moderator decides, so "
+                  "don't write the questions as if the change had been made.\n")
     if judge:  # after the lists, so the verdict follows from them; before the questions, so they follow from it
         rest = ("Points in MINOR and OUTSIDE are no reason for another round. 'no' only when OPEN has a point that "
                 "another round can really settle." if facilitator else
@@ -186,14 +206,14 @@ You are a neutral reviewer for the human moderator. You don't take a position on
 
 ## Discussion so far (latest round is {n})
 {hist}
-{earlier}
+{panel}{earlier}
 ## Output
 Reply with exactly these labelled sections and nothing else. Keep the labels in English; write the rest in the language of the discussion.
 
-{lists}{verdict}{questions}"""
+{lists}{verdict}{questions}{change}"""
 
 
-_LABELS = "CONVERGED|REASON|AGREED|OPEN|MINOR|OUTSIDE|QUESTIONS"
+_LABELS = "CONVERGED|REASON|AGREED|OPEN|MINOR|OUTSIDE|QUESTIONS|CHANGE"
 
 
 def parse_review(text: str) -> dict:
@@ -210,7 +230,7 @@ def parse_review(text: str) -> dict:
         v = m.group(1).strip() if m else ""
         return "" if re.fullmatch(r"[-*\d.`\s]*none[`.*\s]*", v, re.I) else v
 
-    for key in ("agreed", "open", "minor", "outside", "questions"):
+    for key in ("agreed", "open", "minor", "outside", "questions", "change"):
         v = section(key.upper())
         if v:
             out[key] = v
@@ -230,3 +250,86 @@ def next_note(review: dict) -> str:
         note += ("\n\nAll points still open (answer the questions first; settle any other point here that is "
                  "yours, and don't repeat what is settled):\n" + review["open"])
     return note
+
+
+# ---------- suggested change to the panel ----------
+
+MAX_SEATS = 6
+
+
+def planned_next(theme: dict, rounds: list[dict]) -> list[list[str]]:
+    """Participant ids by step for the round after the last one: the applied setup suggestion's plan for it,
+    else the last round's plan. The same order of choice as the bottom bar."""
+    ids = {p["id"] for p in theme["participants"]}
+    k = len(rounds) - int(theme.get("suggested_from") or 0)
+    planned = theme.get("suggested_rounds") or []
+    plan = planned[k]["plan"] if 0 <= k < len(planned) else (rounds[-1].get("plan") if rounds else None)
+    plan = [[i for i in st if i in ids] for st in plan or []]
+    return [st for st in plan if st] or [[p["id"]] for p in theme["participants"]]
+
+
+def parse_change(theme: dict, rounds: list[dict], text: str) -> dict | None:
+    """The reviewer's CHANGE as {why, steps, add?, role?} with names checked against the panel, or None when
+    it is unusable or changes nothing. Names, not ids: the card shows it, apply_change() looks them up."""
+    try:
+        raw = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    seats = {p["name"].strip().lower(): p for p in theme["participants"]}
+
+    def field(v, k: str, size: int) -> str:
+        return str(v.get(k) or "").strip()[:size] if isinstance(v, dict) else ""
+    out: dict = {"why": str(raw.get("why") or "").strip()[:1000]}
+    names = {k: p["name"] for k, p in seats.items()}
+    add, role = raw.get("add"), raw.get("role")
+    name, prompt = field(add, "name", 90), field(add, "role_prompt", 5000)
+    if name and prompt and name.lower() not in seats and len(seats) < MAX_SEATS:
+        like = seats.get(field(add, "same_model_as", 100).lower()) or theme["participants"][0]
+        out["add"] = {"name": name, "role_prompt": prompt, **{k: like[k] for k in ("backend", "model", "effort")}}
+        names[name.lower()] = name
+    who, prompt = field(role, "name", 100).lower(), field(role, "role_prompt", 5000)
+    if who in seats and prompt and "add" not in out:  # one change at a time
+        out["role"] = {"name": seats[who]["name"], "role_prompt": prompt}
+    steps, spoke = [], set()
+    for st in raw.get("steps") if isinstance(raw.get("steps"), list) else []:
+        got = []
+        for x in st if isinstance(st, list) else [st]:
+            key = str(x).strip().lower()
+            if key in names and key not in spoke:
+                spoke.add(key)
+                got.append(names[key])
+        if got:
+            steps.append(got)
+    by_id = {p["id"]: p["name"] for p in theme["participants"]}
+    now = [[by_id[i] for i in st] for st in planned_next(theme, rounds)]
+    steps = steps or now
+    for seat in (out.get("add"), out.get("role")):  # whoever is new or has a new role speaks
+        if seat and not any(seat["name"] in st for st in steps):
+            steps = [*steps, [seat["name"]]]
+    if not ("add" in out or "role" in out) and [sorted(s) for s in steps] == [sorted(s) for s in now]:
+        return None
+    return out | {"steps": steps}
+
+
+def apply_change(theme: dict, change: dict) -> list[list[str]]:
+    """Put a suggested change into the chat's settings (changed in place); returns the next round's plan as ids.
+    ValueError when the panel was changed since, so that it no longer fits."""
+    seats = {p["name"]: p for p in theme["participants"]}
+    role, add = change.get("role"), change.get("add")
+    if role:
+        if role["name"] not in seats:
+            raise ValueError(f"there is no participant named {role['name']} any more")
+        seats[role["name"]].update(role="custom", role_prompt=role["role_prompt"])
+    if add:
+        if add["name"].lower() in {n.lower() for n in seats} or len(seats) >= MAX_SEATS:
+            raise ValueError(f"{add['name']} can't be added: the name is taken or the panel is full")
+        seats[add["name"]] = {"id": uuid.uuid4().hex[:8], "role": "custom", **add}
+        theme["participants"] = [*theme["participants"], seats[add["name"]]]
+    plan = [[seats[n]["id"] for n in st if n in seats] for st in change["steps"]]
+    plan = [st for st in plan if st]
+    if not plan:
+        raise ValueError("none of its participants are in the chat any more")
+    theme["round_plan"] = plan
+    return plan

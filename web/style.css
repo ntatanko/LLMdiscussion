@@ -255,6 +255,8 @@ button.danger-solid { background: var(--danger); border-color: var(--danger); co
 @media (max-width: 900px) { .helpers { grid-template-columns: 1fr; } }
 .review { margin-top: 10px; border: 1px dashed var(--border); border-radius: var(--radius); padding: 8px 12px; font-size: 13px; display: grid; gap: 4px; background: var(--panel); }
 .review .rv-sec p, .review .rv-sec ul, .review .rv-sec ol { margin: 2px 0; }
+.change-box { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; display: grid; gap: 4px; }
+.change-box details > div { white-space: pre-wrap; margin-top: 4px; }
 .badge.conv-yes { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
 .badge.conv-no { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .warn-note { margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; font-size: 13px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 12%, transparent); }

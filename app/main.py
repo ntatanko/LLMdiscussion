@@ -22,7 +22,7 @@ from . import themes as T
 from .backends.agy_cli import agy_usage_cached, list_agy_families
 from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
 from .model_info import EFFORT_INFO, info_for
-from .helpers import DEFAULT_HELPERS, scout_needed
+from .helpers import DEFAULT_HELPERS, scout_needed, apply_change
 from .prompts import DEFAULT_SAVERS
 from .sandbox import PAID_API_VARS, SANDBOX, clear_stages, ensure_homes
 from .roles import PRESETS, ROLES, SYNTH_TEMPLATES
@@ -808,6 +808,28 @@ def edit_turn(slug: str, n: int, tid: str, body: TurnEdit):
     # (the next run sends the full transcript, or rebuilds the digest if auto digest is on)
     T.update_theme(slug, lambda th: th.update(digest_upto=0) if th.get("digest_upto", 0) >= n else None)
     return turn
+
+
+@app.post("/api/themes/{slug}/rounds/{n}/change")
+@locked
+def apply_panel_change(slug: str, n: int):
+    """Apply the Round reviewer's suggested change to the panel, for the round after the last one."""
+    _theme_or_404(slug)
+    _not_busy(slug)
+    rounds = T.load_rounds(slug)
+    change = ((rounds[-1].get("review") or {}).get("change") if rounds and rounds[-1]["n"] == n else None)
+    if not change or change.get("applied"):
+        raise HTTPException(400, "there is no open suggestion for the next round")
+
+    def put(theme: dict) -> None:
+        change["plan"] = apply_change(theme, change)
+    try:
+        theme = T.update_theme(slug, put)
+    except ValueError as e:
+        raise HTTPException(409, f"The suggestion no longer fits: {e}.")
+    change["applied"] = True
+    T.save_round(slug, rounds[-1])
+    return theme
 
 
 @app.delete("/api/themes/{slug}/rounds/{n}")
