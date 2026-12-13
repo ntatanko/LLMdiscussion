@@ -1891,7 +1891,11 @@ async function renderOutputs() {
   // newest first: with several reports saved at different stages, the latest is on top
   const el = $("#tab-outputs"), outs = [...(S.d.outputs || [])];  // newest first, from the folder
   if (S.d.has_digest) outs.push("rounds/digest.md");
-  if (!outs.length) {
+  const gone = S.d.deleted_outputs || [];
+  const deleted = gone.length ? `<details class="card deleted-docs"><summary><b>Deleted documents</b> <span class="muted">(${gone.length})</span></summary>
+      ${gone.map((x) => `<div class="row"><span class="mono grow">${esc(x.name)}</span><span class="muted">deleted ${esc(x.at)}</span>
+        <button class="link" data-restore="${esc(x.file)}" ${S.d.busy ? "disabled" : ""}>↺ restore</button></div>`).join("")}</details>` : "";
+  if (!outs.length && !gone.length) {
     el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
       <p class="mono">${esc(S.d.path)}</p></div>`;
     return;
@@ -1906,7 +1910,16 @@ async function renderOutputs() {
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
       ${d.name.startsWith("rounds/") ? "" : `<button class="link danger" data-deldoc="${esc(d.name)}" ${S.d.busy ? "disabled" : ""} title="Delete this document and its PDF">🗑 delete</button>`}</div><div class="body">${md(d.text)}</div></div>`).join("")}
+    ${deleted}
   </div>`;
+  el.querySelectorAll("[data-restore]").forEach((b) => b.onclick = async () => {
+    const slug = S.slug;
+    const r = await api("POST", `/api/themes/${encodeURIComponent(slug)}/outputs-restore`, { file: b.dataset.restore });
+    if (S.slug !== slug) return;
+    await refresh(); await renderOutputs();
+    document.querySelector(`[data-out="${CSS.escape(r.name)}"]`)?.scrollIntoView({ block: "start" });
+    if (!r.name.endsWith(b.dataset.restore.slice(16))) alert(`A document with that name exists, so it was restored as ${r.name}.`);
+  });
   el.querySelectorAll("[data-pdf]").forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = "rendering…";
     try {
@@ -1920,7 +1933,7 @@ async function renderOutputs() {
   });
   el.querySelectorAll("[data-deldoc]").forEach((b) => b.onclick = async () => {
     const name = b.dataset.deldoc, slug = S.slug;
-    if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nIt is moved to rounds/.bak/outputs/ in the chat folder. To restore it, move it back and remove the date in front of its name.`)) return;
+    if (!confirm(`Delete ${name} (and its PDF, if saved)?\n\nYou can restore it from “Deleted documents” at the bottom of this tab.`)) return;
     await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/outputs/${encodeURIComponent(name)}`);
     if (S.slug !== slug) return;
     await refresh(); renderOutputs();

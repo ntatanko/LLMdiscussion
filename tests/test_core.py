@@ -2594,3 +2594,29 @@ def test_a_document_can_be_deleted_and_restored_by_hand():
         assert cl.get(f"/api/themes/{s}").json()["outputs"][-1] == "a.md"
         assert set(cl.get(f"/api/themes/{s}").json()["outputs"]) == {"a.md", "b.md", "notes.md"}
         assert T.load_theme(s)["outputs_by"]["a.md"] == {"at": "2020-01-01 00:00:00"}
+
+
+def test_a_deleted_document_can_be_restored():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "restore", "brief": "b"}).json()["slug"]
+        d = T.theme_dir(s)
+        (d / "a.md").write_text("# first")
+        (d / "a.pdf").write_bytes(b"%PDF")
+        T.update_theme(s, lambda t: t.update(outputs=["a.md"], outputs_by={"a.md": {"at": "2020-01-01 00:00:00"}}))
+        cl.delete(f"/api/themes/{s}/outputs/a.md")
+        gone = cl.get(f"/api/themes/{s}").json()["deleted_outputs"]
+        assert [x["name"] for x in gone] == ["a.md"]
+        assert cl.post(f"/api/themes/{s}/outputs-restore", json={"file": gone[0]["file"]}).json()["name"] == "a.md"
+        assert (d / "a.md").read_text() == "# first" and (d / "a.pdf").exists()
+        got = cl.get(f"/api/themes/{s}").json()
+        assert got["outputs"] == ["a.md"] and got["deleted_outputs"] == []
+        # deleted again, and a new a.md written meanwhile: it comes back beside it, with who wrote it
+        cl.delete(f"/api/themes/{s}/outputs/a.md")
+        (d / "a.md").write_text("# second")
+        file = cl.get(f"/api/themes/{s}").json()["deleted_outputs"][0]["file"]
+        assert cl.post(f"/api/themes/{s}/outputs-restore", json={"file": file}).json()["name"] == "a-restored.md"
+        assert (d / "a-restored.md").read_text() == "# first" and (d / "a-restored.pdf").exists() and (d / "a.md").read_text() == "# second"
+        assert T.load_theme(s)["outputs_by"]["a-restored.md"]["at"] == "2020-01-01 00:00:00"
+        for bad in (file, "../../chat.json", "x.md"):
+            assert cl.post(f"/api/themes/{s}/outputs-restore", json={"file": bad}).status_code == 404

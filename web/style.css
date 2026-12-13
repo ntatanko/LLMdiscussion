@@ -184,6 +184,8 @@ button.big { padding: 8px 22px; font-size: 15px; }
 .running-bar { display: flex; align-items: center; gap: 12px; }
 
 /* outputs */
+.deleted-docs summary { cursor: pointer; }
+.deleted-docs .row { margin-top: 6px; }
 .outputs { max-width: 1000px; display: flex; flex-direction: column; gap: 16px; }
 .mono { font-family: ui-monospace, monospace; font-size: 12.5px; }
 

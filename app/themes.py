@@ -545,6 +545,41 @@ def list_outputs(theme: dict) -> list[str]:
     return [n for _, n in sorted(found, reverse=True)]
 
 
+DELETED_OUTPUTS = "rounds/.bak/outputs"
+_DELETED = re.compile(r"(\d{8})-(\d{6})-(.+\.md)")
+
+
+def deleted_outputs(slug: str) -> list[dict]:
+    """Deleted documents, newest first: [{file, name, at}], file as it is in rounds/.bak/outputs/."""
+    out = []
+    for f in (theme_dir(slug) / DELETED_OUTPUTS).glob("*.md"):
+        m = _DELETED.fullmatch(f.name)
+        if m and f.is_file() and is_output_name(m[3]):
+            d, t = m[1], m[2]
+            out.append({"file": f.name, "name": m[3], "at": f"{d[:4]}-{d[4:6]}-{d[6:]} {t[:2]}:{t[2:4]}"})
+    return sorted(out, key=lambda x: x["file"][:15], reverse=True)
+
+
+def restore_output(slug: str, file: str) -> str:
+    """Move a deleted document (and its PDF) back under its own name, or <name>-restored.md when that is
+    taken. Returns the name. ValueError when there is no such deleted document."""
+    hit = next((x for x in deleted_outputs(slug) if x["file"] == file), None)
+    if not hit:
+        raise ValueError("no such deleted document")
+    d, bak = theme_dir(slug), theme_dir(slug) / DELETED_OUTPUTS
+    taken = {f.name.lower() for f in d.iterdir()}
+    stem, k = hit["name"][:-3], 1
+    name = hit["name"]
+    while name.lower() in taken or f"{name[:-3]}.pdf".lower() in taken:
+        name = f"{stem}-restored{'' if k == 1 else f'-{k}'}.md"
+        k += 1
+    (bak / file).replace(d / name)
+    pdf = bak / (file[:-3] + ".pdf")
+    if pdf.is_file():
+        pdf.replace(d / (name[:-3] + ".pdf"))
+    return name
+
+
 def read_output(slug: str, name: str) -> str | None:
     if not is_output_name(name):
         raise ValueError(name)

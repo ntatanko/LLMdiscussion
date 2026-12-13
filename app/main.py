@@ -256,6 +256,7 @@ def get_theme(slug: str):
         "activity": h.activity,
         "live": list(h.live.values()),
         "outputs": T.list_outputs(theme),  # what is in the folder, not only what the app wrote
+        "deleted_outputs": T.deleted_outputs(slug),
         "has_digest": (T.theme_dir(slug) / "rounds" / "digest.md").exists(),
         "brief_stale": scout_needed(theme, T.theme_dir(slug)),
         "project": T.project_info(theme),
@@ -666,6 +667,30 @@ def delete_output(slug: str, name: str):
     theme["outputs"] = [o for o in theme.get("outputs") or [] if o != name]  # who wrote it stays, for a restore
     T.save_theme(theme)
     return {"ok": True, "moved_to": kept}
+
+
+class RestoreBody(BaseModel):
+    file: str = Field(max_length=300)  # as listed in deleted_outputs
+
+
+@app.post("/api/themes/{slug}/outputs-restore")
+@locked
+def restore_output(slug: str, body: RestoreBody):
+    """Move a deleted document back into the chat folder; returns the name it got."""
+    theme = _theme_or_404(slug)
+    _not_busy(slug)
+    try:
+        name = T.restore_output(slug, body.file)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    if name not in (theme.get("outputs") or []):
+        theme.setdefault("outputs", []).append(name)
+    by = theme.get("outputs_by") or {}
+    old = body.file[16:]  # who wrote it, kept from before the delete
+    if name != old and old in by:
+        by[name] = by[old]
+    T.save_theme(theme)
+    return {"ok": True, "name": name}
 
 
 @app.delete("/api/themes/{slug}/digest")
