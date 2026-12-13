@@ -2016,10 +2016,12 @@ async function renderOutputs() {
       ${ds.length ? `<div class="out-grid">${ds.map(card).join("")}</div>` : ""}${dl}</section>`;
   };
   const zfmt = (() => { try { return localStorage.getItem("ld.zipfmt") || "md,pdf"; } catch { return "md,pdf"; } })();
-  const zipBar = !one && sel !== DELETED && docs.length ? `<div class="row docs-bulk zip-bar"><label class="inline"><input type="checkbox" id="zip-all"> select all</label>
-      <span class="grow"></span><span class="muted">Save as zip:</span>
-      <select id="zip-fmt" aria-label="Files in the zip">${opts([{ id: "md,pdf", label: "Markdown + PDF" }, { id: "md", label: "Markdown" }, { id: "pdf", label: "PDF" }], zfmt)}</select>
-      <button id="zip-go" title="One zip with folders reports/, history/ and other/">⤓ all (${docs.length})</button></div>` : "";
+  const zipBar = !one && sel !== DELETED && docs.length ? `<details class="zip-menu" id="zip-menu" ${S.zipOpen ? "open" : ""}>
+      <summary title="Save documents as one zip, with folders reports/, history/ and other/">⤓ Save as zip</summary>
+      <div class="zip-pop"><label class="inline"><input type="checkbox" id="zip-all"> select all</label>
+        <select id="zip-fmt" aria-label="Files in the zip">${opts([{ id: "md,pdf", label: "Markdown + PDF" }, { id: "md", label: "Markdown" }, { id: "pdf", label: "PDF" }], zfmt)}</select>
+        <button id="zip-go" class="primary">⤓ all (${docs.length})</button>
+        <span class="muted">Tick cards to save only those.</span></div></details>` : "";
   const body = one ? docs.map(whole).join("") : sel === DELETED ? deleted
     : zipBar + (sel ? [sel] : Object.keys(GROUPS)).map(section).join("");
   el.innerHTML = `<div class="outputs-layout">${nav}<div class="outputs ${one ? "one" : ""}">
@@ -2113,6 +2115,7 @@ async function renderOutputs() {
     $("#docs-pdf").disabled = !n; $("#docs-pdf").textContent = `⤓ save selected as PDF${n ? ` (${n})` : ""}`;
   };
   anyPicks().forEach((c) => c.onchange = syncDocs);
+  if ($("#zip-menu")) $("#zip-menu").ontoggle = (e) => { S.zipOpen = e.target.open; };
   if ($("#zip-all")) $("#zip-all").onchange = (e) => { anyPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
   if ($("#zip-fmt")) $("#zip-fmt").onchange = (e) => { try { localStorage.setItem("ld.zipfmt", e.target.value); } catch {} };
   if ($("#zip-go")) $("#zip-go").onclick = async () => {
