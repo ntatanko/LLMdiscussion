@@ -602,7 +602,9 @@ function connect() {
       case "output":
         if (!await reload()) break;
         if (ev.document) {  // the report is ready: show it
-          S.tab = "outputs"; S.outSel = ev.file; renderAll();  // open the new one
+          // open the new one, with the bottom card minimized so the report has the room (until expanded; not
+          // saved as the preference, so after a reload the card is as the moderator left it)
+          S.tab = "outputs"; S.outSel = ev.file; S.decMin = true; renderAll();
         } else renderOutputs();
         break;
       case "status":
