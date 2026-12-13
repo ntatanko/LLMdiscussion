@@ -686,7 +686,7 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
         sug |= {"continues_after": after, "next_goal": (theme.get("next_goal") or "").strip()}
     sug |= {"by": f"{spec['backend']}/{spec['model']}", "usage": t.get("usage", {}),
             "fallback": t.get("fallback"), "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "answers": answers}
+            "answers": answers, "revised": previous is not None}
     prev_path.parent.mkdir(exist_ok=True)
     T.write_json(prev_path, sug)
     h.publish({"type": "suggestion"})

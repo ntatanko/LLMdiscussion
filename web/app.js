@@ -1308,7 +1308,7 @@ function advisorCard(t) {
   if (Object.keys(sug.token_savers || {}).length) secs.push(box("token_savers",
       `<p class="muted">${saverText({ ...TS, ...sug.token_savers })}</p>${cur(saverText(TS))}`));
   return `<div class="card span2 advisor">${head}
-    <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
+    <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.revised ?? sug.answers?.length ? " · revised with your answers" : sug.answers?.some((a) => a.a) ? " · knows your earlier answers" : ""}</p>
     ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
     ${[...(sug.warnings || []), ...(sug.apply_notes || [])].length ? `<p class="warn-note">⚠ ${[...(sug.warnings || []), ...(sug.apply_notes || [])].map(esc).join("<br>")}</p>` : ""}
     ${note}
