@@ -220,6 +220,7 @@ class ThemeUpdate(BaseModel):
     participants: list[Participant] | None = Field(default=None, min_length=2, max_length=6)
     turn_timeout_s: int | None = Field(default=None, ge=60, le=7200)
     instructions: str | None = Field(default=None, max_length=50_000)
+    advisor_note: str | None = Field(default=None, max_length=10_000)  # for the setup advisor only
     round_plan: list[list[str]] | None = None  # default plan for the bottom bar (a preset can set it)
     web_search: bool | None = None
     claude_fallback: bool | None = None

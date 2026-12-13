@@ -2431,3 +2431,37 @@ def test_the_synthesis_reads_every_round_in_full_despite_a_digest(monkeypatch):
     p = be.prompts[-1]
     assert "detail 1" in p and "detail 2" in p and "DIGEST" not in p and "dropped 1" not in p
     assert (T.theme_dir(s) / "summary.md").exists() and T.load_theme(s)["digest_upto"] == 1  # the digest stays for later rounds
+
+
+def test_instructions_for_the_advisor_reach_only_the_advisor(monkeypatch):
+    from app import advisor as A
+    from app.main import app
+    from app.backends.base import Event
+
+    class Spy:
+        prompts = []
+
+        async def stream(self, req, procs):
+            self.prompts.append(req.prompt)
+            yield Event("done", '```json\n{"summary": "s", "discussion_questions": ["Q?"]}\n```', {})
+    be = Spy()
+    monkeypatch.setattr(runner, "BACKENDS", {"claude": be, "agy": be})
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "note", "brief": "b"}).json()["slug"]
+        assert cl.put(f"/api/themes/{s}", json={"advisor_note": "Use 3 cheap seats"}).json()["advisor_note"] == "Use 3 cheap seats"
+
+        def ask(fresh):
+            async def go():
+                runner.start_advisor(s, {"backend": "claude", "model": "claude-sonnet-5-5", "effort": "low"}, None, fresh)
+                await runner.hub(s).task
+            _run(go())
+            return be.prompts[-1]
+        first = ask(True)
+        assert "instructions to you, the advisor\nUse 3 cheap seats" in first
+        assert "These are settled" not in first  # it may still ask its questions
+        assert "Your previous suggestion" in ask(False)  # the note alone is enough to revise
+        assert "cheap seats" not in cl.post(f"/api/themes/{s}/suggestion/apply", json={"parts": ["brief"]}).json()["brief"]
+        t = T.load_theme(s)
+        assert "cheap seats" not in build_turn_prompt(t, T.theme_dir(s), t["participants"][0], [], 1, "", [], None)
+        cl.put(f"/api/themes/{s}", json={"advisor_note": ""})
+        assert "instructions to you, the advisor" not in A.build_advisor_prompt(T.load_theme(s), {"claude": {}, "agy": {}})[0]

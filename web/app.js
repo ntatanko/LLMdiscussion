@@ -1197,9 +1197,11 @@ function advisorCard(t) {
       <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
       <button id="adv-run" class="${sug ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? (sug ? "Start over with a new suggestion; your answers are remembered. One call; nothing changes until you apply it" : "One call; nothing changes until you apply it") : "Write the topic or add files first"}">${sug ? "Suggest again" : "Suggest setup"}</button>
     </div>`;
+  const note = `<div class="adv-qs"><label>Instructions for the advisor <span class="muted">(optional · only the advisor sees them)</span>
+      <textarea id="adv-note" data-fit rows="2" maxlength="10000" placeholder="e.g. “Use 3 participants, at least one Gemini. Plan for 4 rounds. Focus on cost, and keep it cheap.”">${esc(t.advisor_note || "")}</textarea></label></div>`;
   if (advRunning()) return `<div class="card span2 advisor">${head}<div id="adv-progress" class="adv-progress muted">${advisorProgress()}</div></div>`;
   if (!sug) return `<div class="card span2 advisor">${head}
-    <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p></div>`;
+    <p class="muted">After you write the topic and add files, a model reads them and proposes everything: questions for you, the questions the discussion should answer, chat instructions, participants (models, efforts, roles), helpers, rounds and their plan, file access and token savers — each with a reason. You review it and apply only the parts you want.</p>${note}</div>`;
   const why = (k) => sug.why?.[k] ? `<p class="adv-why">💡 ${esc(sug.why[k])}</p>` : "";
   const box = (part, body, whyKey) => `<div class="adv-sec">
       <label class="inline adv-part"><input type="checkbox" data-part="${part}" ${advTicked(sug, part) ? "checked" : ""} ${busy ? "disabled" : ""}><b>${PART_LABELS[part]}</b> <span data-state="${part}">${advState(sug, part)}</span></label>
@@ -1249,6 +1251,7 @@ function advisorCard(t) {
     <p class="muted">By ${esc((([b, m]) => m ? modelLabel(b, m) : b)(String(sug.by || "").split("/")))}${sug.fallback ? " (via agy)" : ""} · ${kt(u.input_tokens)} in · ${kt(u.output_tokens)} out${sug.answers?.length ? " · revised with your answers" : ""}</p>
     ${sug.summary ? `<p class="adv-summary">${esc(sug.summary)}</p>` : ""}
     ${[...(sug.warnings || []), ...(sug.apply_notes || [])].length ? `<p class="warn-note">⚠ ${[...(sug.warnings || []), ...(sug.apply_notes || [])].map(esc).join("<br>")}</p>` : ""}
+    ${note}
     <div class="adv-sec adv-qs"><b>${sug.questions_for_moderator.length ? "Questions for you" : "Anything to add?"}</b> <span class="muted">· optional: ${sug.questions_for_moderator.length ? "answer any, then update the suggestion" : "the advisor has no questions"}</span>
       ${asked.map((q, i) => `<label>${q === OTHER ? "Other" : `${i + 1}. ${esc(q)}`}<textarea data-ans="${i}" rows="1" placeholder="${q === OTHER ? "Anything else the advisor should know or do differently, e.g. “All I know is in the pinned document, don't ask for more”" : "Your answer"}">${esc(ans[i] || "")}</textarea></label>`).join("")}
       ${earlier.length ? `<details class="adv-cur"><summary class="muted">The advisor also remembers ${earlier.length} earlier answer${earlier.length === 1 ? "" : "s"}</summary><ul class="adv-list">${earlier.map((a) => `<li>${esc(a.q)} <b>${esc(a.a)}</b></li>`).join("")}</ul></details>` : ""}
@@ -1284,12 +1287,13 @@ function wireAdvisor() {
     fit(); el.oninput = () => { S.advAnswers[+el.dataset.ans] = el.value; fit(); };
   });
   if ($("#adv-update")) $("#adv-update").onclick = () => go(answers());
-  if (!$("#adv-apply")) return;
-  wireAdvisorEdit();
+  $("#adv-note")?.addEventListener("input", (e) => debounceSave({ advisor_note: e.target.value }));
+  if ($("#adv-apply")) wireAdvisorEdit();
   document.querySelectorAll(".advisor [data-fit]").forEach((el) => {
     const fit = () => { el.style.height = "auto"; el.style.height = `${el.scrollHeight + 2}px`; };
     fit(); el.addEventListener("input", fit);
   });
+  if (!$("#adv-apply")) return;
   const boxes = () => [...document.querySelectorAll("[data-part]")];
   const warnRounds = () => {
     const w = $("#adv-round-warn"); if (!w) return;

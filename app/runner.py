@@ -649,7 +649,7 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
     last = T.read_json(prev_path, None, tries=3)
     answers = A.merge_answers(last, answers)  # every answer so far, not only the newest ones
     # "Suggest again" starts over, but still knows the answers; an update also revises the last suggestion
-    previous = None if fresh or not answers else last
+    previous = None if fresh or not (answers or (theme.get("advisor_note") or "").strip()) else last
     prompt, access = await asyncio.to_thread(A.build_advisor_prompt, theme, models, answers, previous,
                                            spec["backend"])
     # like the other helpers: never spend Antigravity quota on a Claude limit

@@ -136,6 +136,13 @@ def _advisor_prompt(theme: dict, models: dict, answers: list[dict] | None, previ
         qa += """
 These are settled. Do not ask any of them again, also not reworded, split up or narrowed to a detail. "I don't know", "unknown" and "(not answered)" are final answers: the moderator can't tell you more, so state a reasonable assumption or have the participants cover the variants. If the moderator said that the documents are all there is, ask nothing more about the facts of the project. Ask a new question only if it is about something else, only the moderator can decide it, and the setup would really change; otherwise return an empty list for `questions_for_moderator`, which is the expected result by now.
 """
+    note = (theme.get("advisor_note") or "").strip()
+    if note:
+        note = ("## The moderator's instructions to you, the advisor\n"
+                f"{note}\n\nFollow them when you build the setup; they take priority over the general advice below, within "
+                "what the app can do. If you can't follow one, say so in `why`. The participants don't see them: they are "
+                "about the setup, so don't copy them into `instructions`, `moderator_facts` or the questions. Put in what "
+                "a participant must know or do, in your own words.\n\n")
     prev = ""
     if previous:
         edited = previous.get("edited") or []
@@ -158,7 +165,7 @@ Read the topic and the files, then propose the whole setup. Fit the panel to the
 ## Topic / question (written by the moderator)
 {theme.get('brief') or '(empty: infer the task from the title and files)'}
 
-{project_part}## Current chat instructions
+{note}{project_part}## Current chat instructions
 {theme.get('instructions') or '(none)'}
 
 {files_part}
