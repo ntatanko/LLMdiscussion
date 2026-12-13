@@ -2550,7 +2550,7 @@ def test_documents_can_be_saved_under_their_own_names(monkeypatch):
     for bad in ("../", "  ...  ", "///"):
         with pytest.raises(ValueError):
             T.output_name(bad, "x.md")
-    for bad in ("../x.md", "chat.json", "rounds/round-01.md", ".hidden.md", "a/b.md"):
+    for bad in ("../x.md", "chat.json", "rounds/round-01.json", ".hidden.md", "a/b.md"):
         assert not T.is_output_name(bad)
     with signed_in(app) as cl:
         s = cl.post("/api/themes", json={"title": "docs", "brief": "b"}).json()["slug"]
@@ -2671,3 +2671,22 @@ def test_pages_say_what_is_running_and_pdfs_come_as_a_zip(monkeypatch):
         runner.hub(s).task = type("Job", (), {"done": lambda self: False})()  # busy
         assert next(t for t in cl.get("/api/themes").json() if t["slug"] == s)["activity"] == "Generating report"
         runner.hub(s).task = None
+
+
+def test_the_history_can_be_read_in_outputs():
+    from app.main import app
+    with signed_in(app) as cl:
+        s = cl.post("/api/themes", json={"title": "hist", "brief": "b"}).json()["slug"]
+        assert cl.get(f"/api/themes/{s}/outputs/rounds/discussion.md").status_code == 404  # no rounds yet
+        T.save_round(s, {"n": 1, "order": "sequential", "turns": [turn("A", "first answer")],
+                         "review": {"converged": False, "reason": "r", "open": "- cost"}})
+        T.save_round(s, {"n": 2, "order": "sequential", "turns": [turn("B", "second answer")]})
+        whole = cl.get(f"/api/themes/{s}/outputs/rounds/discussion.md").json()["text"]
+        assert whole.index("first answer") < whole.index("second answer") and "## Round review" in whole and "- cost" in whole
+        one = cl.get(f"/api/themes/{s}/outputs/rounds/round-02.md").json()["text"]
+        assert "second answer" in one and "first answer" not in one
+        assert cl.get(f"/api/themes/{s}/outputs/rounds/round-09.md").status_code == 404
+        for bad in ("rounds/round-01.json", "rounds/prompts/x.md", "rounds/round-1.md"):
+            assert cl.get(f"/api/themes/{s}/outputs/{bad}").status_code == 400
+        assert cl.delete(f"/api/themes/{s}/outputs/rounds/discussion.md").status_code == 404  # not deletable
+        assert cl.get(f"/api/themes/{s}").json()["outputs"] == []  # not a document

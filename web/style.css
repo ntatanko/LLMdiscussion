@@ -195,6 +195,9 @@ button.big { padding: 8px 22px; font-size: 15px; }
 .deleted-bulk label { margin: 0; font-weight: 400; display: flex; gap: 6px; align-items: center; }
 .outputs { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
 .outputs.one { max-width: 1000px; }
+#tab-outputs { padding-left: 12px; }
+#tab-outputs > .outputs-layout { max-width: none; margin-left: 0; }
+.out-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 12px 10px 2px; }
 .outputs-layout { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); gap: 20px; align-items: start; }
 .out-nav { position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 220px); overflow-y: auto; }
 .out-item { text-align: left; border: 0; background: none; border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 1px; min-width: 0; }

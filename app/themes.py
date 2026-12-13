@@ -354,6 +354,16 @@ def render_round_md(rnd: dict) -> str:
             else t.get("text") or (f"*Error: {t['error']}*" if t.get("error") else ""),
             "",
         ]
+    v = rnd.get("review") or {}
+    parts = [(label, v[k]) for k, label in (("agreed", "Agreed"), ("open", "Open"), ("minor", "Minor"),
+                                            ("outside", "Needs input from outside"), ("questions", "Questions for the next round"))
+             if v.get(k)]
+    if parts or v.get("converged") is not None:
+        lines += ["## Round review", ""]
+        if v.get("converged") is not None:
+            lines += [f"**{'Converged' if v['converged'] else 'Not converged'}.** {v.get('reason', '')}".rstrip(), ""]
+        for label, text in parts:
+            lines += [f"**{label}**", "", text, ""]
     return "\n".join(lines)
 
 
@@ -513,8 +523,21 @@ OUTPUT_NAMES = ("summary.md", "decision.md", "action-items.md", "rounds/digest.m
 _DOC_NAME = re.compile(r"[^\W_][\w.-]{0,79}\.md")
 
 
+HISTORY = "rounds/discussion.md"  # the whole discussion, made from the rounds when it is read
+_ROUND_DOC = re.compile(r"rounds/round-(\d{2,3})\.md")
+
+
 def is_output_name(name: str) -> bool:
-    return name in OUTPUT_NAMES or (bool(_DOC_NAME.fullmatch(name)) and ".." not in name)
+    return (name in OUTPUT_NAMES or name == HISTORY or bool(_ROUND_DOC.fullmatch(name))
+            or (bool(_DOC_NAME.fullmatch(name)) and ".." not in name))
+
+
+def history_text(slug: str, n: int | None = None) -> str | None:
+    """The discussion as Markdown, made fresh from the rounds (so edits and drops show): one round, or all."""
+    rounds = [r for r in load_rounds(slug) if n is None or r["n"] == n]
+    if not rounds:
+        return None
+    return "\n\n---\n\n".join(render_round_md(r).strip() for r in rounds) + "\n"
 
 
 def output_name(wanted: str, default: str) -> str:
@@ -596,5 +619,10 @@ def purge_output(slug: str, file: str) -> list[str]:
 def read_output(slug: str, name: str) -> str | None:
     if not is_output_name(name):
         raise ValueError(name)
+    if name == HISTORY:
+        return history_text(slug)
+    m = _ROUND_DOC.fullmatch(name)
+    if m:
+        return history_text(slug, int(m[1]))
     p = theme_dir(slug) / name
     return p.read_text() if p.exists() else None

@@ -643,7 +643,7 @@ def pdf(slug: str, name: str = "summary.md"):
         raise HTTPException(404, "document not written yet")
     from .pdf import PdfUnavailable, render_pdf
 
-    out = T.theme_dir(slug) / (Path(name).stem + ".pdf")
+    out = T.theme_dir(slug) / (Path(name).stem + ".pdf")  # rounds/discussion.md -> discussion.pdf
     try:
         render_pdf(text, theme, out)
     except PdfUnavailable as e:

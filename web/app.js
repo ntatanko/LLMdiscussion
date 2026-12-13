@@ -1899,6 +1899,7 @@ function docName(wanted, dflt) {
   const stem = wanted.trim().replace(/\.md$/i, "").replace(/[^\p{L}\p{N}_.-]+/gu, "-").replace(/^[-._]+|[-._]+$/g, "").slice(0, 80).replace(/[-._]+$/, "");
   return stem ? `${stem}.md` : dflt;
 }
+const HISTORY = "rounds/discussion.md", roundDoc = (n) => `rounds/round-${String(n).padStart(2, "0")}.md`;
 const DELETED = "__deleted__";  // the "Deleted (n)" entry of the document list: no file name starts with "_"
 async function renderOutputs() {
   // newest first: with several reports saved at different stages, the latest is on top
@@ -1913,7 +1914,7 @@ async function renderOutputs() {
       ${gone.map((x) => `<div class="row"><input type="checkbox" data-pick="${esc(x.file)}" data-name="${esc(x.name)}" aria-label="Select ${esc(x.name)}" ${off}><span class="mono grow">${esc(x.name)}</span><span class="muted">deleted ${esc(x.at)}</span>
         <button class="link" data-restore="${esc(x.file)}" ${S.d.busy ? "disabled" : ""}>↺ restore</button>
         <button class="link danger" data-purge="${esc(x.file)}" data-name="${esc(x.name)}" ${S.d.busy ? "disabled" : ""} title="Erase it for good: it can't be restored afterwards">✕ delete forever</button></div>`).join("")}</details>` : "";
-  if (!outs.length && !gone.length) {
+  if (!outs.length && !gone.length && !S.d.rounds.length) {
     el.innerHTML = `<div class="empty"><h1>No outputs yet</h1><p>Use <b>Synthesize &amp; finish</b> to write summary.md, decision.md or action-items.md into the chat folder.</p>
       <p class="mono">${esc(S.d.path)}</p></div>`;
     return;
@@ -1922,24 +1923,36 @@ async function renderOutputs() {
   const docs = (await Promise.all(outs.map((n) => fetch(`/api/themes/${encodeURIComponent(S.slug)}/outputs/${n}`).then((r) => r.ok ? r.json() : null)))).filter(Boolean);
   if (slug !== S.slug) return;  // another chat was opened meanwhile
   // a list on the side to choose what to read; until something is chosen, every document is a card of the same size
-  if (S.outSel && S.outSel !== DELETED && !docs.some((d) => d.name === S.outSel)) S.outSel = null;
+  // the history is read only when chosen: it is made from the rounds and isn't one of the cards
+  const isHist = (n) => n === HISTORY || /^rounds\/round-\d+\.md$/.test(n || "");
+  let hist = null;
+  if (isHist(S.outSel)) {
+    const r = await fetch(`/api/themes/${encodeURIComponent(slug)}/outputs/${S.outSel}`);
+    if (slug !== S.slug) return;
+    hist = r.ok ? await r.json() : null;
+    if (!hist) S.outSel = null;
+  }
+  if (S.outSel && !isHist(S.outSel) && S.outSel !== DELETED && !docs.some((d) => d.name === S.outSel)) S.outSel = null;
   if (S.outSel === DELETED && !gone.length) S.outSel = null;
-  const sel = S.outSel, shown = sel ? docs.filter((d) => d.name === sel) : docs;
+  const sel = S.outSel, shown = hist ? [hist] : sel ? docs.filter((d) => d.name === sel) : docs;
   const by = S.d.theme.outputs_by || {};
   const navItem = (id, label, sub) => `<button class="out-item ${sel === id ? "active" : ""}" data-outsel="${esc(id ?? "")}"><span class="mono">${esc(label)}</span>${sub ? `<span class="muted">${esc(sub)}</span>` : ""}</button>`;
   const nav = `<nav class="out-nav" aria-label="Documents">
       ${navItem(null, `All documents (${docs.length})`)}
       ${docs.map((d) => { const w = by[d.name]; return navItem(d.name, d.name, d.name.startsWith("rounds/") ? "older rounds, compressed" : w ? `${w.after_round ? `after round ${w.after_round} · ` : ""}${w.at.slice(0, 16)}` : ""); }).join("")}
       ${gone.length ? navItem(DELETED, `Deleted (${gone.length})`) : ""}
+      ${S.d.rounds.length ? `<div class="out-label">History</div>
+        ${navItem(HISTORY, "Whole discussion", `${S.d.rounds.length} round${S.d.rounds.length === 1 ? "" : "s"}`)}
+        ${[...S.d.rounds].reverse().map((r) => navItem(roundDoc(r.n), `Round ${r.n}`, roundLabel(r))).join("")}` : ""}
     </nav>`;
   el.innerHTML = `<div class="outputs-layout">${nav}<div class="outputs ${sel ? "one" : ""}">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${!sel && docs.filter((d) => !d.name.startsWith("rounds/")).length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
       <span class="grow"></span><button class="link" id="docs-pdf" disabled>⤓ save selected as PDF</button>
       <button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : ""}
-    ${sel === DELETED ? "" : `<div class="${sel ? "" : "out-grid"}">${shown.map((d) => `<div class="card ${sel ? "" : "out-card"}" data-out="${esc(d.name)}"><div class="row">${sel || d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${sel ? esc(d.name) : `<button class="link out-open" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(d.name)}</button>`}</h2>
+    ${sel === DELETED ? "" : `<div class="${sel ? "" : "out-grid"}">${shown.map((d) => `<div class="card ${sel ? "" : "out-card"}" data-out="${esc(d.name)}"><div class="row">${sel || d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${sel ? esc(d.name === HISTORY ? "Whole discussion" : isHist(d.name) ? d.name.replace(/^rounds\/round-0*(\d+)\.md$/, "Round $1") : d.name) : `<button class="link out-open" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(d.name)}</button>`}</h2>
       ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
-      ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
+      <button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
       ${d.name.startsWith("rounds/") ? "" : `<button class="link danger" data-deldoc="${esc(d.name)}" ${S.d.busy ? "disabled" : ""} title="Delete this document and its PDF">🗑 delete</button>`}</div><div class="body">${md(d.text)}</div></div>`).join("")}</div>`}
     ${!sel || sel === DELETED ? deleted : ""}
@@ -2042,7 +2055,7 @@ async function renderOutputs() {
     await refresh(); renderOutputs();
   });
   el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => {
-    const d = docs.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";
+    const d = shown.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";
   });
 }
 
