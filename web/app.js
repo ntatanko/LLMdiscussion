@@ -192,9 +192,12 @@ async function loadThemes() {
     </div>`;
   }).join("");
   const loose = S.themes.filter((t) => !t.project || !known.has(t.project));
-  $("#theme-list").innerHTML = (projects + (S.projects.length && loose.length ? `<div class="side-label">Chats</div>` : "") +
+  const html = (projects + (S.projects.length && loose.length ? `<div class="side-label">Chats</div>` : "") +
     loose.map((t) => chat(t, false)).join("")) || `<div class="muted" style="padding:8px">No chats yet.</div>`;
+  if (html !== S.sideHtml) { S.sideHtml = html; $("#theme-list").innerHTML = html; }  // unchanged: leave it be
 }
+// every few seconds, so chats running in the background show their progress too (not while the tab is hidden)
+setInterval(() => { if (!document.hidden) loadThemes().catch(() => {}); }, 4000);
 
 $("#theme-list").addEventListener("click", (e) => {
   const tg = e.target.closest("[data-toggle]");
@@ -517,7 +520,7 @@ async function openTheme(slug) {
   S.advAnswers = null;
   if (S.es) { S.es.close(); S.es = null; }
   S.pslug = null; $("#project").hidden = true;
-  S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.dec = { note: "", rounds: 1, pin: true };
+  S.slug = slug; S.live = {}; S.finished = {}; S.plan = null; S.outSel = null; S.dec = { note: "", rounds: 1, pin: true };
   history.replaceState(null, "", `#${encodeURIComponent(slug)}`);
   refreshDone = ++refreshN; S.d = d; S.sug = sug;
   for (const l of S.d.live) S.live[l.turn_id] = l;
@@ -599,9 +602,7 @@ function connect() {
       case "output":
         if (!await reload()) break;
         if (ev.document) {  // the report is ready: show it
-          S.tab = "outputs"; renderAll();
-          await renderOutputs();
-          if (S.es === es && S.tab === "outputs") document.querySelector(`[data-out="${CSS.escape(ev.file)}"]`)?.scrollIntoView({ block: "start" });
+          S.tab = "outputs"; S.outSel = ev.file; renderAll();  // open the new one
         } else renderOutputs();
         break;
       case "status":
@@ -1898,6 +1899,7 @@ function docName(wanted, dflt) {
   const stem = wanted.trim().replace(/\.md$/i, "").replace(/[^\p{L}\p{N}_.-]+/gu, "-").replace(/^[-._]+|[-._]+$/g, "").slice(0, 80).replace(/[-._]+$/, "");
   return stem ? `${stem}.md` : dflt;
 }
+const DELETED = "__deleted__";  // the "Deleted (n)" entry of the document list: no file name starts with "_"
 async function renderOutputs() {
   // newest first: with several reports saved at different stages, the latest is on top
   const el = $("#tab-outputs"), outs = [...(S.d.outputs || [])];  // newest first, from the folder
@@ -1917,26 +1919,41 @@ async function renderOutputs() {
     return;
   }
   const slug = S.slug;
-  const docs = await Promise.all(outs.map((n) => fetch(`/api/themes/${encodeURIComponent(S.slug)}/outputs/${n}`).then((r) => r.ok ? r.json() : null)));
+  const docs = (await Promise.all(outs.map((n) => fetch(`/api/themes/${encodeURIComponent(S.slug)}/outputs/${n}`).then((r) => r.ok ? r.json() : null)))).filter(Boolean);
   if (slug !== S.slug) return;  // another chat was opened meanwhile
-  el.innerHTML = `<div class="outputs">
+  // a list on the side to choose what to read; until something is chosen, every document is a card of the same size
+  if (S.outSel && S.outSel !== DELETED && !docs.some((d) => d.name === S.outSel)) S.outSel = null;
+  if (S.outSel === DELETED && !gone.length) S.outSel = null;
+  const sel = S.outSel, shown = sel ? docs.filter((d) => d.name === sel) : docs;
+  const by = S.d.theme.outputs_by || {};
+  const navItem = (id, label, sub) => `<button class="out-item ${sel === id ? "active" : ""}" data-outsel="${esc(id ?? "")}"><span class="mono">${esc(label)}</span>${sub ? `<span class="muted">${esc(sub)}</span>` : ""}</button>`;
+  const nav = `<nav class="out-nav" aria-label="Documents">
+      ${navItem(null, `All documents (${docs.length})`)}
+      ${docs.map((d) => { const w = by[d.name]; return navItem(d.name, d.name, d.name.startsWith("rounds/") ? "older rounds, compressed" : w ? `${w.after_round ? `after round ${w.after_round} · ` : ""}${w.at.slice(0, 16)}` : ""); }).join("")}
+      ${gone.length ? navItem(DELETED, `Deleted (${gone.length})`) : ""}
+    </nav>`;
+  el.innerHTML = `<div class="outputs-layout">${nav}<div class="outputs ${sel ? "one" : ""}">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
-    ${docs.filter((d) => d && !d.name.startsWith("rounds/")).length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
+    ${!sel && docs.filter((d) => !d.name.startsWith("rounds/")).length > 1 ? `<div class="row docs-bulk"><label class="inline"><input type="checkbox" id="docs-all" ${off}> select all</label>
       <span class="grow"></span><button class="link" id="docs-pdf" disabled>⤓ save selected as PDF</button>
       <button class="link danger" id="docs-del" disabled>🗑 delete selected</button></div>` : ""}
-    ${docs.filter(Boolean).map((d) => `<div class="card" data-out="${esc(d.name)}"><div class="row">${d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${esc(d.name)}</h2>
+    ${sel === DELETED ? "" : `<div class="${sel ? "" : "out-grid"}">${shown.map((d) => `<div class="card ${sel ? "" : "out-card"}" data-out="${esc(d.name)}"><div class="row">${sel || d.name.startsWith("rounds/") ? "" : `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>`}<h2 class="grow mono">${sel ? esc(d.name) : `<button class="link out-open" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(d.name)}</button>`}</h2>
       ${((w) => w ? `<span class="muted" title="Shown only here: the document doesn't mention it">${w.after_round ? `after round ${w.after_round} · ` : ""}${esc(modelLabel(w.backend, w.model))} · ${esc(w.effort)} · ${esc(w.at.slice(0, 16))}</span>` : "")(S.d.theme.outputs_by?.[d.name])}
       ${d.name.startsWith("rounds/") ? "" : `<button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>`}
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
-      ${d.name.startsWith("rounds/") ? "" : `<button class="link danger" data-deldoc="${esc(d.name)}" ${S.d.busy ? "disabled" : ""} title="Delete this document and its PDF">🗑 delete</button>`}</div><div class="body">${md(d.text)}</div></div>`).join("")}
-    ${deleted}
-  </div>`;
+      ${d.name.startsWith("rounds/") ? "" : `<button class="link danger" data-deldoc="${esc(d.name)}" ${S.d.busy ? "disabled" : ""} title="Delete this document and its PDF">🗑 delete</button>`}</div><div class="body">${md(d.text)}</div></div>`).join("")}</div>`}
+    ${!sel || sel === DELETED ? deleted : ""}
+  </div></div>`;
+  el.querySelectorAll("[data-outsel]").forEach((b) => b.onclick = () => {
+    S.outSel = b.dataset.outsel || null; renderOutputs();
+    el.scrollTop = 0;
+  });
+  if (sel === DELETED) { const det = el.querySelector(".deleted-docs"); if (det) det.open = true; }
   el.querySelectorAll("[data-restore]").forEach((b) => b.onclick = async () => {
     const slug = S.slug;
     const r = await api("POST", `/api/themes/${encodeURIComponent(slug)}/outputs-restore`, { file: b.dataset.restore });
     if (S.slug !== slug) return;
-    await refresh(); await renderOutputs();
-    document.querySelector(`[data-out="${CSS.escape(r.name)}"]`)?.scrollIntoView({ block: "start" });
+    S.outSel = r.name; await refresh(); await renderOutputs();
     if (!r.name.endsWith(b.dataset.restore.slice(16))) alert(`A document with that name exists, so it was restored as ${r.name}.`);
   });
   // the selection: select all, then restore or erase the ticked ones one after another

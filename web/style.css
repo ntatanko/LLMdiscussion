@@ -193,7 +193,23 @@ button.big { padding: 8px 22px; font-size: 15px; }
 .deleted-docs input[type="checkbox"] { width: auto; margin: 0; }
 .deleted-bulk { padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .deleted-bulk label { margin: 0; font-weight: 400; display: flex; gap: 6px; align-items: center; }
-.outputs { max-width: 1000px; display: flex; flex-direction: column; gap: 16px; }
+.outputs { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.outputs.one { max-width: 1000px; }
+.outputs-layout { display: grid; grid-template-columns: minmax(170px, 230px) minmax(0, 1fr); gap: 20px; align-items: start; }
+.out-nav { position: sticky; top: 0; display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 220px); overflow-y: auto; }
+.out-item { text-align: left; border: 0; background: none; border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.out-item .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.out-item .muted { font-size: 11.5px; }
+.out-item:hover { background: var(--panel-2); }
+.out-item.active { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+/* until one is chosen: every document is a card of the same size that scrolls inside */
+.out-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 16px; }
+.out-card { height: clamp(300px, 45vh, 520px); display: flex; flex-direction: column; min-width: 0; }
+.out-card > .row { flex-shrink: 0; }
+.out-card > .body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.out-open { font: inherit; color: inherit; padding: 0; text-align: left; }
+.out-open:hover { color: var(--accent); text-decoration: underline; }
+@media (max-width: 900px) { .outputs-layout { grid-template-columns: 1fr; } .out-nav { position: static; max-height: none; } }
 .mono { font-family: ui-monospace, monospace; font-size: 12.5px; }
 
 dialog { border: 1px solid var(--border); border-radius: 14px; background: var(--panel); color: var(--text); padding: 20px; width: min(720px, 92vw); box-shadow: 0 10px 40px rgba(0,0,0,.25); }
