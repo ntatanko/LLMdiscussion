@@ -1992,7 +1992,7 @@ async function renderOutputs() {
   // a card of the same size for every document; the one chosen in the list is shown whole
   const fold = folded();
   const card = (d) => `<div class="card out-card ${isHist(d.name) ? "history" : ""} ${fold.has(d.name) ? "folded" : ""}" data-out="${esc(d.name)}">
-      <div class="out-head"><button class="link icon fold" data-fold="${esc(d.name)}" aria-expanded="${!fold.has(d.name)}" title="${fold.has(d.name) ? "Expand" : "Collapse"}">${fold.has(d.name) ? "▸" : "▾"}</button>${isReport(d.name) ? `<input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(d.name)}" ${off}>` : ""}
+      <div class="out-head"><button class="link icon fold" data-fold="${esc(d.name)}" aria-expanded="${!fold.has(d.name)}" title="${fold.has(d.name) ? "Expand" : "Collapse"}">${fold.has(d.name) ? "▸" : "▾"}</button><input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(title(d.name))}">
         <button class="link out-open ${isReport(d.name) ? "mono" : ""}" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(title(d.name))}</button><span class="grow"></span>
         <button class="link icon" data-pdf="${esc(d.name)}" title="Save as PDF">⤓</button>
         <button class="link icon" data-copy="${esc(d.name)}" title="Copy markdown">⧉</button>
@@ -2015,8 +2015,13 @@ async function renderOutputs() {
     return `<section class="out-section"><div class="out-group-row">${sel === g ? "" : `<h3 class="out-group"><button class="link" data-outsel="${g}">${GROUPS[g]}</button></h3>`}<span class="grow"></span>${folds}</div>${bulk}
       ${ds.length ? `<div class="out-grid">${ds.map(card).join("")}</div>` : ""}${dl}</section>`;
   };
+  const zfmt = (() => { try { return localStorage.getItem("ld.zipfmt") || "md,pdf"; } catch { return "md,pdf"; } })();
+  const zipBar = !one && sel !== DELETED && docs.length ? `<div class="row docs-bulk zip-bar"><label class="inline"><input type="checkbox" id="zip-all"> select all</label>
+      <span class="grow"></span><span class="muted">Save as zip:</span>
+      <select id="zip-fmt" aria-label="Files in the zip">${opts([{ id: "md,pdf", label: "Markdown + PDF" }, { id: "md", label: "Markdown" }, { id: "pdf", label: "PDF" }], zfmt)}</select>
+      <button id="zip-go" title="One zip with folders reports/, history/ and other/">⤓ all (${docs.length})</button></div>` : "";
   const body = one ? docs.map(whole).join("") : sel === DELETED ? deleted
-    : (sel ? [sel] : Object.keys(GROUPS)).map(section).join("");
+    : zipBar + (sel ? [sel] : Object.keys(GROUPS)).map(section).join("");
   el.innerHTML = `<div class="outputs-layout">${nav}<div class="outputs ${one ? "one" : ""}">
     <p class="muted">Folder: <span class="mono">${esc(S.d.path)}</span> · transcripts in <span class="mono">rounds/round-NN.md</span></p>
     ${sel in GROUPS ? `<h3 class="out-group">${GROUPS[sel]}</h3>` : ""}
@@ -2091,14 +2096,39 @@ async function renderOutputs() {
     } finally { b.disabled = false; }
   });
   // reports: select all, then delete the ticked ones (they go to Deleted documents, so it can be undone)
-  const docPicks = () => [...el.querySelectorAll("[data-docpick]")], docPicked = () => docPicks().filter((c) => c.checked);
+  // every card has a tick box: the zip takes any of them; save as PDF and delete only the reports
+  const anyPicks = () => [...el.querySelectorAll("[data-docpick]")], anyPicked = () => anyPicks().filter((c) => c.checked);
+  const docPicks = () => anyPicks().filter((c) => isReport(c.dataset.docpick)), docPicked = () => docPicks().filter((c) => c.checked);
+  const syncZip = () => {
+    const za = $("#zip-all"); if (!za) return;
+    const n = anyPicked().length, tot = anyPicks().length;
+    za.checked = n > 0 && n === tot; za.indeterminate = n > 0 && n < tot;
+    $("#zip-go").textContent = n ? `⤓ selected (${n})` : `⤓ all (${tot})`;
+  };
   const syncDocs = () => {
+    syncZip();
     const n = docPicked().length, all = $("#docs-all"); if (!all) return;
     all.checked = n > 0 && n === docPicks().length; all.indeterminate = n > 0 && n < docPicks().length;
     $("#docs-del").disabled = !n || S.d.busy; $("#docs-del").textContent = `🗑 delete selected${n ? ` (${n})` : ""}`;
     $("#docs-pdf").disabled = !n; $("#docs-pdf").textContent = `⤓ save selected as PDF${n ? ` (${n})` : ""}`;
   };
-  docPicks().forEach((c) => c.onchange = syncDocs);
+  anyPicks().forEach((c) => c.onchange = syncDocs);
+  if ($("#zip-all")) $("#zip-all").onchange = (e) => { anyPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
+  if ($("#zip-fmt")) $("#zip-fmt").onchange = (e) => { try { localStorage.setItem("ld.zipfmt", e.target.value); } catch {} };
+  if ($("#zip-go")) $("#zip-go").onclick = async () => {
+    const b = $("#zip-go"), slug = S.slug, picked = anyPicked();
+    const names = (picked.length ? picked : anyPicks()).map((c) => c.dataset.docpick);
+    const formats = $("#zip-fmt").value.split(",");
+    b.disabled = true; b.textContent = formats.includes("pdf") ? "rendering PDFs…" : "packing…";
+    try {
+      const r = await fetch(`/api/themes/${encodeURIComponent(slug)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names, formats }) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.detail || r.statusText); return; }
+      const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
+      a.href = url; a.download = `${slug}-documents.zip`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } finally { if (S.slug === slug) { b.disabled = false; syncZip(); } }
+  };
+  syncZip();
   if ($("#docs-all")) $("#docs-all").onchange = (e) => { docPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
   if ($("#docs-pdf")) $("#docs-pdf").onclick = async () => {
     const b = $("#docs-pdf"), names = docPicked().map((c) => c.dataset.docpick), slug = S.slug;

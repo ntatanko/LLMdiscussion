@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -681,6 +682,56 @@ def pdfs(slug: str, body: PdfsBody):
             z.write(out, out.name)
     return Response(buf.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": f'attachment; filename="{slug}-pdfs.zip"'})
+
+
+class ArchiveBody(BaseModel):
+    names: list[str] = Field(min_length=1, max_length=500)
+    formats: list[Literal["md", "pdf"]] = Field(default=["md", "pdf"], min_length=1, max_length=2)
+
+
+def archive_path(name: str) -> str:
+    """Where a document goes in the zip: reports/, history/ (whole discussion, rounds) or other/ (digest)."""
+    if name == T.HISTORY or re.fullmatch(r"rounds/round-\d{2,3}\.md", name):
+        return "history/" + Path(name).name
+    if name.startswith("rounds/"):
+        return "other/" + Path(name).name
+    return "reports/" + name
+
+
+@app.post("/api/themes/{slug}/archive")
+def archive(slug: str, body: ArchiveBody):
+    """Download documents (reports, the discussion and its rounds, the digest) as one zip, as Markdown, PDF
+    or both. The PDFs are made in a temporary folder: nothing is added to the chat folder."""
+    import io
+    import tempfile
+    import zipfile
+
+    theme = _theme_or_404(slug)
+    names = list(dict.fromkeys(body.names))
+    if any(not T.is_output_name(n) for n in names):
+        raise HTTPException(400, "unknown document")
+    texts = {}
+    for n in names:
+        text = T.read_output(slug, n)
+        if text is None:
+            raise HTTPException(404, f"{n} not found")
+        texts[n] = text
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for i, (n, text) in enumerate(texts.items()):
+            where = archive_path(n)
+            if "md" in body.formats:
+                z.writestr(where, text)
+            if "pdf" in body.formats:
+                from .pdf import PdfUnavailable, render_pdf
+                out = Path(tmp) / f"{i}.pdf"
+                try:
+                    render_pdf(text, theme, out)
+                except PdfUnavailable as e:
+                    raise HTTPException(501, str(e))
+                z.write(out, where[:-3] + ".pdf")
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{slug}-documents.zip"'})
 
 
 @app.delete("/api/themes/{slug}/outputs/{name:path}")

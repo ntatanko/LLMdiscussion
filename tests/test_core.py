@@ -2732,3 +2732,30 @@ def test_the_advisor_plans_a_continuation_after_the_rounds(monkeypatch):
     assert th["synth_hint"]["instruction"].startswith("Numbered questions")
     th = A.apply(th, sug | {"next_goal": "Other goal"}, ["brief"])    # again: replaced, not stacked
     assert th["brief"].count("## Next goal") == 1 and "Other goal" in th["brief"] and "1. Feasible?" in th["brief"]
+
+
+def test_documents_download_as_one_zip(monkeypatch):
+    import io
+    import zipfile
+    from app import pdf as P
+    from app.main import app
+    t = T.create_theme("Zip test")
+    slug, d = t["slug"], T.theme_dir(t["slug"])
+    T.save_round(slug, {"n": 1, "order": "sequential", "note": "", "turns": [turn("Claude", "Round one text")]})
+    (d / "summary.md").write_text("# Sum\nok")
+    (d / "rounds" / "digest.md").write_text("digest text")
+    made = []
+    monkeypatch.setattr(P, "render_pdf", lambda text, theme, out: made.append(out) or out.write_bytes(b"%PDF-" + text[:5].encode()))
+    c = signed_in(app)
+    names = ["summary.md", "rounds/discussion.md", "rounds/round-01.md", "rounds/digest.md"]
+    r = c.post(f"/api/themes/{slug}/archive", json={"names": names, "formats": ["md", "pdf"]})
+    assert r.status_code == 200 and "documents.zip" in r.headers["content-disposition"]
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    assert sorted(z.namelist()) == sorted(["reports/summary.md", "reports/summary.pdf", "history/discussion.md", "history/discussion.pdf",
+                                           "history/round-01.md", "history/round-01.pdf", "other/digest.md", "other/digest.pdf"])
+    assert "Round one text" in z.read("history/round-01.md").decode() and z.read("other/digest.md") == b"digest text"
+    assert not list(d.glob("*.pdf")) and all(not p.exists() for p in made)   # nothing left in the chat folder
+    r = c.post(f"/api/themes/{slug}/archive", json={"names": ["summary.md"], "formats": ["md"]})
+    assert zipfile.ZipFile(io.BytesIO(r.content)).namelist() == ["reports/summary.md"]
+    assert c.post(f"/api/themes/{slug}/archive", json={"names": ["chat.json"]}).status_code == 400
+    assert c.post(f"/api/themes/{slug}/archive", json={"names": ["decision.md"]}).status_code == 404
