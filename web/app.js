@@ -1994,6 +1994,7 @@ async function renderOutputs() {
   const card = (d) => `<div class="card out-card ${isHist(d.name) ? "history" : ""} ${fold.has(d.name) ? "folded" : ""}" data-out="${esc(d.name)}">
       <div class="out-head"><button class="link icon fold" data-fold="${esc(d.name)}" aria-expanded="${!fold.has(d.name)}" title="${fold.has(d.name) ? "Expand" : "Collapse"}">${fold.has(d.name) ? "▸" : "▾"}</button><input type="checkbox" class="doc-pick" data-docpick="${esc(d.name)}" aria-label="Select ${esc(title(d.name))}">
         <button class="link out-open ${isReport(d.name) ? "mono" : ""}" data-outsel="${esc(d.name)}" title="Read it on its own">${esc(title(d.name))}</button><span class="grow"></span>
+        <button class="link icon" data-mdsave="${esc(d.name)}" title="Save as Markdown (.md)">Ⓜ</button>
         <button class="link icon" data-pdf="${esc(d.name)}" title="Save as PDF">⤓</button>
         <button class="link icon" data-copy="${esc(d.name)}" title="Copy markdown">⧉</button>
         ${isReport(d.name) ? `<button class="link icon danger" data-deldoc="${esc(d.name)}" ${off} title="Delete this document and its PDF">🗑</button>` : ""}</div>
@@ -2001,6 +2002,7 @@ async function renderOutputs() {
       <div class="body">${md(d.text)}</div></div>`;
   const whole = (d) => `<div class="card ${isHist(d.name) ? "history" : ""}" data-out="${esc(d.name)}"><div class="row out-whole-head"><h2 class="grow ${isReport(d.name) ? "mono" : ""}">${esc(title(d.name))}</h2>
       <span class="muted">${meta(d.name)}</span>
+      <button class="link" data-mdsave="${esc(d.name)}">⤓ save as Markdown</button>
       <button class="link" data-pdf="${esc(d.name)}">⤓ save as PDF</button>
       <button class="link" data-copy="${esc(d.name)}">copy markdown</button>
       ${isReport(d.name) ? `<button class="link danger" data-deldoc="${esc(d.name)}" ${off} title="Delete this document and its PDF">🗑 delete</button>` : ""}</div><div class="body">${md(d.text)}</div></div>`;
@@ -2159,6 +2161,13 @@ async function renderOutputs() {
     await api("DELETE", `/api/themes/${encodeURIComponent(slug)}/outputs/${encodeURIComponent(name)}`);
     if (S.slug !== slug) return;
     await refresh(); renderOutputs();
+  });
+  // the text as shown, saved by the browser (rounds/round-01.md -> <chat>-round-01.md)
+  el.querySelectorAll("[data-mdsave]").forEach((b) => b.onclick = () => {
+    const d = shown.find((x) => x && x.name === b.dataset.mdsave); if (!d) return;
+    const url = URL.createObjectURL(new Blob([d.text], { type: "text/markdown;charset=utf-8" })), a = document.createElement("a");
+    a.href = url; a.download = `${S.slug}-${d.name.split("/").pop()}`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   });
   el.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => {
     const d = shown.find((x) => x && x.name === b.dataset.copy); navigator.clipboard.writeText(d.text); b.textContent = "copied";
