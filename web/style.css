@@ -312,8 +312,14 @@ label.inline input { width: auto; }
 .turns + .turns { margin-top: 12px; }
 
 /* agy quota widget */
-.quota { border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; }
-.quota:empty { display: none; }
+.quota { position: relative; border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; display: flex; flex-direction: column; min-height: 0; height: var(--quota-h, auto); max-height: max-content; }
+.quota.min { height: auto; flex-shrink: 0; }
+.quota.min #quota-body { display: none; }
+#quota-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+#quota-grip { position: absolute; left: 0; right: 0; top: -5px; height: 9px; cursor: row-resize; z-index: 4; touch-action: none; }
+#quota-grip:hover, #quota-grip:focus-visible, .quota-drag #quota-grip { background: color-mix(in srgb, var(--accent) 45%, transparent); outline: none; }
+.quota-drag { cursor: row-resize; user-select: none; }
+#quota-toggle { font: inherit; text-transform: inherit; letter-spacing: inherit; color: inherit; padding: 0; }
 .quota-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; color: var(--muted);
   text-transform: uppercase; letter-spacing: .04em; font-size: 11px; margin-bottom: 4px; }
 .quota-head button { font-size: 13px; padding: 0 4px; }

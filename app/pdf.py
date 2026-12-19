@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import html
+import multiprocessing
+import os
 import re
 import time
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -54,3 +58,24 @@ def render_pdf(markdown_text: str, theme: dict, out: Path) -> Path:
 
     HTML(string=doc, url_fetcher=no_fetch).write_pdf(str(out))
     return out
+
+
+WORKERS = 4  # PDFs rendered at the same time
+
+
+def render_many(jobs: list[tuple[str, Path]], theme: dict) -> Iterator[Path]:
+    """Render (markdown, output path) pairs, yielding each path when its PDF is ready (in any order).
+    Rendering is pure CPU work, so several documents go to separate processes, the longest first."""
+    if len(jobs) < 2:
+        for text, out in jobs:
+            yield render_pdf(text, theme, out)
+        return
+    info = {"title": theme.get("title", "")}
+    # spawn: the server has threads, and a fork of it could hang
+    pool = ProcessPoolExecutor(min(WORKERS, len(jobs), os.cpu_count() or 1), mp_context=multiprocessing.get_context("spawn"))
+    try:
+        todo = [pool.submit(render_pdf, text, info, out) for text, out in sorted(jobs, key=lambda j: -len(j[0]))]
+        for f in as_completed(todo):
+            yield f.result()
+    finally:  # also when the download is given up: what hasn't started is dropped
+        pool.shutdown(wait=True, cancel_futures=True)

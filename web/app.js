@@ -1625,7 +1625,25 @@ function changeBox(t, nR) {
       ${seat ? `<details><summary class="muted">Role prompt</summary><div class="muted">${esc(seat.role_prompt)}</div></details>` : ""}
     </div>`;
 }
+// What is typed or chosen in the Finish panel, per chat, until the document is made or the page is reloaded.
+// Applying another setup suggestion brings its own template, writer and instruction (the file name stays).
+const synthDrafts = {};
+function synthDraft(t) {
+  const d = synthDrafts[S.slug] ||= {}, hint = JSON.stringify(t.synth_hint || {});
+  if (d.hint !== undefined && d.hint !== hint) { delete d.tpl; delete d.by; delete d.extra; }
+  d.hint = hint;
+  return d;
+}
+// Drawn again while you type: the cursor goes back where it was.
 function renderDecision() {
+  const a = document.activeElement, id = a && $("#decision").contains(a) && a.matches("textarea, input:not([type])") ? a.id : "";
+  const at = id ? [a.selectionStart, a.selectionEnd, a.scrollTop] : null, slug = renderDecision.slug;
+  renderDecision.slug = S.slug;
+  drawDecision();
+  const now = id && slug === S.slug && $(`#decision #${id}`);
+  if (now) { now.focus({ preventScroll: true }); now.setSelectionRange(at[0], at[1]); now.scrollTop = at[2]; }
+}
+function drawDecision() {
   const el = $("#decision"), t = S.d.theme;
   if (S.d.busy) {
     el.innerHTML = `<div class="running-bar"><span class="dot running"></span><span class="grow" id="running-text">${esc(S.d.activity || "Running…")}</span>
@@ -1676,6 +1694,7 @@ function renderDecision() {
   const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
   const hint = t.synth_hint || {}, hintP = hint.by && t.participants.find((p) => p.name.toLowerCase() === hint.by.toLowerCase());
   const hintBy = hintP ? `p:${hintP.id}` : "";
+  const draft = synthDraft(t), byOk = synthOpts.some((o) => o.id === draft.by);
   const preview = steps.length ? steps.map((s, i) => `<span class="step"><b>${i + 1}</b> ${s.map((pid) => esc(ps.find((p) => p.id === pid).name)).join(" <span class=par>‖</span> ")}</span>`).join(`<span class="arrow">→</span>`) : `<span class="err">Nobody is in the plan.</span>`;
   if (S.decMin) {
     // minimized: one line with the plan, the estimate and Run
@@ -1734,11 +1753,11 @@ function renderDecision() {
       <h4>Finish or compress</h4>
       <div class="dec-label">Result and who writes it</div>
       <div class="row">
-        <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), hint.template || sel("ld.tpl"))}</select>
-        <select id="synth-by" style="max-width:220px">${opts(synthOpts, hintBy || sel("ld.synth"))}</select>
+        <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), draft.tpl || hint.template || sel("ld.tpl"))}</select>
+        <select id="synth-by" style="max-width:220px">${opts(synthOpts, (byOk && draft.by) || hintBy || sel("ld.synth"))}</select>
       </div>
-      <input id="synth-name" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
-      <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'">${esc(hint.instruction || "")}</textarea>
+      <input id="synth-name" value="${esc(draft.name || "")}" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
+      <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'">${esc(draft.extra ?? hint.instruction ?? "")}</textarea>
       <div class="row" style="margin-top:12px">
         <button id="synth" ${nR ? "" : "disabled"}>✓ Synthesize &amp; finish</button>
         <button id="digest" ${nR >= 2 ? "" : "disabled"} title="Replace rounds 1..N in future prompts with a compressed digest, written by the model selected above">Compress rounds 1–</button>
@@ -1786,6 +1805,10 @@ function renderDecision() {
     };
     if ($("#next-open")) $("#next-open").onclick = () => { S.tab = "setup"; renderAll(); };
   }
+  $("#tpl").onchange = (e) => { draft.tpl = e.target.value; };
+  $("#synth-by").onchange = (e) => { draft.by = e.target.value; };
+  $("#synth-name").oninput = (e) => { draft.name = e.target.value; };
+  $("#synth-extra").oninput = (e) => { draft.extra = e.target.value; };
   const spec = () => {
     const v = $("#synth-by").value;
     try { localStorage.setItem("ld.synth", v); localStorage.setItem("ld.tpl", $("#tpl").value); } catch {}
@@ -1799,6 +1822,7 @@ function renderDecision() {
     const same = (S.d.outputs || []).find((o) => o.toLowerCase() === file.toLowerCase());
     if (same && !confirm(`${same} already exists. Replace it?\n\nTo keep it, Cancel and type another file name.`)) return;
     await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/synthesize`, { template: $("#tpl").value, extra, name, ...spec() });
+    delete draft.name; delete draft.extra;
     S.tab = "discussion"; await refresh(); renderAll(); scrollToEnd();
   };
   $("#digest").onclick = async () => {
@@ -1939,6 +1963,37 @@ const folded = () => { try { return new Set(JSON.parse(localStorage.getItem(fold
 function setFolded(names, on) {
   const f = folded(); names.forEach((n) => on ? f.add(n) : f.delete(n));
   try { localStorage.setItem(foldKey(), JSON.stringify([...f])); } catch {}
+}
+// Download a zip that the server builds while it reports each finished PDF (main.py:_zip_response). The progress
+// is kept in S.zipJob and painted on the buttons that are on the page now: the tab may be drawn again meanwhile.
+const ZIP_BTNS = ["#zip-go", "#docs-pdf"];
+async function saveZip(url, body, filename) {
+  if (S.zipJob) return;
+  const show = (text) => { S.zipJob = text; ZIP_BTNS.forEach((s) => { const b = $(s); if (b) { b.disabled = true; b.textContent = text; } }); };
+  show("packing…");
+  try {
+    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...body, progress: true }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(typeof j.detail === "string" ? j.detail : r.statusText); }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = new Uint8Array(0), size = null, parts = [], got = 0;
+    for (;;) {
+      const { value, done: end } = await reader.read();
+      if (end) break;
+      if (size !== null) { parts.push(value); got += value.length; continue; }
+      const both = new Uint8Array(buf.length + value.length); both.set(buf); both.set(value, buf.length); buf = both;
+      for (let i; size === null && (i = buf.indexOf(10)) >= 0;) {  // one JSON line at a time, then the zip
+        const m = JSON.parse(dec.decode(buf.subarray(0, i))); buf = buf.slice(i + 1);
+        if (m.error) throw new Error(m.error);
+        if (m.size !== undefined) { size = m.size; parts = [buf]; got = buf.length; }
+        else show(m.done < m.total ? `rendering PDFs: ${m.done} of ${m.total} done…` : "packing…");
+      }
+    }
+    if (size === null || got !== size) throw new Error("the download was cut off");
+    const u = URL.createObjectURL(new Blob(parts, { type: "application/zip" })), a = document.createElement("a");
+    a.href = u; a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(u), 5000);
+  } catch (e) { alert(`Saving the zip failed: ${e.message}`); }
+  finally { S.zipJob = null; S.zipSync?.(); }
 }
 async function renderOutputs() {
   const el = $("#tab-outputs"), slug = S.slug, by = S.d.theme.outputs_by || {};
@@ -2107,44 +2162,39 @@ async function renderOutputs() {
     const za = $("#zip-all"); if (!za) return;
     const n = anyPicked().length, tot = anyPicks().length;
     za.checked = n > 0 && n === tot; za.indeterminate = n > 0 && n < tot;
-    $("#zip-go").textContent = n ? `⤓ selected (${n})` : `⤓ all (${tot})`;
+    $("#zip-go").disabled = !!S.zipJob;
+    $("#zip-go").textContent = S.zipJob || (n ? `⤓ selected (${n})` : `⤓ all (${tot})`);
   };
   const syncDocs = () => {
     syncZip();
     const n = docPicked().length, all = $("#docs-all"); if (!all) return;
     all.checked = n > 0 && n === docPicks().length; all.indeterminate = n > 0 && n < docPicks().length;
     $("#docs-del").disabled = !n || S.d.busy; $("#docs-del").textContent = `🗑 delete selected${n ? ` (${n})` : ""}`;
-    $("#docs-pdf").disabled = !n; $("#docs-pdf").textContent = `⤓ save selected as PDF${n ? ` (${n})` : ""}`;
+    $("#docs-pdf").disabled = !n || !!S.zipJob; $("#docs-pdf").textContent = S.zipJob || `⤓ save selected as PDF${n ? ` (${n})` : ""}`;
   };
   anyPicks().forEach((c) => c.onchange = syncDocs);
   if ($("#zip-menu")) $("#zip-menu").ontoggle = (e) => { S.zipOpen = e.target.open; };
   if ($("#zip-all")) $("#zip-all").onchange = (e) => { anyPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
   if ($("#zip-fmt")) $("#zip-fmt").onchange = (e) => { try { localStorage.setItem("ld.zipfmt", e.target.value); } catch {} };
   if ($("#zip-go")) $("#zip-go").onclick = async () => {
-    const b = $("#zip-go"), slug = S.slug, picked = anyPicked();
+    const slug = S.slug, picked = anyPicked();
     const names = (picked.length ? picked : anyPicks()).map((c) => c.dataset.docpick);
     const formats = $("#zip-fmt").value.split(",");
-    b.disabled = true; b.textContent = formats.includes("pdf") ? "rendering PDFs…" : "packing…";
-    try {
-      const r = await fetch(`/api/themes/${encodeURIComponent(slug)}/archive`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names, formats }) });
-      if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.detail || r.statusText); return; }
-      const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
-      a.href = url; a.download = `${slug}-documents.zip`; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
-    } finally { if (S.slug === slug) { b.disabled = false; syncZip(); } }
+    await saveZip(`/api/themes/${encodeURIComponent(slug)}/archive`, { names, formats }, `${slug}-documents.zip`);
   };
-  syncZip();
+  S.zipSync = syncDocs;
+  syncDocs();
   if ($("#docs-all")) $("#docs-all").onchange = (e) => { docPicks().forEach((c) => { c.checked = e.target.checked; }); syncDocs(); };
   if ($("#docs-pdf")) $("#docs-pdf").onclick = async () => {
     const b = $("#docs-pdf"), names = docPicked().map((c) => c.dataset.docpick), slug = S.slug;
+    // several: one zip, since browsers block many downloads at once
+    if (names.length > 1) return saveZip(`/api/themes/${encodeURIComponent(slug)}/pdfs`, { names }, `${slug}-pdfs.zip`);
     b.disabled = true; b.textContent = "rendering…";
-    try {  // one: the PDF itself; several: one zip, since browsers block many downloads at once
-      const r = names.length === 1
-        ? await fetch(`/api/themes/${encodeURIComponent(slug)}/pdf?name=${encodeURIComponent(names[0])}`)
-        : await fetch(`/api/themes/${encodeURIComponent(slug)}/pdfs`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names }) });
+    try {
+      const r = await fetch(`/api/themes/${encodeURIComponent(slug)}/pdf?name=${encodeURIComponent(names[0])}`);
       if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.detail || r.statusText); return; }
       const url = URL.createObjectURL(await r.blob()), a = document.createElement("a");
-      a.href = url; a.download = names.length === 1 ? `${slug}-${names[0].replace(/\.md$/, "")}.pdf` : `${slug}-pdfs.zip`; a.click();
+      a.href = url; a.download = `${slug}-${names[0].replace(/\.md$/, "")}.pdf`; a.click();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     } finally { if (S.slug === slug) syncDocs(); }
   };
@@ -2206,16 +2256,14 @@ function untilText(iso) {
   return h >= 24 ? `resets in ${Math.floor(h / 24)}d ${h % 24}h` : h ? `resets in ${h}h ${m}m` : `resets in ${m}m`;
 }
 async function loadQuota(refresh = false) {
-  const el = $("#quota"); if (!el) return;
+  const el = $("#quota-body"); if (!el) return;
   let q;
   try { q = await (await fetch(`/api/quota${refresh ? "?refresh=true" : ""}`)).json(); }
   catch { q = { ok: false, error: "server unreachable", groups: [] }; }
-  const head = `<div class="quota-head"><span>Antigravity usage</span>
-    <button class="link" id="quota-refresh" title="Read quota now">↻</button></div>`;
   if (!q.ok) {
-    el.innerHTML = head + `<div class="muted quota-err">${esc(q.error || "unavailable")}</div>`;
+    el.innerHTML = `<div class="muted quota-err">${esc(q.error || "unavailable")}</div>`;
   } else {
-    el.innerHTML = head + q.groups.map((g) => `
+    el.innerHTML = q.groups.map((g) => `
       <div class="quota-group" title="${esc(g.models.join(", "))}">
         <div class="quota-name">${esc(QUOTA_SHORT[g.name] || g.name)}</div>
         ${g.buckets.map((b) => {
@@ -2232,7 +2280,46 @@ async function loadQuota(refresh = false) {
       </div>`).join("");
   }
   el.insertAdjacentHTML("beforeend", `<div class="quota-note">Only Antigravity (agy) is shown. Claude run through the <b>claude CLI</b> uses your Claude subscription: check those limits in Claude (claude.ai → Settings → Usage, or <span class="mono">/usage</span> in Claude Code).</div>`);
-  $("#quota-refresh").onclick = () => loadQuota(true);
 }
+// The panel's top edge can be dragged (down to its title line, which hides it); a click on the title hides or
+// shows it. No height set = as tall as its content, which is also the most it can have.
+function setQuota({ height, hidden }, keep = true) {
+  const box = $("#quota"), root = document.documentElement, body = $("#quota-body");
+  if (hidden != null) {
+    box.classList.toggle("min", hidden);
+    const b = $("#quota-toggle"); b.textContent = `${hidden ? "▸" : "▾"} Antigravity usage`;
+    b.title = hidden ? "Show Antigravity usage" : "Hide Antigravity usage"; b.setAttribute("aria-expanded", String(!hidden));
+  }
+  if (height !== undefined) {  // null: back to the height of the content
+    const full = box.offsetHeight - body.clientHeight + body.scrollHeight;
+    if (height && !box.classList.contains("min") && body.childElementCount && height >= full) height = null;
+    if (height) root.style.setProperty("--quota-h", `${Math.round(height)}px`); else root.style.removeProperty("--quota-h");
+  }
+  if (keep) try {
+    if (hidden != null) localStorage.setItem("ld.quotaHidden", hidden ? "1" : "");
+    if (height !== undefined) localStorage.setItem("ld.quotaH", height ? Math.round(height) : "");
+  } catch {}
+}
+(() => {
+  const MIN = 70;  // title line and the first bar; dragged below that, the panel is hidden
+  let h = 0, hid = false; try { h = +localStorage.getItem("ld.quotaH"); hid = localStorage.getItem("ld.quotaHidden") === "1"; } catch {}
+  setQuota({ hidden: hid, height: h || null }, false);
+  const grip = $("#quota-grip"), box = $("#quota"), root = document.documentElement;
+  const to = (height) => height < MIN ? setQuota({ hidden: true }) : (setQuota({ hidden: false }), setQuota({ height }));
+  let off = 0, bottom = 0;
+  $("#quota-refresh").onclick = () => loadQuota(true);
+  $("#quota-toggle").onclick = () => setQuota({ hidden: !box.classList.contains("min") });
+  grip.onpointerdown = (e) => {
+    e.preventDefault(); grip.setPointerCapture(e.pointerId); root.classList.add("quota-drag");
+    const r = box.getBoundingClientRect(); off = e.clientY - r.top; bottom = r.bottom;
+  };
+  grip.onpointermove = (e) => { if (grip.hasPointerCapture(e.pointerId)) to(bottom - e.clientY + off); };
+  grip.onlostpointercapture = () => root.classList.remove("quota-drag");
+  grip.ondblclick = () => setQuota({ hidden: false, height: null });
+  grip.onkeydown = (e) => {
+    const d = { ArrowUp: 20, ArrowDown: -20 }[e.key]; if (!d) return;
+    e.preventDefault(); to(box.classList.contains("min") ? (d > 0 ? MIN : 0) : box.offsetHeight + d);
+  };
+})();
 loadQuota();
 setInterval(() => loadQuota(), 5 * 60 * 1000);

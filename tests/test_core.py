@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pytest
 from fastapi.testclient import TestClient
 
@@ -2657,6 +2658,7 @@ def test_pages_say_what_is_running_and_pdfs_come_as_a_zip(monkeypatch):
     assert q.qsize() == 1 and q.get_nowait() == {"type": "activity", "text": "Running discussion round 2"}
 
     monkeypatch.setattr(P, "render_pdf", lambda text, theme, out: out.write_bytes(b"%PDF " + text.encode()))
+    monkeypatch.setattr(P, "render_many", lambda jobs, theme: (P.render_pdf(text, theme, out) or out for text, out in jobs))
     with signed_in(app) as cl:
         s = cl.post("/api/themes", json={"title": "zip", "brief": "b"}).json()["slug"]
         for n in ("a.md", "b.md"):
@@ -2746,6 +2748,7 @@ def test_documents_download_as_one_zip(monkeypatch):
     (d / "rounds" / "digest.md").write_text("digest text")
     made = []
     monkeypatch.setattr(P, "render_pdf", lambda text, theme, out: made.append(out) or out.write_bytes(b"%PDF-" + text[:5].encode()))
+    monkeypatch.setattr(P, "render_many", lambda jobs, theme: (P.render_pdf(text, theme, out) or out for text, out in jobs))
     c = signed_in(app)
     names = ["summary.md", "rounds/discussion.md", "rounds/round-01.md", "rounds/digest.md"]
     r = c.post(f"/api/themes/{slug}/archive", json={"names": names, "formats": ["md", "pdf"]})
@@ -2759,3 +2762,56 @@ def test_documents_download_as_one_zip(monkeypatch):
     assert zipfile.ZipFile(io.BytesIO(r.content)).namelist() == ["reports/summary.md"]
     assert c.post(f"/api/themes/{slug}/archive", json={"names": ["chat.json"]}).status_code == 400
     assert c.post(f"/api/themes/{slug}/archive", json={"names": ["decision.md"]}).status_code == 404
+    # with progress: JSON lines, then the zip; a failure comes as a line too
+    body = {"names": names, "formats": ["pdf"], "progress": True}
+    lines, data = [], c.post(f"/api/themes/{slug}/archive", json=body).content
+    while not lines or "size" not in lines[-1]:
+        line, data = data.split(b"\n", 1)
+        lines.append(json.loads(line))
+    assert lines == [*({"done": i, "total": 4} for i in range(5)), {"size": len(data)}]
+    assert len(zipfile.ZipFile(io.BytesIO(data)).namelist()) == 4
+
+    def broken(*a):
+        raise P.PdfUnavailable("no pango")
+    monkeypatch.setattr(P, "render_pdf", broken)
+    assert json.loads(c.post(f"/api/themes/{slug}/archive", json=body).content.splitlines()[-1]) == {"error": "no pango"}
+    assert c.post(f"/api/themes/{slug}/archive", json=body | {"progress": False}).status_code == 501
+
+
+def test_a_continuation_adds_to_the_one_list_of_answers():
+    from app import advisor as A
+    facts = ["The budget is fixed.", "Baseline: 400 NIS/h"]
+    sug = {"continues_after": 3, "at": "t1", "next_goal": "Ask the client", "discussion_questions": ["Which part?"], "moderator_facts": facts}
+    first = "Intro\n\n<!-- advisor -->\n## Questions to answer\n1. A?\n\n## Moderator's answers\n- The budget is fixed\n- Only the SOW.\n<!-- /advisor -->\n\nMine."
+
+    def rows(b):
+        assert b.count("## Moderator's answers") == 1
+        return A._rows(A._SECTION.search(b)[1])
+    th = A.apply({"brief": first}, dict(sug), ["brief"])
+    assert rows(th["brief"]) == ["- The budget is fixed", "- Only the SOW.", "- Baseline: 400 NIS/h"]
+    assert "Mine." in th["brief"] and th["brief"].index("Mine.") < th["brief"].index("## Next goal (after round 3)")
+    once = th["brief"]
+    assert A.apply(th, dict(sug), ["brief"])["brief"] == once                                   # again: no change
+    th = A.apply(th, sug | {"moderator_facts": ["Baseline: 450 NIS/h"]}, ["brief"])           # edited, same suggestion
+    assert rows(th["brief"])[2:] == ["- Baseline: 450 NIS/h"]
+    th = A.apply(th, sug | {"at": "t2", "continues_after": 5, "moderator_facts": ["Due 17 Dec"]}, ["brief"])  # a later one keeps it
+    assert rows(th["brief"])[2:] == ["- Baseline: 450 NIS/h", "- Due 17 Dec"] and th["brief"].count("## Next goal") == 1
+    # a topic with two lists from before: they become one
+    two = first + "\n\n<!-- advisor-next -->\n## Next goal (after round 3)\nG\n\n## Moderator's answers\n- Only the SOW.\n- New one\n<!-- /advisor-next -->"
+    th = A.apply({"brief": two}, sug | {"moderator_facts": []}, ["brief"])
+    assert rows(th["brief"]) == ["- The budget is fixed", "- Only the SOW.", "- New one"]
+    # no list yet; and an old one without markers, followed by the moderator's own text
+    assert rows(A.apply({"brief": "Intro"}, dict(sug), ["brief"])["brief"]) == ["- The budget is fixed.", "- Baseline: 400 NIS/h"]
+    old = "Intro\n\n## Moderator's answers\n- **Q** yes\n\nMy own ending."
+    assert A.apply({"brief": old}, sug | {"moderator_facts": ["New"]}, ["brief"])["brief"].startswith(old.replace("yes\n", "yes\n- New\n"))
+
+
+def test_several_pdfs_render_in_parallel(tmp_path):
+    from app import pdf as P
+    try:
+        P.render_pdf("x", {}, tmp_path / "try.pdf")
+    except P.PdfUnavailable:
+        pytest.skip("WeasyPrint's system libraries are missing")
+    jobs = [(f"# Doc {i}", tmp_path / f"{i}.pdf") for i in range(3)]
+    assert sorted(P.render_many(jobs, {"title": "T"})) == [o for _, o in jobs]
+    assert all(o.read_bytes().startswith(b"%PDF") for _, o in jobs)

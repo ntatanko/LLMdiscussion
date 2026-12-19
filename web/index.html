@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LLM Discussion</title>
   <script src="/theme-init.js"></script>
-  <link rel="stylesheet" href="style.css?v=61">
+  <link rel="stylesheet" href="style.css?v=62">
   <script src="/vendor/marked-12.0.2.min.js"></script>
   <script src="/vendor/purify-3.1.6.min.js"></script>
 </head>
@@ -14,7 +14,12 @@
     <div class="side-top"><div class="brand">LLM&nbsp;Discussion</div><button id="side-toggle" class="link">«</button></div>
     <div class="row side-new"><button id="new-theme" class="primary grow">+ New chat</button><button id="new-project" title="A project groups chats that share files and instructions">+ Project</button></div>
     <nav id="theme-list"></nav>
-    <section id="quota" class="quota" aria-label="Antigravity quota"></section>
+    <section id="quota" class="quota" aria-label="Antigravity usage">
+      <div id="quota-grip" role="separator" aria-orientation="horizontal" aria-label="Antigravity usage height" tabindex="0" title="Drag to resize; double-click to reset"></div>
+      <div class="quota-head"><button class="link" id="quota-toggle" aria-controls="quota-body"></button>
+        <button class="link" id="quota-refresh" title="Read quota now" aria-label="Read quota now">↻</button></div>
+      <div id="quota-body"></div>
+    </section>
     <div class="theme-switch" role="radiogroup" aria-label="Theme">
       <button data-theme-set="system" role="radio" title="Follow the system appearance">◐ System</button>
       <button data-theme-set="light" role="radio" title="Always light">☀ Light</button>
@@ -99,6 +104,6 @@
     </form>
   </dialog>
 
-  <script src="app.js?v=67"></script>
+  <script src="app.js?v=68"></script>
 </body>
 </html>

@@ -653,40 +653,80 @@ def pdf(slug: str, name: str = "summary.md"):
     return FileResponse(out, media_type="application/pdf", filename=f"{slug}-{out.name}")
 
 
+def _zip_response(filename: str, theme: dict, texts: list[tuple[str, str]], pdfs: list[tuple[str, str, Path | None]],
+                  progress: bool) -> Response:
+    """A zip of texts (path in the zip, text) and PDFs (path in the zip, markdown, file to keep or None).
+
+    progress: stream one JSON line per finished PDF, {"done", "total"}, then {"size"} and the zip itself;
+    {"error"} instead when it fails. Otherwise the zip is the whole answer."""
+    import io
+    import tempfile
+    import zipfile
+
+    from . import pdf as P
+
+    def build():
+        buf = io.BytesIO()
+        with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for where, text in texts:
+                z.writestr(where, text)
+            outs = [(keep or Path(tmp) / f"{i}.pdf", where, text) for i, (where, text, keep) in enumerate(pdfs)]
+            if outs:
+                yield {"done": 0, "total": len(outs)}
+            for i, _ in enumerate(P.render_many([(text, out) for out, _, text in outs], theme)):
+                yield {"done": i + 1, "total": len(outs)}
+            for out, where, _ in outs:
+                z.write(out, where)
+        yield buf.getvalue()
+
+    if progress:
+        def stream():
+            try:
+                for x in build():
+                    if isinstance(x, bytes):
+                        yield json.dumps({"size": len(x)}).encode() + b"\n"
+                        yield x
+                    else:
+                        yield json.dumps(x).encode() + b"\n"
+            except Exception as e:  # the answer has started, so the status can't say it any more
+                yield json.dumps({"error": str(e) or type(e).__name__}).encode() + b"\n"
+        return StreamingResponse(stream(), media_type="application/octet-stream")
+    try:
+        data = [x for x in build() if isinstance(x, bytes)][0]
+    except P.PdfUnavailable as e:
+        raise HTTPException(501, str(e))
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+def _texts_or_404(slug: str, names: list[str]) -> dict[str, str]:
+    texts = {n: T.read_output(slug, n) for n in names}
+    for n, text in texts.items():
+        if text is None:
+            raise HTTPException(404, f"{n} not found")
+    return texts
+
+
 class PdfsBody(BaseModel):
     names: list[str] = Field(min_length=1, max_length=50)
+    progress: bool = False
 
 
 @app.post("/api/themes/{slug}/pdfs")
 def pdfs(slug: str, body: PdfsBody):
     """Render several documents to PDF (each also saved in the chat folder) and download them as one zip."""
-    import io
-    import zipfile
-
-    from .pdf import PdfUnavailable, render_pdf
     theme = _theme_or_404(slug)
     names = list(dict.fromkeys(body.names))
     if any(not T.is_output_name(n) or n.startswith("rounds/") for n in names):
         raise HTTPException(400, "unknown document")
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for n in names:
-            text = T.read_output(slug, n)
-            if text is None:
-                raise HTTPException(404, f"{n} not found")
-            out = T.theme_dir(slug) / (Path(n).stem + ".pdf")
-            try:
-                render_pdf(text, theme, out)
-            except PdfUnavailable as e:
-                raise HTTPException(501, str(e))
-            z.write(out, out.name)
-    return Response(buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{slug}-pdfs.zip"'})
+    files = [(Path(n).stem + ".pdf", text) for n, text in _texts_or_404(slug, names).items()]
+    return _zip_response(f"{slug}-pdfs.zip", theme, [], [(f, text, T.theme_dir(slug) / f) for f, text in files], body.progress)
 
 
 class ArchiveBody(BaseModel):
     names: list[str] = Field(min_length=1, max_length=500)
     formats: list[Literal["md", "pdf"]] = Field(default=["md", "pdf"], min_length=1, max_length=2)
+    progress: bool = False
 
 
 def archive_path(name: str) -> str:
@@ -702,36 +742,13 @@ def archive_path(name: str) -> str:
 def archive(slug: str, body: ArchiveBody):
     """Download documents (reports, the discussion and its rounds, the digest) as one zip, as Markdown, PDF
     or both. The PDFs are made in a temporary folder: nothing is added to the chat folder."""
-    import io
-    import tempfile
-    import zipfile
-
     theme = _theme_or_404(slug)
     names = list(dict.fromkeys(body.names))
     if any(not T.is_output_name(n) for n in names):
         raise HTTPException(400, "unknown document")
-    texts = {}
-    for n in names:
-        text = T.read_output(slug, n)
-        if text is None:
-            raise HTTPException(404, f"{n} not found")
-        texts[n] = text
-    buf = io.BytesIO()
-    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for i, (n, text) in enumerate(texts.items()):
-            where = archive_path(n)
-            if "md" in body.formats:
-                z.writestr(where, text)
-            if "pdf" in body.formats:
-                from .pdf import PdfUnavailable, render_pdf
-                out = Path(tmp) / f"{i}.pdf"
-                try:
-                    render_pdf(text, theme, out)
-                except PdfUnavailable as e:
-                    raise HTTPException(501, str(e))
-                z.write(out, where[:-3] + ".pdf")
-    return Response(buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{slug}-documents.zip"'})
+    files = [(archive_path(n), text) for n, text in _texts_or_404(slug, names).items()]
+    return _zip_response(f"{slug}-documents.zip", theme, files if "md" in body.formats else [],
+                         [(w[:-3] + ".pdf", text, None) for w, text in files] if "pdf" in body.formats else [], body.progress)
 
 
 @app.delete("/api/themes/{slug}/outputs/{name:path}")

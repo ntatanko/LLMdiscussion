@@ -126,6 +126,7 @@ Suggest the setup for the rounds that come next, after round {n}, not for the di
 - Keep the panel when it fits; change it when the new goal needs other roles or expertise (e.g. someone who writes for the client).
 - `synthesis` is the document written at the end of the continuation: pick the template and use `instruction` to say what it must contain.
 - `instructions`: keep the current ones and add only what the new goal needs.
+- `moderator_facts`: only what the moderator told you that the topic above doesn't say yet. The topic keeps its list of the moderator's answers and yours are added to it, so don't repeat, reword or merge what is there. If an answer corrects one of them, say what it corrects. Usually an empty list.
 
 """
 
@@ -550,6 +551,55 @@ def _put_block(brief: str, text: str, start: str = BLOCK_START, end: str = BLOCK
     return (brief + "\n\n" if brief else "") + block
 
 
+_ANSWERS = "## Moderator's answers"
+_SECTION = re.compile(rf"^{_ANSWERS}\n(.*?)(?=\n## |\n<!--|\Z)", re.S | re.M)
+
+
+def _rows(text: str) -> list[str]:
+    """The list items of a text, each with its continuation lines."""
+    return [r.strip() for r in re.split(r"^(?=- )", text, flags=re.M) if r.startswith("- ")]
+
+
+def _add_answers(theme: dict, rows: list[str], source: str) -> None:
+    """Add a continuation's answers to the topic's one list of the moderator's answers, leaving out what is
+    there already. Applying the same suggestion (source) again replaces the rows it added before."""
+    brief, last = theme.get("brief", ""), theme.get("advisor_added") or {}
+    nxt = _NEXT_BLOCK.search(brief)
+    if nxt and (old := _SECTION.search(nxt[0])):  # a second list, written before there was only one
+        rows = _rows(old[1]) + rows
+        brief = brief.replace(nxt[0], nxt[0].replace(old[0], "").replace(f"\n\n\n{NEXT_END}", f"\n{NEXT_END}"), 1)
+    if last.get("source") == source:
+        for r in last.get("rows") or []:
+            brief = brief.replace("\n" + r, "", 1)
+
+    def norm(r: str) -> str:
+        return " ".join(r.lower().split()).rstrip(".")
+    nxt = _NEXT_BLOCK.search(brief)
+    head, tail = (brief[:nxt.start()].rstrip(), brief[nxt.start():]) if nxt else (brief.rstrip(), "")
+    sec = _SECTION.search(head)
+    seen, new = {norm(r) for r in _rows(sec[1])} if sec else set(), []
+    for r in rows:
+        if norm(r) not in seen:
+            seen.add(norm(r))
+            new.append(r)
+    if new:
+        text, block = "\n".join(new), _BLOCK.search(head)
+        if sec:
+            at = sec.end()
+            if not (block and block.start() < sec.start() < block.end()):  # no markers: text of the moderator may follow
+                items = list(re.finditer(r"^- .*(?:\n(?!- ).+)*", sec[1], re.M))
+                at = sec.start(1) + items[-1].end() if items else sec.start(1)
+            before = head[:at].rstrip()
+            head = before + "\n" + text + head[len(before):]
+        elif block:
+            at = block.end() - len(BLOCK_END)
+            head = f"{head[:at].rstrip()}\n\n{_ANSWERS}\n{text}\n{head[at:]}"
+        else:
+            head += ("\n\n" if head else "") + f"{BLOCK_START}\n{_ANSWERS}\n{text}\n{BLOCK_END}"
+    theme["brief"] = head + ("\n\n" if head and tail else "") + tail
+    theme["advisor_added"] = {"source": source, "rows": new}
+
+
 def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None = None,
           notes: list[str] | None = None) -> dict:
     """Write the chosen parts of a suggestion into the chat settings (theme dict, not saved).
@@ -572,10 +622,11 @@ def apply(theme: dict, sug: dict, parts: list[str], answers: list[dict] | None =
             answered = [a for a in answered if a["q"] in asked]
         rows = [f"- {f}" for f in facts] + [f"- **{'Also' if a['q'] == OTHER else a['q']}**{':' if a['q'] == OTHER else ''} {a['a'].strip()}"
                                             for a in answered]
-        if rows:
-            extra.append("## Moderator's answers\n" + "\n".join(rows))
         after = int(sug.get("continues_after") or 0)
+        if rows and not after:
+            extra.append(f"{_ANSWERS}\n" + "\n".join(rows))
         if after:  # a continuation: its own block, so the questions of the start stay as they were
+            _add_answers(theme, rows, f"{after} {sug.get('at', '')}")
             if sug.get("next_goal"):
                 extra.insert(0, f"## Next goal (after round {after})\n{sug['next_goal']}")
             extra = [x.replace("## Questions to answer\n", "## Questions to answer next\n", 1) for x in extra]
