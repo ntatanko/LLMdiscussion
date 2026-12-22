@@ -1416,6 +1416,69 @@ def test_agy_limit_stops_the_run(monkeypatch, claude_ev, first, reason):
     assert len(agy.calls) == 1
 
 
+def test_a_round_stopped_by_a_limit_continues_where_it_stopped(monkeypatch):
+    t, _, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached", {})])
+    slug, limit = t["slug"], claude.events
+    base = t["participants"][0]
+    people = [{**base, "id": i, "name": i.upper(), "backend": b, "model": m} for i, b, m in [
+        ("a", "agy", "gemini"), ("b", "claude", "claude-opus-5-5"), ("c", "agy", "gemini"), ("d", "claude", "claude-opus-5-5")]]
+    T.update_theme(slug, lambda th: th.update(participants=people, claude_fallback=False,
+                                              helpers={"review": {"facilitator": False, "judge": False}}))
+    _run(runner._run_batch(slug, 2, [["a"], ["b", "c"], ["d"]], "my note", "none"))
+    theme, before = T.load_theme(slug), T.load_rounds(slug)
+    assert [x["participant"]["id"] for x in before[0]["turns"]] == ["a", "b", "c"] and before[0]["stopped_limit"]
+    assert runner.resumable(theme, before) == {"n": 1, "steps": [["b"], ["d"]], "rounds_left": 1}
+
+    # still at the limit: nothing is lost, and it can be continued again
+    _run(runner._run_batch(slug, 2, before[0]["plan"], "", "none", resume=True))
+    again = T.load_rounds(slug)
+    assert len(again) == 1 and len(again[0]["turns"]) == 3 and again[0]["stopped_limit"]
+    assert len(agy.calls) == 2  # A and C were not asked again
+
+    claude.events = [("done", "from claude", {})]
+    seen = {}
+    real = runner.build_turn_prompt
+    def spy(theme, d, p, rounds, n, note, visible, digest, **kw):
+        seen[n, p["id"]] = ([v["participant"]["id"] for v in visible], note, kw["peers"], kw["files"])
+        return real(theme, d, p, rounds, n, note, visible, digest, **kw)
+    monkeypatch.setattr(runner, "build_turn_prompt", spy)
+    async def go():
+        runner.start_resume(slug)
+        await runner.hub(slug).task
+    _run(go())
+    rounds = T.load_rounds(slug)
+    assert len(rounds) == 2 and "stopped_limit" not in rounds[0] and rounds[0]["ended"]
+    assert [(x["participant"]["id"], x["error"]) for x in rounds[0]["turns"]] == [(i, None) for i in "abcd"]
+    old = {x["participant"]["id"]: x["id"] for x in before[0]["turns"]}
+    new = {x["participant"]["id"]: x["id"] for x in rounds[0]["turns"]}
+    assert new["a"] == old["a"] and new["c"] == old["c"] and new["b"] != old["b"]
+    # B still answers independently of C; D sees everyone; the note and "files left out" are kept
+    assert seen[1, "b"] == (["a"], "my note", ["C"], "none") and seen[1, "d"] == (["a", "b", "c"], "my note", [], "none")
+    assert {i for n, i in seen if n == 1} == {"b", "d"} and {i for n, i in seen if n == 2} == set("abcd")
+    assert runner.resumable(T.load_theme(slug), rounds) is None
+    with pytest.raises(ValueError):
+        runner.start_resume(slug)
+
+
+def test_what_counts_as_unfinished():
+    def turn(i, text="x", **kw):
+        return {"participant": {"id": i}, "text": text, "error": None, **kw}
+    theme = {"participants": [{"id": i} for i in "abc"]}
+    plan = [["a"], ["b", "gone"], ["c"]]
+    def left(turns, **kw):
+        return runner.unfinished(theme, {"plan": plan, "turns": turns, **kw})
+    assert left([turn("a")]) == [(2, ["b"]), (3, ["c"])]  # closed or stopped; a removed participant isn't waited for
+    assert left([turn("a", error="cut"), turn("b"), turn("c")]) == [(1, ["a"])]
+    assert left([turn("a", error="cut", edited=True), turn("b", "", error="x", dropped=True), turn("c")]) == []
+    assert left([turn("a")], review={"agreed": "y"}) == []
+    # a new failure without text doesn't replace a cut-off answer
+    rnd = {"turns": [turn("a", "half", error="cut")]}
+    runner._put_turn(rnd, turn("a", "", error="limit"))
+    assert rnd["turns"][0]["text"] == "half"
+    runner._put_turn(rnd, turn("a", "full"))
+    assert [x["text"] for x in rnd["turns"]] == ["full"]
+
+
 def test_a_killed_cli_is_not_called_cancelled_unless_stopped(tmp_path, monkeypatch):
     from app.backends.base import Backend, TurnRequest
 

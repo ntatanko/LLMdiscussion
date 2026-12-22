@@ -122,7 +122,7 @@ def recover_interrupted() -> None:
         if t["status"] == "running":
             T.update_theme(t["slug"], lambda th: th.update(
                 status="awaiting_decision",
-                notice="The server restarted while a round was running; the unfinished turn was lost."))
+                notice="The server restarted while a round was running; the unfinished turn was lost. Press Continue to finish the round."))
 
 
 # ---------- git protection ----------
@@ -456,7 +456,40 @@ def plan_order(plan: list[list[str]]) -> str:
     return "sequential" if all(len(s) == 1 for s in plan) else "mixed"
 
 
-async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all") -> None:
+def unfinished(theme: dict, rnd: dict) -> list[tuple[int, list[str]]]:
+    """What a stopped round still needs: (step number, ids of the participants without a full answer).
+    Empty once the round was reviewed. A turn the moderator dropped or rewrote counts as done."""
+    if rnd.get("review"):
+        return []
+    here = {p["id"] for p in theme["participants"]}
+    done = {t["participant"]["id"] for t in rnd["turns"]
+            if t.get("dropped") or (t.get("text") and (t.get("edited") or not t.get("error")))}
+    todo = [(k, [i for i in step if i in here and i not in done]) for k, step in enumerate(rnd.get("plan") or [], start=1)]
+    return [(k, ids) for k, ids in todo if ids]
+
+
+def resumable(theme: dict, rounds: list[dict]) -> dict | None:
+    """The last round, if it stopped part-way: for the Continue button."""
+    todo = unfinished(theme, rounds[-1]) if rounds else []
+    if not todo:
+        return None
+    r = rounds[-1]
+    return {"n": r["n"], "steps": [ids for _, ids in todo], "rounds_left": r.get("rounds_left", 0)}
+
+
+def _put_turn(rnd: dict, t: dict) -> None:
+    """Add an answer to the round, in place of the same participant's failed one when the round is continued."""
+    pid = t["participant"]["id"]
+    old = next((i for i, x in enumerate(rnd["turns"]) if x["participant"]["id"] == pid), None)
+    if old is None:
+        rnd["turns"].append(t)
+    elif t["text"] or not rnd["turns"][old]["text"]:  # a cut-off answer is worth more than none
+        rnd["turns"][old] = t
+
+
+async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str, files: str = "all",
+                     resume: bool = False) -> None:
+    """resume: the first of the n_rounds is the last saved round, which goes on where it stopped."""
     h = hub(slug)
     theme = T.load_theme(slug)
     link = T.theme_dir(slug) / "project"
@@ -474,25 +507,38 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
     for i in range(n_rounds):
         if h.cancelled:  # checked first: a digest after Stop would be paid for nothing
             break
-        await _maybe_auto_digest(slug)
+        resuming = resume and i == 0
+        if not resuming:
+            await _maybe_auto_digest(slug)
         if h.cancelled:
             break
         theme = T.load_theme(slug)
         rounds = T.load_rounds(slug)
-        n = (rounds[-1]["n"] + 1) if rounds else 1
-        steps = normalize_plan(theme, plan)
-        if not steps:
-            raise RuntimeError("the round plan has no participants")
-        rnd = {"n": n, "order": plan_order(steps), "plan": steps, "note": next_note,
-               "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
-        if next_note and note_source != "moderator":
-            rnd["note_source"] = note_source
-        if files == "none":
-            rnd["files"] = "none"
+        if resuming:
+            rnd = rounds.pop()
+            n, steps, todo = rnd["n"], rnd["plan"], dict(unfinished(theme, rnd))
+            T.backup_round(slug, n, "continue")  # keeps the failed answers that are replaced below
+            for key in ("ended", "stopped_limit"):
+                rnd.pop(key, None)
+            if theme.get("digest_upto", 0) >= n:  # a digest of the half-done round would hide the rest of it
+                theme = T.update_theme(slug, lambda th: th.update(digest_upto=0))
+        else:
+            n = (rounds[-1]["n"] + 1) if rounds else 1
+            steps = normalize_plan(theme, plan)
+            if not steps:
+                raise RuntimeError("the round plan has no participants")
+            todo = dict(enumerate(steps, start=1))
+            rnd = {"n": n, "order": plan_order(steps), "plan": steps, "note": next_note,
+                   "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "turns": []}
+            if next_note and note_source != "moderator":
+                rnd["note_source"] = note_source
+            if files == "none":
+                rnd["files"] = "none"
+        rnd["rounds_left"] = n_rounds - 1 - i  # so continuing a stopped round can also finish the run
         next_note, note_source = "", "moderator"
         T.save_round(slug, rnd)
         h.publish({"type": "round_start", "round": rnd})
-        await asyncio.to_thread(snapshot, slug, f"Before round {n}")
+        await asyncio.to_thread(snapshot, slug, f"Before {'continuing ' if resuming else ''}round {n}")
         d = T.theme_dir(slug)
         # read-only chats with all files pasted run without tools (reads file text: off the event loop)
         access = "paste" if files == "none" else await asyncio.to_thread(effective_access, theme, d)
@@ -502,13 +548,16 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         for k, step in enumerate(steps, start=1):
             if h.cancelled or stop_reason:
                 break
+            if k not in todo:  # answered before the round stopped
+                continue
             h.activity = (f"Running discussion round {n}" + (f", step {k} of {len(steps)}" if len(steps) > 1 else "")
                           + (f" ({i + 1} of {n_rounds} in this run)" if n_rounds > 1 else ""))
-            members = [by_id[pid] for pid in step]
-            visible = [t for t in rnd["turns"] if not t.get("dropped")]
+            members = [by_id[pid] for pid in todo[k]]
+            # only earlier steps: a continued step may already have the answers given in parallel with these
+            visible = [t for t in rnd["turns"] if not t.get("dropped") and t["stage"] < k]
             prompts = await asyncio.to_thread(lambda: [
                 build_turn_prompt(theme, d, p, rounds, n, rnd["note"], visible, digest,
-                                  peers=[m["name"] for m in members if m["id"] != p["id"]], files=files,
+                                  peers=[by_id[i]["name"] for i in step if i in by_id and i != p["id"]], files=files,
                                   note_source=rnd.get("note_source", "moderator"))
                 for p in members
             ])
@@ -534,7 +583,7 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
                     t["file_changes"] = changed
                     t["file_changes_reverted"] = access != "full"
                     t["file_changes_shared"] = len(members) > 1
-                rnd["turns"].append(t)
+                _put_turn(rnd, t)
             T.save_round(slug, rnd)
         rnd["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         T.save_round(slug, rnd)
@@ -545,7 +594,8 @@ async def _run_batch(slug: str, n_rounds: int, plan: list[list[str]], note: str,
         h.publish({"type": "round_end", "round": rnd})
         if stop_reason:
             h.publish({"type": "error", "message": f"Run stopped: {stop_reason}. The remaining steps and rounds "
-                       "were not run; continue when the limit resets, or change the participants or the fallback in Setup."})
+                       "were not run. Press Continue when the limit resets; the answers so far are kept. To go on now, first "
+                       "change the model or the fallback in Setup."})
             break
         if h.cancelled:
             break
@@ -742,6 +792,22 @@ def start_rounds(slug: str, n_rounds: int, plan: list[list[str]], note: str, fil
     h.activity = f"Running discussion round {len(T.list_round_numbers(T.theme_dir(slug))) + 1}"
     h.task = asyncio.create_task(
         _job(slug, lambda: _run_batch(slug, n_rounds, plan, note, files), "awaiting_decision"))
+
+
+@_claims
+def start_resume(slug: str, more: bool = True) -> None:
+    """Go on with the last round where it stopped; more: then also run the rounds left from that run."""
+    h = hub(slug)
+    _check_free(h)
+    rounds = T.load_rounds(slug)
+    info = resumable(T.load_theme(slug), rounds)
+    if not info:
+        raise ValueError("the last round has nothing left to continue")
+    h.cancelled = False
+    h.activity = f"Continuing discussion round {info['n']}"
+    r = rounds[-1]
+    h.task = asyncio.create_task(_job(slug, lambda: _run_batch(
+        slug, 1 + (info["rounds_left"] if more else 0), r["plan"], "", r.get("files", "all"), resume=True), "awaiting_decision"))
 
 
 def _pick(theme: dict, spec: dict) -> dict:

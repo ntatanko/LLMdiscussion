@@ -1484,6 +1484,32 @@ function helpersCard(t) {
   </div>`;
 }
 
+// The last round stopped part-way (a limit, Stop, or the app was closed): go on from there, keeping its answers.
+function resumeButtons(cls = "") {
+  const c = S.d.resume; if (!c || S.d.busy) return "";
+  const left = c.rounds_left, r = S.d.rounds.find((x) => x.n === c.n), names = c.steps.flat().map((id) => pname(r, id)).join(", ");
+  return `<button class="primary ${cls}" data-resume="1" title="Runs only what is missing: ${esc(names)}. The answers already there are kept.">▶ Continue round ${c.n}${left ? ` + ${left} more` : ""}</button>
+    ${left ? `<button data-resume="" title="Finish round ${c.n}, then pause">Only round ${c.n}</button>` : ""}`;
+}
+function resumeBox(r) {
+  const c = S.d.resume; if (!c || S.d.busy || c.n !== r.n) return "";
+  const todo = c.steps.map((step) => step.map((id) => esc(pname(r, id))).join(" ‖ ")).join(" → ");
+  return `<div class="review resume-box"><div><b>This round isn't finished.</b> ${r.stopped_limit ? `${esc(r.stopped_limit)}. ` : ""}Still to answer: ${todo}.</div>
+    <div class="muted">Continue asks only them and keeps the answers above. To go on before a limit resets, first give them another model in Setup.</div>
+    <div class="row">${resumeButtons()}</div></div>`;
+}
+function wireResume(el) {
+  el.querySelectorAll("[data-resume]").forEach((b) => b.onclick = async () => {
+    el.querySelectorAll("[data-resume]").forEach((x) => { x.disabled = true; });
+    try {
+      await flushSave();
+      await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/resume`, { more: !!b.dataset.resume });
+      S.tab = "discussion";
+    } finally { await refresh(); renderAll(); }
+    scrollToEnd();
+  });
+}
+
 function reviewBox(r) {
   const v = r.review;
   if (!v && !r.stopped_early) return "";
@@ -1549,7 +1575,9 @@ function renderDiscussion() {
     const saved = new Set(r.turns.map((t) => t.id));
     for (const [id, t] of Object.entries(S.finished)) if (saved.has(id)) delete S.finished[id];
     const pending = Object.values(S.finished).filter((t) => t._round === r.n);
-    const stages = stagesOf({ ...r, turns: [...r.turns, ...pending] }, liveHere);
+    // a continued round: the new answer takes the place of the failed one
+    const again = new Set([...liveHere, ...pending].map((t) => t.participant.id));
+    const stages = stagesOf({ ...r, turns: [...r.turns.filter((t) => !again.has(t.participant.id)), ...pending] }, liveHere);
     const showSteps = stages.length > 1 && stages.some((s) => s.items.length > 1);
     return `
     <section>
@@ -1564,16 +1592,17 @@ function renderDiscussion() {
       ${stages.map((s, i) => `
         ${showSteps ? `<div class="step-label">Step ${i + 1}${s.items.length > 1 ? " · in parallel" : ""}</div>` : ""}
         <div class="turns ${s.items.length > 1 ? "parallel" : ""}">${s.items.map((it) => it.turn ? turnCard(r, it.turn) : liveCard(it.live)).join("")}</div>`).join("")}
-      ${reviewBox(r)}
+      ${resumeBox(r)}${reviewBox(r)}
     </section>`;
   }).join("")}
   ${liveList.filter((l) => l.round === 0).map((l) => `<section><div class="round-head"><h3>${esc(l.participant.name)}</h3></div><div class="turns">${liveCard(l)}</div></section>`).join("")}
   </div>`;
   liveList.forEach((l) => paintLive(l.turn_id));
+  wireResume(el);
   el.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => editTurn(+b.dataset.r, b.dataset.edit));
   el.querySelectorAll("[data-drop]").forEach((b) => b.onclick = async () => {
     await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${b.dataset.r}/turns/${b.dataset.drop}`, { dropped: b.dataset.v === "1" });
-    await refresh(); renderDiscussion();
+    await refresh(); renderDiscussion(); renderDecision();  // a dropped answer no longer needs to be continued
   });
   el.querySelectorAll("[data-more]").forEach((b) => b.onclick = () => { const body = b.closest(".turn").querySelector(".body"); body.classList.toggle("collapsed"); b.textContent = body.classList.contains("collapsed") ? "expand" : "collapse"; });
   el.querySelectorAll("[data-delround]").forEach((b) => b.onclick = async () => {
@@ -1639,7 +1668,7 @@ function editTurn(n, tid) {
   dlg.onclose = async () => {
     if (dlg.returnValue !== "ok") return;
     await api("PUT", `/api/themes/${encodeURIComponent(S.slug)}/rounds/${n}/turns/${tid}`, { text: dlg.querySelector("textarea").value });
-    await refresh(); renderDiscussion();
+    await refresh(); renderDiscussion(); renderDecision();
   };
   openDialog("#edit-dialog");
 }
@@ -1756,15 +1785,16 @@ function drawDecision() {
     el.classList.add("min");
     el.innerHTML = `
     <div class="dec-min">
-      <b>${nR ? `Next step after round ${nR}` : "Start the discussion"}</b>
+      <b>${S.d.resume ? `Round ${nR} isn't finished` : nR ? `Next step after round ${nR}` : "Start the discussion"}</b>
+      ${resumeButtons()}
       <div class="plan-preview">${preview}</div>
       ${chg && !chg.applied ? `<span class="badge conv-no" title="Show the bar to see it">change suggested</span>` : ""}
       <div id="estimate" class="estimate grow">${S.est?.html || ""}</div>
-      <button class="primary" id="run" ${steps.length ? "" : "disabled"} title="Run ${S.dec.rounds} round(s) with this plan${S.dec.note ? " and your note" : ""}">▶ Run ${S.dec.rounds > 1 ? `${S.dec.rounds} rounds` : ""}</button>
+      <button class="${S.d.resume ? "" : "primary"}" id="run" ${steps.length ? "" : "disabled"} title="${S.d.resume ? `Leaves round ${nR} as it is and starts round ${nR + 1}. ` : ""}Run ${S.dec.rounds} round(s) with this plan${S.dec.note ? " and your note" : ""}">▶ Run ${S.dec.rounds > 1 ? `${S.dec.rounds} rounds` : S.d.resume ? `round ${nR + 1}` : ""}</button>
       <button class="link dec-toggle" id="dec-toggle" title="Show the full bar">▴ Show</button>
     </div>`;
     $("#dec-toggle").onclick = () => setDecMin(false);
-    $("#run").onclick = runNow;
+    $("#run").onclick = runNow; wireResume(el);
     loadEstimate();
     return;
   }
@@ -1773,6 +1803,7 @@ function drawDecision() {
   <div class="dec">
     <div>
       <h4>${nR ? `Next step after round ${nR}` : "Start the discussion"}</h4>
+      ${S.d.resume ? `<div class="dec-row row">${resumeButtons("big")}<span class="muted">Round ${nR} stopped part-way: finish it first, or plan round ${nR + 1} below.</span></div>` : ""}
       ${nR ? standing(t, nR) + changeBox(t, nR) : ""}
       <div class="dec-row">
         <div class="dec-label">Round plan</div>
@@ -1791,7 +1822,7 @@ function drawDecision() {
         <textarea id="note" rows="3" placeholder="e.g. 'Focus on cost; Gemini, answer Claude's point 3 directly.'">${esc(S.dec.note)}</textarea>
       </div>
       <div class="dec-row row">
-        <button class="primary big" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
+        <button class="${S.d.resume ? "" : "primary"} big" id="run" ${steps.length ? "" : "disabled"}>▶ Run</button>
         <input type="number" class="num" id="nrounds" min="1" max="20" value="${S.dec.rounds}" title="Rounds to run before pausing again">
         <span class="muted">round(s)</span>
         <select id="dec-files" title="Leaving the files out sends only the topic and the discussion so far: much cheaper for rounds that debate what was already said">
@@ -1840,7 +1871,7 @@ function drawDecision() {
   el.querySelectorAll("[data-stage]").forEach((s) => s.onchange = () => { S.plan[s.dataset.stage] = +s.value; renderDecision(); });
   $("#plan-seq").onclick = () => { ps.forEach((p, i) => S.plan[p.id] = i + 1); renderDecision(); };
   $("#plan-par").onclick = () => { ps.forEach((p) => S.plan[p.id] = 1); renderDecision(); };
-  $("#run").onclick = runNow;
+  $("#run").onclick = runNow; wireResume(el);
   if ($("#change-apply")) $("#change-apply").onclick = async () => {
     const slug = S.slug;
     await flushSave();

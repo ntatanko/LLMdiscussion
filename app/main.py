@@ -296,7 +296,8 @@ def get_theme(slug: str):
     h = runner.hub(slug)
     return {
         "theme": theme,
-        "rounds": T.load_rounds(slug),
+        "rounds": (rounds := T.load_rounds(slug)),
+        "resume": None if h.busy else runner.resumable(theme, rounds),  # the last round stopped part-way
         "files": T.list_files(slug),
         "path": T.display_path(T.theme_dir(slug)),
         "busy": h.busy,
@@ -611,6 +612,23 @@ async def run(slug: str, body: RunBody):
         runner.start_rounds(slug, body.rounds, plan, body.note.strip(), body.files)
     except runner.Busy as e:
         raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+class ResumeBody(BaseModel):
+    more: bool = True  # after this round, also run the rounds that were left from the stopped run
+
+
+@app.post("/api/themes/{slug}/resume")
+async def resume(slug: str, body: ResumeBody):
+    """Continue the last round where it stopped (a limit, Stop, or the app was closed)."""
+    _theme_or_404(slug)
+    try:
+        runner.start_resume(slug, body.more)
+    except runner.Busy as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return {"ok": True}
 
 
