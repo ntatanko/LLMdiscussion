@@ -174,6 +174,7 @@ LIMIT_PATTERNS = re.compile(
 )
 # claude CLI model -> agy model family to use when the Claude subscription limit is hit
 AGY_CLAUDE_FALLBACK = {
+    "claude-opus-5-6": "claude-opus-5-5",  # agy has no Opus 5.6 yet
     "claude-opus-5-5": "claude-opus-5-5",
     "claude-sonnet-5-5": "claude-sonnet-5-5",
     "claude-haiku-5-5": "claude-sonnet-5-5",

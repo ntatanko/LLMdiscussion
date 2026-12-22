@@ -22,6 +22,12 @@ MODEL_INFO: dict[str, dict] = {
         "tokens": 5,
         "note": "Uses limits about twice as fast as Opus 5.5. Use sparingly; start at high effort.",
     },
+    "claude-opus-5-6": {
+        "good_for": "Newest Opus: long, multi-step analysis and knowledge work, architecture and design trade-offs, careful critique, synthesis.",
+        "speed": "medium",
+        "tokens": 4,
+        "note": "Same API price as Opus 5.5. Effort default is medium. Only through the claude CLI, not agy.",
+    },
     "claude-opus-5-5": {
         "good_for": "Strong default for serious discussions: deep reasoning, architecture and design trade-offs, careful critique, synthesis.",
         "speed": "medium",
@@ -81,7 +87,7 @@ MODEL_INFO: dict[str, dict] = {
 
 EFFORT_INFO: dict[str, str] = {
     "low": "Quick answers, least thinking: fewest tokens. Good for simple turns, judges, digests.",
-    "medium": "Balanced thinking. Default for Opus 5.5 and most Gemini models.",
+    "medium": "Balanced thinking. Default for Opus 5.5, Opus 5.6 and most Gemini models.",
     "high": "Deeper reasoning; noticeably more tokens. Good default for serious discussion.",
     "xhigh": "Extra depth for hard problems; many more tokens and slower.",
     "max": "Most thorough; slowest and by far the most tokens. Only for the hardest questions.",

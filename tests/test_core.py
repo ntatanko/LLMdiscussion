@@ -218,6 +218,18 @@ def test_fallback_on_limit(monkeypatch):
     assert claude.calls == ["claude-opus-5-5"] and turn2["fallback"]
 
 
+def test_opus_5_6_is_offered_and_falls_back_to_opus_5_5(monkeypatch):
+    from app.backends.claude_cli import CLAUDE_MODELS
+    from app.model_info import info_for
+
+    assert "claude-opus-5-6" in {m["id"] for m in CLAUDE_MODELS} and info_for("claude-opus-5-6")
+    t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "Claude AI usage limit reached|1765400000", {})])
+    p["model"] = "claude-opus-5-6"
+    turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
+    assert turn["error"] is None and turn["text"] == "from agy"
+    assert claude.calls == ["claude-opus-5-6"] and agy.calls == ["claude-opus-5-5"]
+
+
 def test_no_fallback_on_other_errors_or_when_disabled(monkeypatch):
     t, p, claude, agy = _fallback_setup(monkeypatch, [("error", "claude exited with code 1: boom", {})])
     turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
