@@ -38,7 +38,7 @@ PARTS = ("brief", "instructions", "participants", "rounds", "helpers", "token_sa
 def catalog_models(claude_models: list[dict], claude_efforts: list[str], agy_families: list[dict]) -> dict:
     """backend -> {model id: [efforts]}, the lists the suggestion is checked against."""
     return {
-        "claude": {m["id"]: list(claude_efforts) for m in claude_models},
+        "claude": {m["id"]: list(m.get("efforts") or claude_efforts) for m in claude_models},
         "agy": {f["id"]: (f["efforts"] or ["default"]) for f in agy_families if "orchestrator" not in f["id"]},
     }
 

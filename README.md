@@ -159,8 +159,13 @@ The answer is checked against the real model, effort and role lists (unknown mod
 
 **Model descriptions.** Each participant card shows what the chosen model is good for, its relative token use (1–5 dots), speed, a cost note, and what the chosen effort level means. The texts live in `app/model_info.py`, with sources noted there; unverified third-party figures are marked. Edit that file to adjust them.
 
+**Model lists.** The app asks both CLIs which models they offer when it starts and every 6 hours. This sends no prompt and uses no tokens. *↻ Check now* above the participants in Setup asks at once. New models only appear as choices: chats and defaults don't change.
+- The `claude` CLI only knows the models of its own version, so a new Claude model may show up only after you update the CLI. *+ Add a Claude model by name* offers one sooner: it is tested with one short call, which uses a few tokens. ✕ takes it off the list again; chats that use it keep it.
+- Claude models older than the ones the app lists itself are under *Older models*. The setup advisor doesn't suggest them, unless the chat already uses one.
+- If a check fails, the last list stays. Claude's list and your added models are kept in `chats/.models.json`; the models that are always offered are in `app/backends/claude_cli.py`.
+
 **Claude fallback.** If a claude CLI turn fails because the Claude subscription limit is reached, the turn is retried through agy with the nearest Claude model:
-- Opus → Opus 5.5, Sonnet → Sonnet 5.5, Haiku → Sonnet 5.5, Fable → Opus 5.5.
+- The same model if agy has it. Otherwise agy's newest of the nearest family: Opus and Fable → Opus, Sonnet and Haiku → Sonnet.
 - Effort goes up to high at most, and the turn uses the Antigravity quota.
 
 The answer is marked *via agy*. For the rest of that run, the participant goes straight to agy. This is on by default and can be switched off per chat in Setup → Run settings.

@@ -311,6 +311,10 @@ label.inline input { width: auto; }
 .step-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 10px 0 6px; }
 .turns + .turns { margin-top: 12px; }
 
+/* model lists: when checked, check now, add by name */
+.models-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0 0 10px; font-size: 12px; }
+.models-bar button { font-size: inherit; padding: 0; }
+
 /* agy quota widget */
 .quota { position: relative; border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; display: flex; flex-direction: column; min-height: 0; height: var(--quota-h, auto); max-height: max-content; }
 .quota.min { height: auto; flex-shrink: 0; }

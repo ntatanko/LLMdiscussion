@@ -172,14 +172,8 @@ LIMIT_PATTERNS = re.compile(
     r"credit balance|out of (?:extra )?usage|weekly limit|5-hour limit|session limit",
     re.I,
 )
-# claude CLI model -> agy model family to use when the Claude subscription limit is hit
-AGY_CLAUDE_FALLBACK = {
-    "claude-opus-5-6": "claude-opus-5-5",  # agy has no Opus 5.6 yet
-    "claude-opus-5-5": "claude-opus-5-5",
-    "claude-sonnet-5-5": "claude-sonnet-5-5",
-    "claude-haiku-5-5": "claude-sonnet-5-5",
-    "claude-fable-5-2": "claude-opus-5-5",
-}
+# Claude family -> agy's Claude family to use when the subscription limit is hit (agy has no Haiku or Fable)
+AGY_CLAUDE_FALLBACK = {"opus": "opus", "sonnet": "sonnet", "haiku": "sonnet", "fable": "opus"}
 
 
 def is_limit_error(err: str | None, data: dict | None = None) -> bool:
@@ -211,14 +205,22 @@ def _fallback_plan(theme: dict, model: str, prompt_bytes: int = 0) -> tuple[str 
 
 
 def fallback_model(model: str) -> str | None:
-    """agy model family for a claude CLI model, if agy offers it."""
+    """agy model family for a claude CLI model: the same model if agy has it, else agy's newest of the
+    nearest family, so models newer than this code fall back sensibly too."""
     from .backends.agy_cli import list_agy_families
+    from .models import version
 
-    fam = AGY_CLAUDE_FALLBACK.get(model) or ("claude-sonnet-5-5" if model.startswith("claude-") else None)
-    available = {f["id"] for f in list_agy_families()}
-    if fam in available:
-        return fam
-    return next((f for f in ("claude-sonnet-5-5", "claude-opus-5-5") if f in available), None)
+    have = [f["id"] for f in list_agy_families()]
+    if model in have:
+        return model
+    known = [(v, mid) for mid in have if (v := version(mid))]
+    v = version(model)
+    want = AGY_CLAUDE_FALLBACK.get(v[0], "sonnet") if v else "sonnet"
+    for family in (want, "sonnet", "opus"):
+        best = max(((ver, mid) for (fam, ver), mid in known if fam == family), default=None)
+        if best:
+            return best[1]
+    return None
 
 
 async def _attempt(h: Hub, tid: str, backend: str, req: TurnRequest, turn: dict) -> None:
@@ -652,14 +654,16 @@ async def _run_advisor(slug: str, spec: dict, answers: list[dict] | None, fresh:
 
     from . import advisor as A
     from .backends.agy_cli import list_agy_families
-    from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+    from .backends.claude_cli import CLAUDE_EFFORTS
+    from .models import claude_models
 
     h = hub(slug)
     theme = T.load_theme(slug)
     d = T.theme_dir(slug)
     h.activity = "Suggesting the setup"
     fams = await asyncio.to_thread(list_agy_families, False)
-    models = A.catalog_models(CLAUDE_MODELS, CLAUDE_EFFORTS, fams)
+    used = {p["model"] for p in theme["participants"]}  # an older model is suggested only if the chat has it
+    models = A.catalog_models([m for m in claude_models() if not m["older"] or m["id"] in used], CLAUDE_EFFORTS, fams)
     prev_path = d / A.SUGGESTION
     last = T.read_json(prev_path, None, tries=3)
     answers = A.merge_answers(last, answers)  # every answer so far, not only the newest ones

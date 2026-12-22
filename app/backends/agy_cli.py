@@ -14,6 +14,15 @@ _failed_at = 0.0  # when `agy models` last gave nothing (e.g. before `agy login`
 RETRY_EMPTY_S = 60
 
 
+def refresh_agy_families() -> tuple[list[dict], bool]:
+    """(the families, whether agy answered this time: if not, they are the last ones it listed)."""
+    global _failed_at
+
+    _failed_at = 0.0
+    fams = list_agy_families(refresh=True)
+    return fams, not _failed_at
+
+
 def list_agy_families(refresh: bool = False) -> list[dict]:
     """Group `agy models` ids like gemini-4-neon-high into families with efforts."""
     global _cache, _failed_at

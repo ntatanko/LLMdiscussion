@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .base import Backend, Event, TurnRequest
 
+# Always offered; the first one is the UI's default. app/models.py adds what the CLI itself lists.
 CLAUDE_MODELS = [
     {"id": "claude-opus-5-5", "label": "Claude Opus 5.5"},
     {"id": "claude-opus-5-6", "label": "Claude Opus 5.6"},
@@ -24,7 +25,7 @@ class ClaudeBackend(Backend):
             "claude", "-p",
             "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             "--model", req.model,
-            "--effort", req.effort,
+            *([] if req.effort == "default" else ["--effort", req.effort]),  # "default": it has no effort setting
             "--tools", tools,
             "--strict-mcp-config",
             "--disable-slash-commands",

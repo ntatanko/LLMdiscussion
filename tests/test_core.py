@@ -23,6 +23,16 @@ def tmp_themes(tmp_path, monkeypatch):
     monkeypatch.setattr(AC, "_failed_at", 0.0)
     monkeypatch.setattr(AC, "_usage_cache", {"at": 0.0, "data": None})
     monkeypatch.setattr(AC, "agy_usage", lambda: {"ok": False, "groups": []})
+    import app.main as MA
+    import app.models as MO
+
+    async def no_checks():
+        pass
+
+    def no_cli(*a):
+        raise RuntimeError("no CLI in tests")
+    monkeypatch.setattr(MA, "_check_models", no_checks)
+    monkeypatch.setattr(MO, "_run", no_cli)
     yield tmp_path / "chats"
 
 
@@ -228,6 +238,101 @@ def test_opus_5_6_is_offered_and_falls_back_to_opus_5_5(monkeypatch):
     turn = _run(runner.run_turn(t["slug"], t, p, 1, "prompt", "readonly"))
     assert turn["error"] is None and turn["text"] == "from agy"
     assert claude.calls == ["claude-opus-5-6"] and agy.calls == ["claude-opus-5-5"]
+
+
+CLI_MODELS = [{"type": "system"}, {"type": "control_response", "response": {"response": {"account": {"email": "x"}, "models": [
+    {"value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "high"]},
+    {"value": "opus", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "high"]},
+    {"value": "claude-opus-6", "supportedEffortLevels": ["high", "low", "odd"]},
+    {"value": "claude-opus-4-6", "resolvedModel": "claude-opus-4-6", "supportedEffortLevels": ["low"]},
+    {"value": "claude-haiku-4-5-20251001", "resolvedModel": "claude-haiku-4-5-20251001"},
+    {"value": "sonnet[1m]"}]}}}]
+
+
+def _agy_lists(monkeypatch, text):
+    import types
+    monkeypatch.setattr("app.backends.agy_cli.subprocess.run", lambda *a, **k: types.SimpleNamespace(stdout=text))
+
+
+def test_model_check_adds_new_models_and_keeps_the_list_when_it_fails(monkeypatch):
+    import app.models as MO
+
+    _agy_lists(monkeypatch, "gemini-4-neon-low\tGemini Neon (Low)\ngemini-5-low\tGemini 5 (Low)\n")
+    monkeypatch.setattr(MO, "_run", lambda *a: CLI_MODELS)
+    assert MO.refresh() == {"new": ["Claude Opus 6", "Gemini 5"], "errors": []}  # older ones are no news
+    ms = MO.claude_models()
+    by = {m["id"]: m for m in ms}
+    assert ms[0]["id"] == "claude-opus-5-5" and "claude-opus-5-6" in by and "sonnet[1m]" not in by
+    assert by["claude-opus-6"]["efforts"] == ["low", "high"] and not by["claude-opus-6"]["older"]
+    assert [m["id"] for m in ms if m["older"]] == ["claude-opus-4-6", "claude-haiku-4-5-20251001"] == [m["id"] for m in ms[-2:]]
+    assert by["claude-haiku-4-5-20251001"]["efforts"] == ["default"] and by["claude-haiku-4-5-20251001"]["label"] == "Claude Haiku 4.5"
+    assert "account" not in MO._file().read_text()
+    assert MO.refresh()["new"] == []
+
+    def fails(*a):
+        raise RuntimeError("down")
+    monkeypatch.setattr(MO, "_run", fails)
+    _agy_lists(monkeypatch, "")
+    assert MO.refresh() == {"new": [], "errors": ["Claude: down", "agy: it didn't list its models"]}
+    assert MO.claude_models() == ms and MO.checked()
+    from app.backends.agy_cli import list_agy_families
+    assert "gemini-5" in {f["id"] for f in list_agy_families()}
+    MO._file().write_text("{broken")
+    assert MO.claude_models()[0]["id"] == "claude-opus-5-5"  # a damaged file must not stop the app
+
+
+def test_add_and_remove_a_model_by_name(monkeypatch):
+    import app.main as M
+    import app.models as MO
+
+    calls = []
+
+    def cli(cmd, stdin, timeout):
+        model = cmd[cmd.index("--model") + 1]
+        calls.append(model)
+        if model == "claude-opus-7":
+            return [{"type": "result", "is_error": False, "result": "OK", "modelUsage": {model: {}}}]
+        if model == "claude-opus-8":  # answered, but by another model
+            return [{"type": "result", "is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-5": {}}}]
+        if model == "claude-opus-9":
+            return [{"type": "result", "is_error": True, "result": "usage limit reached", "api_error_status": 429}]
+        return [{"type": "result", "is_error": True, "result": "issue with the selected model", "api_error_status": 404}]
+    monkeypatch.setattr(MO, "_run", cli)
+    cl = signed_in(M.app)
+    r = cl.post("/api/models", json={"model": " Claude-Opus-7 "})
+    assert r.status_code == 200 and r.json()["label"] == "Claude Opus 7" and r.json()["added"]
+    cat = cl.get("/api/catalog").json()["backends"]["claude"]
+    assert "claude-opus-7" in {m["id"] for m in cat["models"]} and "xhigh" in cat["efforts"]["claude-opus-7"]
+    assert cl.post("/api/models", json={"model": "claude-opus-5-5"}).status_code == 200 and calls == ["claude-opus-7"]  # known: no call
+    for bad, why in (("opus", "full name"), ("--help", "full name"), ("claude-x; ls", "full name"), ("claude-opus-10", "doesn't exist"),
+                     ("claude-opus-8", "failed"), ("claude-opus-9", "limit is reached")):
+        r = cl.post("/api/models", json={"model": bad})
+        assert r.status_code == 400 and why in r.json()["detail"], bad
+    assert {m["id"] for m in MO.claude_models() if m["added"]} == {"claude-opus-7"}
+    assert cl.delete("/api/models/claude-opus-7").status_code == 200
+    assert cl.delete("/api/models/claude-opus-7").status_code == 404
+    assert "claude-opus-7" not in {m["id"] for m in MO.claude_models()}
+    assert TestClient(M.app, base_url="http://localhost").post("/api/models/refresh").status_code == 401
+
+
+def test_fallback_model_prefers_the_same_model_then_the_newest_of_the_family(monkeypatch):
+    fams = ["gemini-4-neon", "claude-opus-5-5", "claude-opus-6", "claude-sonnet-5-5"]
+    monkeypatch.setattr("app.backends.agy_cli._cache", [{"id": f, "label": f, "efforts": ["low"]} for f in fams])
+    got = {m: runner.fallback_model(m) for m in ("claude-opus-5-5", "claude-opus-5-6", "claude-fable-6", "claude-haiku-4-5-20251001", "claude-new-1")}
+    assert got == {"claude-opus-5-5": "claude-opus-5-5", "claude-opus-5-6": "claude-opus-6", "claude-fable-6": "claude-opus-6",
+                   "claude-haiku-4-5-20251001": "claude-sonnet-5-5", "claude-new-1": "claude-sonnet-5-5"}
+    monkeypatch.setattr("app.backends.agy_cli._cache", [{"id": "gemini-4-neon", "label": "g", "efforts": []}])
+    assert runner.fallback_model("claude-opus-5-5") is None
+
+
+def test_a_model_without_effort_setting_gets_no_effort_flag():
+    from pathlib import Path
+
+    from app.backends.base import TurnRequest
+
+    def cmd(effort):
+        return ClaudeBackend().build_cmd(TurnRequest("hi", Path("."), "claude-haiku-4-5-20251001", effort, "paste"), "")[0]
+    assert "--effort" not in cmd("default") and "--effort" in cmd("low")
 
 
 def test_no_fallback_on_other_errors_or_when_disabled(monkeypatch):

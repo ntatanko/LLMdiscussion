@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from . import runner
 from . import themes as T
 from .backends.agy_cli import agy_usage_cached, list_agy_families
-from .backends.claude_cli import CLAUDE_EFFORTS, CLAUDE_MODELS
+from .backends.claude_cli import CLAUDE_EFFORTS
 from .model_info import EFFORT_INFO, info_for
 from .helpers import DEFAULT_HELPERS, scout_needed, apply_change
 from .prompts import DEFAULT_SAVERS
@@ -32,6 +32,7 @@ from . import advisor as ADV
 from . import projects as PJ
 from . import convert as CV
 from . import folders as FO
+from . import models as MO
 
 WEB = Path(__file__).resolve().parent.parent / "web"
 
@@ -48,7 +49,21 @@ async def lifespan(app: FastAPI):
     T.migrate_legacy()
     runner.recover_interrupted()
     await asyncio.to_thread(list_agy_families)  # warm the model cache
+    checks = asyncio.create_task(_check_models())
     yield
+    checks.cancel()
+
+
+async def _check_models() -> None:
+    """Ask the CLIs for their models at the start and every few hours, so new ones show up by themselves."""
+    while True:
+        try:
+            found = await asyncio.to_thread(MO.refresh)
+            for line in [f"new model: {m}" for m in found["new"]] + [f"model check: {e}" for e in found["errors"]]:
+                print(line, flush=True)
+        except Exception as e:  # e.g. a full disk: the next check may work
+            print(f"model check failed: {e}", flush=True)
+        await asyncio.sleep(MO.CHECK_EVERY_S)
 
 
 app = FastAPI(title="LLM Discussion", lifespan=lifespan)
@@ -97,15 +112,18 @@ def _not_busy(slug: str) -> None:
 @app.get("/api/catalog")
 async def catalog(refresh: bool = False):
     fams = await asyncio.to_thread(list_agy_families, refresh)
+    claude = MO.claude_models()
     return {
         "backends": {
             "claude": {"label": "Claude (claude CLI)",
-                       "models": [{**m, "info": info_for(m["id"])} for m in CLAUDE_MODELS],
-                       "efforts": {m["id"]: CLAUDE_EFFORTS for m in CLAUDE_MODELS}},
+                       "models": [{**m, "info": info_for(m["id"])} for m in claude],
+                       "efforts": {m["id"]: m["efforts"] for m in claude},
+                       "all_efforts": CLAUDE_EFFORTS},
             "agy": {"label": "Antigravity (agy CLI)",
                     "models": [{"id": f["id"], "label": f["label"], "info": info_for(f["id"])} for f in fams],
                     "efforts": {f["id"]: (f["efforts"] or ["default"]) for f in fams}},
         },
+        "models_checked": MO.checked(),
         "effort_info": EFFORT_INFO,
         "token_saver_defaults": DEFAULT_SAVERS,
         "helper_defaults": DEFAULT_HELPERS,
@@ -118,6 +136,28 @@ async def catalog(refresh: bool = False):
         "folder_rules": FO.RULES,
         "advisor_default": ADV.DEFAULT_ADVISOR,
     }
+
+
+@app.post("/api/models/refresh")
+def refresh_models():
+    """Ask both CLIs for their models now. Costs no tokens."""
+    return MO.refresh()
+
+
+class NewModel(BaseModel):
+    model: str = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/models")
+def add_model(body: NewModel):
+    """Offer a Claude model the CLI doesn't list yet, after one short test call."""
+    return MO.add(body.model)
+
+
+@app.delete("/api/models/{model}")
+def remove_model(model: str):
+    MO.remove(model)
+    return {"ok": True}
 
 
 class PresetSeat(BaseModel):
@@ -599,7 +639,7 @@ async def synthesize(slug: str, body: SynthBody):
             raise HTTPException(400, "unknown participant")
     elif not body.backend or not body.model:
         raise HTTPException(400, "pick a participant, or a backend and a model")
-    elif body.backend == "claude" and body.model not in {m["id"] for m in CLAUDE_MODELS}:
+    elif body.backend == "claude" and body.model not in {m["id"] for m in MO.claude_models()}:
         raise HTTPException(400, f"unknown claude model {body.model!r}")
     elif body.backend == "agy" and body.model not in {m["id"] for m in await asyncio.to_thread(list_agy_families)}:
         raise HTTPException(400, f"unknown agy model {body.model!r}")

@@ -61,14 +61,61 @@ async function api(method, url, body) {
 
 // ---------- catalog helpers ----------
 const models = (be) => S.catalog.backends[be]?.models || [];
-const efforts = (be, m) => S.catalog.backends[be]?.efforts?.[m] || ["default"];
+const efforts = (be, m) => S.catalog.backends[be]?.efforts?.[m] || S.catalog.backends[be]?.all_efforts || ["default"];
 const modelLabel = (be, m) => models(be).find((x) => x.id === m)?.label || m;
 const modelInfo = (be, m) => models(be).find((x) => x.id === m)?.info || null;
 const dots = (n) => "●".repeat(n) + "○".repeat(5 - n);
 // model options with their token-use level, e.g. "Claude Opus 5.5 · tokens: high"
 // Orchestrator models plan and delegate rather than discuss: listed last, marked
 const modelOpts = (be) => [...models(be)].sort((a, b) => a.id.includes("orchestrator") - b.id.includes("orchestrator"))
-  .map((m) => ({ id: m.id, label: (m.info ? `${m.label} · tokens: ${m.info.tokens_label}` : m.label) + (m.id.includes("orchestrator") ? " (orchestrator: not for discussion)" : "") }));
+  .map((m) => ({ id: m.id, older: m.older, label: (m.info ? `${m.label} · tokens: ${m.info.tokens_label}` : m.label) + (m.id.includes("orchestrator") ? " (orchestrator: not for discussion)" : "") }));
+// <option>s for a model list: older models in a group of their own. A chosen model that is no longer
+// listed stays visible, or the menu would show another one as chosen.
+function mopts(list, sel, keep = true) {
+  const older = list.filter((o) => o.older);
+  const gone = keep && sel && !list.some((o) => o.id === sel) ? [{ id: sel, label: `${sel.replace(/^(claude|agy):/, "")} (not in the list now)` }] : [];
+  return opts([...gone, ...list.filter((o) => !o.older)], sel)
+    + (older.length ? `<optgroup label="Older models">${opts(older, sel)}</optgroup>` : "");
+}
+// ----- model lists: the server asks both CLIs every few hours; here you can ask now or add one by name -----
+async function reloadCatalog() {
+  const r = await fetch("/api/catalog"); if (!r.ok) return;
+  S.catalog = await r.json(); S.catalogAt = Date.now();
+}
+// a page left open picks up new models when you come back to it (menus show them when next drawn)
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && S.catalog && Date.now() - (S.catalogAt || 0) > 10 * 60e3) reloadCatalog().catch(() => {});
+});
+function modelsBar() {
+  const at = S.catalog.models_checked, mine = models("claude").filter((m) => m.added);
+  return `<div class="models-bar muted">
+    <span>Models${at ? ` checked ${esc(new Date(at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))}` : " not checked yet"}</span>
+    <button class="link" id="models-check" title="Ask the claude and agy CLIs which models they offer. Uses no tokens.">↻ Check now</button>
+    <button class="link" id="models-add" title="For a model the claude CLI doesn't list yet">+ Add a Claude model by name</button>
+    ${mine.map((m) => `<span>Added: ${esc(m.label)} <button class="link danger" data-model-rm="${esc(m.id)}" title="Remove from the list" aria-label="Remove ${esc(m.label)}">✕</button></span>`).join("")}
+    <span id="models-msg" role="status">${esc(S.modelsMsg || "")}</span></div>`;
+}
+function wireModelsBar() {
+  const run = async (busy, work) => {
+    const bar = document.querySelectorAll(".models-bar button"), slug = S.slug;
+    bar.forEach((b) => { b.disabled = true; }); $("#models-msg").textContent = busy; S.modelsMsg = "";
+    try { S.modelsMsg = await work(); await reloadCatalog(); } catch {}  // api() has shown the error
+    if (S.slug !== slug || S.tab !== "setup" || !$("#models-msg")) { S.modelsMsg = ""; return; }
+    await flushSave(); renderSetup(); S.modelsMsg = "";
+  };
+  $("#models-check").onclick = () => run("Checking…", async () => {
+    const r = await api("POST", "/api/models/refresh");
+    return [r.new.length ? `New: ${r.new.join(", ")}.` : r.errors.length ? "" : "No new models.", ...r.errors].filter(Boolean).join(" ");
+  });
+  $("#models-add").onclick = () => {
+    const name = prompt("Full name of the Claude model, for example claude-opus-5-6.\n\nIt is tested with one short call, which uses a few tokens.", "claude-");
+    if (!name || name.trim() === "claude-") return;
+    run("Testing the model…", async () => `${(await api("POST", "/api/models", { model: name.trim() })).label} is in the list.`);
+  };
+  document.querySelectorAll("[data-model-rm]").forEach((b) => b.onclick = () => run("Removing…", async () => {
+    await api("DELETE", `/api/models/${encodeURIComponent(b.dataset.modelRm)}`); return "Removed. Chats that use it keep it.";
+  }));
+}
 function infoBox(be, model, effort) {
   const i = modelInfo(be, model), e = S.catalog.effort_info?.[effort];
   if (!i && !e) return "";
@@ -126,7 +173,7 @@ async function boot() {
     try {
       const r = await fetch("/api/catalog");
       if (r.status === 401) return showSignIn();
-      if (r.ok) { S.catalog = await r.json(); break; }
+      if (r.ok) { S.catalog = await r.json(); S.catalogAt = Date.now(); break; }
     } catch {}
     if (i === 30) { $("#empty").innerHTML = "<h1>Server not reachable</h1><p>Start it with <code>docker compose up -d</code>, then reload this page.</p>"; return; }
     if (i === 1) $("#empty").innerHTML = "<h1>Connecting to the server…</h1>";
@@ -735,7 +782,7 @@ function renderSetup() {
       <label>Timeout per turn (minutes)<input type="number" id="timeout" min="1" max="120" value="${Math.round((t.turn_timeout_s || 1200) / 60)}"></label>
       <label class="inline" style="color:var(--text);margin-bottom:6px"><input type="checkbox" id="claude-fallback" ${t.claude_fallback !== false ? "checked" : ""}>
         If the claude CLI hits its subscription limit, retry the turn via agy</label>
-      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (Opus/Sonnet 5.5, effort up to high) and your Antigravity quota. Marked "via agy" on the answer. Helpers (Scout, Round reviewer, Digest) and the setup advisor never fall back.</p>
+      <p class="muted" style="margin-top:0">Uses the nearest Claude model on agy (effort up to high) and your Antigravity quota. Marked "via agy" on the answer. Helpers (Scout, Round reviewer, Digest) and the setup advisor never fall back.</p>
       <label class="inline" style="color:var(--text)">Don't fall back when that Antigravity quota is over
         <input type="number" id="fallback-max" min="0" max="100" step="5" value="${t.fallback_max_used ?? 80}" style="width:64px"> % used</label>
       <p class="muted">You set rounds, the round plan and moderator notes in the bar at the bottom before each run.</p>
@@ -752,6 +799,7 @@ function renderSetup() {
         <button id="save-preset" title="Save these participants (names, roles, prompts, CLI, model, effort) as a preset for all chats">Save as preset</button>
         <button id="add-p" ${t.participants.length >= MAXP || busy ? "disabled" : ""}>+ Add participant</button>
       </div>
+      ${modelsBar()}
       <div class="participants">${t.participants.map(pCard).join("")}</div>
     </div>
   </div>`;
@@ -772,7 +820,7 @@ function pCard(p, i) {
       <label>CLI<select data-f="backend" ${dis}>${opts(Object.entries(S.catalog.backends).map(([k, v]) => ({ id: k, label: v.label })), p.backend)}</select></label>
       <label>Effort<select data-f="effort" ${dis}>${opts(efforts(p.backend, p.model), p.effort)}</select></label>
     </div>
-    <label>Model<select data-f="model" ${dis}>${opts(modelOpts(p.backend), p.model)}</select></label>
+    <label>Model<select data-f="model" ${dis}>${mopts(modelOpts(p.backend), p.model)}</select></label>
     ${infoBox(p.backend, p.model, p.effort)}
     <label>Role<select data-f="role" ${dis}>${opts(roleOpts, p.role)}</select></label>
     <label>Role prompt<textarea data-f="role_prompt" rows="4" ${dis}>${esc(p.role_prompt)}</textarea></label>
@@ -782,6 +830,7 @@ function pCard(p, i) {
 function wireSetup() {
   // always read S.d.theme here, never a copy: edits are saved without drawing Setup again
   wireAdvisor();
+  wireModelsBar();
   $("#brief").addEventListener("input", (e) => debounceSave({ brief: e.target.value }));
   $("#instructions").addEventListener("input", (e) => debounceSave({ instructions: e.target.value }));
   $("#claude-fallback").addEventListener("change", (e) => save({ claude_fallback: e.target.checked }));
@@ -1001,7 +1050,7 @@ function roundTotals(r) {
 function saversCard(t) {
   const s = { ...S.catalog.token_saver_defaults, ...(t.token_savers || {}) };
   const dm = `${s.digest_model.backend}:${s.digest_model.model}`;
-  const dmOpts = [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
+  const dmOpts = [...models("claude").map((m) => ({ older: m.older, id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
     ...models("agy").filter((m) => !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
   const log = (t.digest_log || []).slice(-1)[0];
   return `<div class="card">
@@ -1015,7 +1064,7 @@ function saversCard(t) {
       Compress older rounds when the history exceeds
       <input type="number" class="num" data-saver="digest_threshold" min="500" step="500" value="${s.digest_threshold}"> tokens,
       keeping the last <input type="number" class="num" data-saver="keep_rounds" min="0" max="20" value="${s.keep_rounds}"> rounds in full</label>
-    <label class="inline saver">Digest written by <select data-saver="digest_model">${opts(dmOpts, dm)}</select> <span class="muted">at low effort</span></label>
+    <label class="inline saver">Digest written by <select data-saver="digest_model">${mopts(dmOpts, dm)}</select> <span class="muted">at low effort</span></label>
     <p class="muted">The digest is for the participants. The synthesis at the end always reads every round in full.</p>
     ${log ? `<p class="muted">Last digest: rounds 1–${log.upto} by ${esc(log.by)}, ${kt(log.usage?.input_tokens)} in · ${kt(log.usage?.output_tokens)} out.</p>` : ""}
   </div>`;
@@ -1025,7 +1074,7 @@ function saversCard(t) {
 const PART_LABELS = { brief: "Questions to answer → topic", instructions: "Chat instructions", participants: "Participants",
   rounds: "Round plan", helpers: "Helpers", token_savers: "Token savers", access: "File access", web_search: "Web search", pinned: "Pinned files" };
 function advisorModelOpts() {
-  return [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
+  return [...models("claude").map((m) => ({ older: m.older, id: `claude:${m.id}`, label: `${m.label} (claude CLI)` })),
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)` }))];
 }
 function advisorSpec() {
@@ -1140,7 +1189,7 @@ function advPCard(p, i, n) {
       <label>CLI<select data-af="backend">${opts(Object.entries(S.catalog.backends).map(([k, v]) => ({ id: k, label: v.label })), p.backend)}</select></label>
       <label>Effort<select data-af="effort">${opts(efforts(p.backend, p.model), p.effort)}</select></label>
     </div>
-    <label>Model<select data-af="model">${opts(modelOpts(p.backend), p.model)}</select></label>
+    <label>Model<select data-af="model">${mopts(modelOpts(p.backend), p.model)}</select></label>
     <label>Role <span class="muted" data-adapted ${p.role !== "custom" && p.role_prompt !== preset ? "" : "hidden"}>(adapted)</span><select data-af="role">${opts(roleOpts, p.role)}</select></label>
     <label>Role prompt<textarea data-af="role_prompt" data-fit rows="3" maxlength="20000">${esc(p.role_prompt)}</textarea></label>
     ${p.why ? `<p class="adv-why">💡 ${esc(p.why)}</p>` : ""}
@@ -1250,7 +1299,7 @@ function advisorCard(t) {
   const canRun = nR || (t.brief || "").trim() || S.d.files.some((f) => f.area === "context" || f.area === "project");
   const head = `<div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
       <h2 class="grow" style="margin:0">✨ ${nR ? `Suggest the next rounds <span class="muted" style="font-size:13px;font-weight:400">after round ${nR}</span>` : "Suggest the setup"}</h2>
-      <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${opts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>
+      <select id="adv-model" style="max-width:260px" ${busy ? "disabled" : ""}>${mopts(advisorModelOpts(), `${sp.backend}:${sp.model}`)}</select>
       <select id="adv-effort" ${busy ? "disabled" : ""}>${opts(efforts(sp.backend, sp.model), sp.effort)}</select>
       <button id="adv-run" class="${sug && !stale ? "" : "primary"}" ${busy || !canRun ? "disabled" : ""} title="${canRun ? (sug ? "Start over with a new suggestion; your answers are remembered. One call; nothing changes until you apply it" : "One call; nothing changes until you apply it") : "Write the topic or add files first"}">${sug && !stale ? "Suggest again" : nR ? "Suggest next rounds" : "Suggest setup"}</button>
     </div>`;
@@ -1391,7 +1440,7 @@ function wireAdvisor() {
 function helpersCard(t) {
   const H = S.catalog.helper_defaults, cur = t.helpers || {};
   const sc = { ...H.scout, ...(cur.scout || {}) }, rv = { ...H.review, ...(cur.review || {}) };
-  const mOpts = [...models("claude").map((m) => ({ id: `claude:${m.id}`, label: `${m.label} (claude CLI)${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
+  const mOpts = [...models("claude").map((m) => ({ older: m.older, id: `claude:${m.id}`, label: `${m.label} (claude CLI)${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
     ...models("agy").filter((m) => !m.id.includes("orchestrator")).map((m) => ({ id: `agy:${m.id}`, label: `${m.label} (agy)${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` }))];
   const briefExists = S.d.files.some((f) => f.path === "context/brief.md");
   const slog = (t.scout_log || []).slice(-1)[0];
@@ -1405,7 +1454,7 @@ function helpersCard(t) {
           <b>Scout</b> <span class="muted">(code / context reader)</span></label>
         <p class="muted">Before round 1, reads large context once with its tools and writes <span class="mono">context/brief.md</span> (pinned). The other participants read the brief instead of exploring the files every turn. Skipped when the files are small enough to paste.</p>
         <div class="row">
-          <select data-helper="scout.model" style="max-width:300px">${opts(mOpts, `${sc.backend}:${sc.model}`)}</select>
+          <select data-helper="scout.model" style="max-width:300px">${mopts(mOpts, `${sc.backend}:${sc.model}`)}</select>
           <select data-helper="scout.effort">${opts(efforts(sc.backend, sc.model), sc.effort)}</select>
           <label class="inline">max <input type="number" class="num" data-helper="scout.max_words" min="200" step="100" value="${sc.max_words}"> words</label>
         </div>
@@ -1423,7 +1472,7 @@ function helpersCard(t) {
         <label class="inline saver" style="padding-left:22px"><input type="checkbox" data-helper="review.stop_on_converge" ${rv.stop_on_converge ? "checked" : ""} ${rv.judge ? "" : "disabled"}>
           Stop a multi-round run early when converged</label>
         <div class="row">
-          <select data-helper="review.model" style="max-width:300px">${opts(mOpts, `${rv.backend}:${rv.model}`)}</select>
+          <select data-helper="review.model" style="max-width:300px">${mopts(mOpts, `${rv.backend}:${rv.model}`)}</select>
           <select data-helper="review.effort">${opts(efforts(rv.backend, rv.model), rv.effort)}</select>
         </div>
       </div>
@@ -1688,7 +1737,7 @@ function drawDecision() {
   }
   const synthOpts = [
     ...t.participants.map((p) => ({ id: `p:${p.id}`, label: `${p.name} (${modelLabel(p.backend, p.model)} · ${p.effort})` })),
-    ...models("claude").map((m) => ({ id: `m:claude:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
+    ...models("claude").map((m) => ({ older: m.older, id: `m:claude:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
     ...models("agy").filter((m) => m.id.startsWith("gemini") && !m.id.includes("orchestrator")).map((m) => ({ id: `m:agy:${m.id}`, label: `${m.label} · high${m.info ? ` · tokens: ${m.info.tokens_label}` : ""}` })),
   ];
   const sel = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
@@ -1754,7 +1803,7 @@ function drawDecision() {
       <div class="dec-label">Result and who writes it</div>
       <div class="row">
         <select id="tpl">${opts(Object.entries(S.catalog.templates).map(([k, v]) => ({ id: k, label: `${v.label} → ${v.file}` })), draft.tpl || hint.template || sel("ld.tpl"))}</select>
-        <select id="synth-by" style="max-width:220px">${opts(synthOpts, (byOk && draft.by) || hintBy || sel("ld.synth"))}</select>
+        <select id="synth-by" style="max-width:220px">${mopts(synthOpts, (byOk && draft.by) || hintBy || sel("ld.synth"), false)}</select>
       </div>
       <input id="synth-name" value="${esc(draft.name || "")}" style="margin-top:8px" maxlength="80" placeholder="File name (optional), e.g. report-after-round-${nR || 1}" title="Save under this name, so earlier documents are kept. Empty: the name shown above (replaced each time)">
       <textarea id="synth-extra" rows="5" style="margin-top:8px; resize: vertical; min-height: 96px" placeholder="Extra instruction for the synthesis (optional), e.g. 'Only the technical part, no cost estimates.'">${esc(draft.extra ?? hint.instruction ?? "")}</textarea>
