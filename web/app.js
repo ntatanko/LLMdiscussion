@@ -1425,7 +1425,11 @@ function wireAdvisor() {
     await flushSave();
     S.d.theme = await api("POST", `/api/themes/${encodeURIComponent(S.slug)}/suggestion/apply`, { parts, answers: answers() });
     parts.forEach((p) => delete advTicks()[p]);  // applied now, so no longer ticked
-    if (parts.includes("participants") || parts.includes("rounds")) { S.plan = null; delete S.dec.sugFor; }
+    if (parts.includes("participants") || parts.includes("rounds")) {
+      S.plan = null; delete S.dec.sugFor;
+      // the prefilled note belongs to the plan before this one; a note the moderator typed stays
+      if (!S.dec.noteTouched || !S.dec.note.trim()) { S.dec.note = ""; S.dec.noteTouched = false; delete S.dec.prefilledFor; }
+    }
     await refresh(); renderSetup(); renderDecision();
   };
   $("#adv-drop").onclick = async () => {
@@ -1727,7 +1731,9 @@ function drawDecision() {
   const lastV = S.d.rounds[nR - 1]?.review;
   // once the judge says "converged" its questions stay in the review box: prefilling them would only prolong the discussion
   const lastQ = lastV && lastV.converged !== true && (lastV.next_note || (lastV.questions && "Facilitator's questions for this round:\n" + lastV.questions));
-  if (lastQ && !S.dec.noteTouched && !S.dec.note && S.dec.prefilledFor !== nR) {
+  // a plan applied after some rounds starts a new goal: the advisor had the last review, so its questions don't carry over
+  const newGoal = sr && sAt === 0 && nR > 0;
+  if (lastQ && !newGoal && !S.dec.noteTouched && !S.dec.note && S.dec.prefilledFor !== nR) {
     S.dec.note = lastQ;  // editable suggestion
     S.dec.prefilledFor = nR;
   }
